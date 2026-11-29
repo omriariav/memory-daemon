@@ -2862,25 +2862,11 @@ def _file_live_owner_todos(routine, item, entry, source_id, entry_id,
     )
 
 
-def _review_live_owner_actions(routine, item, entry, source_id, entry_id,
-                               identity, is_personal, title):
-    rid = routine.get("id")
-    candidates = owner_todos.classify_actions(entry.get("owner_actions"))
-    if candidates is None:
-        log(f"routine={rid} owner-todos review: invalid owner_actions, "
-            "nothing filed")
-        return {}
-    if not candidates:
-        log(f"routine={rid} owner-todos review: 0 candidates, "
-            "no review todo and no queue row")
-        return {}
-    names = owner_todos.owner_names(routine, _verified_owner_name(identity))
-    owner_slug = _owner_slug(routine, identity)
-    if not owner_slug or not names:
-        log(f"routine={rid} owner-todos review: owner slug or name unknown "
-            "(set memory.owner_todos.owner_slug and owner_name), "
-            f"{len(candidates)} candidate(s) not filed")
-        return {}
+def ground_review_candidates(routine, item, candidates, names):
+    """Ground review `candidates` (owner_todos.classify_actions rows) in the
+    item's transcript, in place: a `valid` row that no owner-spoken line
+    supports becomes `ungrounded`; a grounded one gets its `quote` (and a
+    code-resolved relative due date). Pure: nothing is written."""
     body = item.get("body", "")
     mapped = (item.get("frontmatter") or {}).get("mila_speaker_names") or ()
     for c in candidates:
@@ -2906,6 +2892,29 @@ def _review_live_owner_actions(routine, item, entry, source_id, entry_id,
             c["reason"] = miss
         if ts:
             c["line_at_ts"] = owner_todos.transcript_quote(body, ts)
+    return candidates
+
+
+def _review_live_owner_actions(routine, item, entry, source_id, entry_id,
+                               identity, is_personal, title):
+    rid = routine.get("id")
+    candidates = owner_todos.classify_actions(entry.get("owner_actions"))
+    if candidates is None:
+        log(f"routine={rid} owner-todos review: invalid owner_actions, "
+            "nothing filed")
+        return {}
+    if not candidates:
+        log(f"routine={rid} owner-todos review: 0 candidates, "
+            "no review todo and no queue row")
+        return {}
+    names = owner_todos.owner_names(routine, _verified_owner_name(identity))
+    owner_slug = _owner_slug(routine, identity)
+    if not owner_slug or not names:
+        log(f"routine={rid} owner-todos review: owner slug or name unknown "
+            "(set memory.owner_todos.owner_slug and owner_name), "
+            f"{len(candidates)} candidate(s) not filed")
+        return {}
+    ground_review_candidates(routine, item, candidates, names)
     meta = item.get("frontmatter") or {}
     return file_action_review(
         routine, meeting_source_id=source_id, meeting_entry_id=entry_id,
@@ -2917,10 +2926,12 @@ def _review_live_owner_actions(routine, item, entry, source_id, entry_id,
 
 
 def _add_owner_todo(routine, store, sid, title, date, owner_slug, tags, body,
-                    due=None):
+                    due=None, force_new=False):
     """One stable-id todo write. Returns (verdict, entry id or None); the
     verdict is created/updated/unchanged/verified/duplicate_skipped/error.
-    Never raises for store trouble (guard stops propagate)."""
+    `force_new` adds `--force-new`, so the store's near-duplicate guard does
+    not refuse it; only for a todo whose exact source id already dedups
+    re-runs. Never raises for store trouble (guard stops propagate)."""
     rid = routine.get("id")
     args = [
         "add", "--type", "todo", "--title", title, "--date", date,
@@ -2929,6 +2940,8 @@ def _add_owner_todo(routine, store, sid, title, date, owner_slug, tags, body,
     ]
     if due:
         args += ["--due", due]
+    if force_new:
+        args.append("--force-new")
     try:
         r = _cli(store, args, stdin_text=body, timeout=300)
         out = (r.stdout or "") + (r.stderr or "")
@@ -3007,9 +3020,13 @@ def add_linked_note(routine, source_id, extra_ids, etype, title, date, people,
 
 def file_action_review(routine, meeting_source_id, meeting_entry_id,
                        source_kind, recording_id, title, date, candidates,
-                       owner_slug, is_personal=False, dry_run=False):
+                       owner_slug, is_personal=False, dry_run=False,
+                       force_new=False):
     """File ONE review todo for a meeting's owner-action candidates and
     upsert one candidates-queue row. Never raises for store or queue trouble.
+    `force_new` files the todo with `--force-new` (see `_add_owner_todo`);
+    the MI cross-check sets it, Mila does not. No queue row is written when
+    the todo was not filed (refused as a near-duplicate, or no id).
 
     `candidates` come from owner_todos.classify_actions with `status` set to
     valid / ungrounded / invalid and an optional `quote`. The todo id is
@@ -3051,15 +3068,21 @@ def file_action_review(routine, meeting_source_id, meeting_entry_id,
     if use_auto:
         sid = auto_source_id_for(sid)
     verdict, todo_id = _add_owner_todo(
-        routine, store, sid, todo_title, date, owner_slug, tags, body)
+        routine, store, sid, todo_title, date, owner_slug, tags, body,
+        force_new=force_new)
     log(f"routine={rid} owner-todos review: {verdict} "
         f"{todo_id or ''} source_id={sid} candidates={len(candidates)} "
         f"({summary})")
     if verdict == "error":
         result["memory_owner_review_error"] = 1
         return result
-    if verdict != "duplicate_skipped":
-        result["memory_owner_review"] = 1
+    if verdict == "duplicate_skipped" or not todo_id:
+        # No todo carries the candidates: a queue row would be an orphan.
+        log(f"routine={rid} owner-todos review: no review todo filed, "
+            "queue row not written")
+        result["memory_owner_review_queue"] = "skipped"
+        return result
+    result["memory_owner_review"] = 1
     result["memory_owner_review_id"] = todo_id
     base_dir = llm_base_dir()
     path = owner_todos.review_queue_path(routine, base_dir)
@@ -3258,8 +3281,11 @@ def _base_source_id(sid):
 
 def _meeting_source_id(entry):
     """The stored meeting's own source id: a meeting-source prefix, not a
-    derived action / review id. None for any other entry (and for todos)."""
-    if entry["type"] == "todo":
+    derived action / review id. None for any other entry, for todos, and for
+    an MI cross-check note (it carries the meeting's `mi:` id but is no
+    meeting)."""
+    if entry["type"] == "todo" \
+            or owner_todos.CROSS_CHECK_TAG in (entry.get("tags") or ()):
         return None
     for value in entry["source_ids"]:
         if (value.startswith(owner_todos.MEETING_SOURCE_PREFIXES)

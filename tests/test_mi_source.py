@@ -33,6 +33,11 @@ SECRET_MARK = "MI-ONLY-CONTENT-MARK"
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def personal_tag():
+    from workspace_daemon import personal
+    return personal.DEFAULT_PERSONAL_TAG
+
+
 def iso(moment):
     return moment.isoformat()
 
@@ -1758,6 +1763,408 @@ class CrossCheckTest(MiBase):
         record = mi_source.process(self.routine(), source, self.item, True)
         self.assertEqual(record["memory"], "dry_run")
         self.assertEqual((self.complete_calls, self.cli_calls), ([], []))
+
+
+class OwnerReviewTest(MiBase):
+    """Live cross-check: the owner's own missed action items go to ONE review
+    todo (owner_todos review mode); the note is unchanged. Synthetic names."""
+
+    REVIEW_SID = f"mi:{MEETING}:{SESSION}:review"
+
+    def setUp(self):
+        super().setUp()
+        self.write_mila_entry()
+        self.queue = Path(self.tmp.name) / "queue.jsonl"
+        self.rows = {}        # source id -> (args, stdin): a stateful store
+        self.cli_calls = []
+        self.fail_todo = False
+        self.answer = diff_json(
+            decisions=["Launch moves to the 20th."],
+            actions=[
+                {"text": "Send the plan", "owner": "Bob", "due": "2026-07-03",
+                 "evidence_ts": "00:02:10"},
+                {"text": "Book the venue", "owner": "Ann Example"},
+                {"text": "Water the plants"},
+            ])
+
+        def fake_cli(store, args, stdin_text=None, timeout=120):
+            self.cli_calls.append((list(args), stdin_text))
+            sid = args[args.index("--source-ids") + 1].split(",")[0]
+            if self.fail_todo and args[args.index("--type") + 1] == "todo":
+                return FakeResult("", 1, "boom")
+            verdict = "unchanged" if sid in self.rows else "created"
+            self.rows[sid] = (list(args), stdin_text)
+            mark = "\u21bb" if verdict == "unchanged" else "\u2713"
+            number = list(self.rows).index(sid) + 1   # a stable id per sid
+            return FakeResult(f"{mark} {verdict} entry-{number}\n")
+
+        self.patches2 = [
+            mock.patch.object(memory_sink, "_cli", side_effect=fake_cli),
+            mock.patch.object(memory_sink, "_commit_store"),
+            mock.patch.object(
+                claude_bridge, "complete",
+                side_effect=lambda prompt, **kw: self.answer),
+        ]
+        for p in self.patches2:
+            p.start()
+        self.item = self.fetch(self.list_candidates()[0])
+
+    def tearDown(self):
+        for p in self.patches2:
+            p.stop()
+        super().tearDown()
+
+    def owner_block(self, **extra):
+        block = {"enabled": True, "mode": "review", "max_per_item": 5,
+                 "owner_slug": "bob", "owner_name": "Bob Example",
+                 "owner_names": ["Bob"], "review_queue": str(self.queue)}
+        block.update(extra)
+        return block
+
+    def run_live(self, owner_todos=None, shadow=False):
+        block = self.owner_block() if owner_todos is None else owner_todos
+        routine = self.routine(**({"owner_todos": block} if block else {}))
+        return mi_source.process(
+            routine, dict(self.source, shadow=shadow), self.item, False)
+
+    def todo_calls(self):
+        return [(a, b) for a, b in self.cli_calls
+                if a[a.index("--type") + 1] == "todo"]
+
+    def queue_rows(self):
+        if not self.queue.exists():
+            return []
+        return [json.loads(line) for line in
+                self.queue.read_text().splitlines() if line]
+
+    def shadow_rows(self):
+        path = self.base / "state" / mi_source.SHADOW_FILE
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_missed_owner_items_become_one_review_todo(self):
+        record = self.run_live()
+        self.assertEqual(len(self.cli_calls), 2)
+        note_args, note_body = self.cli_calls[0]
+        self.assertEqual(note_args[note_args.index("--type") + 1], "note")
+        # the note is unchanged: it still lists every action item
+        for text in ("Send the plan", "Book the venue", "Water the plants"):
+            self.assertIn(text, note_body)
+        (args, body), = self.todo_calls()
+        self.assertEqual(args[0], "add")
+        self.assertEqual(args[args.index("--title") + 1],
+                         "Review action items: MI check: Weekly planning")
+        self.assertEqual(args[args.index("--people") + 1], "bob")
+        self.assertEqual(args[args.index("--date") + 1], "2026-07-01")
+        self.assertEqual(args[args.index("--source-ids") + 1], self.REVIEW_SID)
+        self.assert_no_calendar_scheme(args[args.index("--source-ids") + 1])
+        tags = args[args.index("--tags") + 1].split(",")
+        for tag in ("from-meeting", "needs-review", "auto-captured"):
+            self.assertIn(tag, tags)
+        for flag in ("--follows", "--body"):
+            self.assertNotIn(flag, args)
+        self.assertIn("--force-new", args)    # see the forced-new test below
+        self.assertIn("(evidence: meeting-owner-action-review)", body)
+        self.assertIn("- Send the plan (due 2026-07-03)", body)
+        self.assertIn('quote: "Bob Example: I will send the plan by Friday."',
+                      body)
+        self.assertNotIn("[unverified", body)
+        self.assertNotIn("Book the venue", body)     # not the owner's
+        self.assertNotIn("Water the plants", body)   # no owner at all
+        for arg in args:
+            self.assertNotIn("Send the plan", arg)   # text only on stdin
+        self.assertEqual(record["memory"], "created")
+        self.assertEqual(record["memory_owner_review"], 1)
+        self.assertNotIn("memory_error", record)
+        # the queue row belongs to the MI note, the review todo is linked
+        (row,) = self.queue_rows()
+        self.assertEqual(row["source_kind"], "mi")
+        self.assertEqual(row["source_id"], f"mi:{MEETING}:{SESSION}")
+        self.assertEqual(row["meeting_entry_id"], record["memory_entry_id"])
+        self.assertEqual([c["text"] for c in row["candidates"]],
+                         ["Send the plan"])
+        self.assertEqual(row["candidates"][0]["status"], "valid")
+        self.assertEqual(row["candidates"][0]["owner"], "bob")
+        self.assertIn(record["memory_entry_id"], body)
+
+    def test_the_mila_review_row_and_todo_are_never_touched(self):
+        mila_row = {"v": 1, "meeting_entry_id": "2026-07-01-weekly-planning",
+                    "review_todo_id": "mila-review", "source_id": "mila:rec-1",
+                    "source_kind": "mila", "title": "Weekly planning",
+                    "date": "2026-07-01", "at": "x", "candidates": []}
+        self.queue.write_text(json.dumps(mila_row) + "\n")
+        self.run_live()
+        rows = self.queue_rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0], mila_row)
+        for args, _ in self.cli_calls:
+            self.assertNotIn("mila:rec-1", args[args.index("--source-ids") + 1])
+
+    def test_a_rerun_updates_the_same_todo_and_row(self):
+        first = self.run_live()
+        second = self.run_live()
+        sids = [a[a.index("--source-ids") + 1] for a, _ in self.todo_calls()]
+        self.assertEqual(sids, [self.REVIEW_SID, self.REVIEW_SID])
+        review_rows = [k for k in self.rows if k.endswith(":review")]
+        self.assertEqual(review_rows, [self.REVIEW_SID])
+        self.assertEqual(len(self.rows), 2)           # one note, one todo
+        self.assertEqual(first["memory"], "created")
+        self.assertEqual(second["memory"], "unchanged")
+        self.assertEqual(len(self.queue_rows()), 1)
+
+    def test_a_handled_session_is_not_offered_again(self):
+        self.run_live()
+        self.write_entry(
+            "mi-note", etype="note",
+            source_ids=[f"mi:{MEETING}:{SESSION}", "mi-check:ev1"])
+        self.processed[f"mi:{MEETING}:{SESSION}"] = {"memory": "created"}
+        self.assertEqual(self.list_candidates(), [])
+
+    def test_no_missed_items_files_nothing(self):
+        self.answer = diff_json()
+        record = self.run_live()
+        self.assertEqual(self.cli_calls, [])
+        self.assertEqual(record["memory"], "mi_check_nodiff")
+        self.assertEqual(self.queue_rows(), [])
+
+    def test_items_already_in_mila_are_not_reviewed(self):
+        self.answer = diff_json(actions=[
+            {"text": "Ann sends the deck", "owner": "Bob"}])
+        self.assertEqual(self.run_live()["memory"], "mi_check_nodiff")
+        self.assertEqual(self.cli_calls, [])
+
+    def test_only_non_owner_items_leave_just_the_note(self):
+        self.answer = diff_json(
+            decisions=["Launch moves to the 20th."],
+            actions=[{"text": "Book the venue", "owner": "Ann Example"},
+                     {"text": "Water the plants", "owner": ""},
+                     {"text": "Call the vendor", "owner": "Bobby"}])
+        record = self.run_live()
+        self.assertEqual(len(self.cli_calls), 1)      # the note only
+        self.assertEqual(self.todo_calls(), [])
+        self.assertEqual(self.queue_rows(), [])
+        self.assertNotIn("memory_owner_review", record)
+
+    def test_every_configured_owner_name_matches_whole_words(self):
+        self.answer = diff_json(actions=[
+            {"text": "Send the plan", "owner": "Bob Example"},
+            {"text": "Pay the invoice", "owner": "bob"},
+            {"text": "Order lunch", "owner": "Bobby"}])
+        self.run_live()
+        (_, body), = self.todo_calls()
+        self.assertIn("- Send the plan", body)
+        self.assertIn("- Pay the invoice", body)
+        self.assertNotIn("Order lunch", body)
+
+    def test_the_cap_is_max_per_item_and_the_rest_stay_in_the_note(self):
+        self.answer = diff_json(actions=[
+            {"text": f"Task number {n}", "owner": "Bob"} for n in range(1, 4)])
+        self.run_live(self.owner_block(max_per_item=2))
+        (_, body), = self.todo_calls()
+        self.assertEqual(body.count("\n- "), 2)
+        self.assertIn("Task number 1", body)
+        self.assertIn("Task number 2", body)
+        self.assertNotIn("Task number 3", body)
+        self.assertIn("Task number 3", self.cli_calls[0][1])   # the note
+        self.assertEqual(len(self.queue_rows()[0]["candidates"]), 2)
+
+    def test_an_item_the_owner_said_is_matched_by_text_when_the_time_misses(self):
+        self.answer = diff_json(actions=[
+            {"text": "Send the plan", "owner": "Bob", "evidence_ts": "00:09:59"}])
+        self.run_live()
+        (_, body), = self.todo_calls()
+        self.assertIn("- Send the plan [matched by text]", body)
+
+    def test_an_item_the_owner_did_not_say_is_flagged_unverified(self):
+        self.answer = diff_json(actions=[
+            {"text": "Order the catering", "owner": "Bob",
+             "evidence_ts": "00:09:59"},
+            {"text": "Draft the budget summary", "owner": "Bob"}])
+        self.run_live()
+        (_, body), = self.todo_calls()
+        self.assertIn("- Order the catering [unverified: ungrounded]", body)
+        self.assertIn("- Draft the budget summary [unverified: no timestamp]",
+                      body)
+        statuses = {c["text"]: c["status"]
+                    for c in self.queue_rows()[0]["candidates"]}
+        self.assertEqual(set(statuses.values()), {"ungrounded"})
+
+    def test_a_long_item_is_trimmed_not_invalidated(self):
+        self.answer = diff_json(actions=[
+            {"text": "Send the plan " + "word " * 50, "owner": "Bob",
+             "evidence_ts": "00:02:10"}])
+        self.run_live()
+        (_, body), = self.todo_calls()
+        self.assertNotIn("[invalid", body)
+        self.assertIn("...", body)
+
+    def test_ids_are_redacted_in_the_review_todo_and_queue(self):
+        self.answer = diff_json(actions=[
+            {"text": "Send form for SSN 123-45-6789", "owner": "Bob",
+             "evidence_ts": "00:02:10"}])
+        self.run_live()
+        (_, body), = self.todo_calls()
+        self.assertNotIn("123-45-6789", body)
+        self.assertNotIn("123-45-6789", self.queue.read_text())
+
+    def test_the_review_is_off_when_owner_todos_is_not_review_mode(self):
+        for label, block in (
+            ("missing", {}),
+            ("disabled", self.owner_block(enabled=False)),
+            ("file mode", self.owner_block(mode="file")),
+            ("no slug", {k: v for k, v in self.owner_block().items()
+                         if k != "owner_slug"}),
+            ("no name", {k: v for k, v in self.owner_block().items()
+                         if k not in ("owner_name", "owner_names")}),
+        ):
+            with self.subTest(label):
+                self.cli_calls.clear()
+                self.rows.clear()
+                record = self.run_live(block)
+                self.assertEqual(len(self.cli_calls), 1)      # the note only
+                self.assertEqual(self.todo_calls(), [])
+                self.assertEqual(record["memory"], "created")
+                self.assertNotIn("memory_owner_review", record)
+                self.assertEqual(self.queue_rows(), [])
+
+    def test_shadow_writes_nothing_and_records_the_would_be_review(self):
+        record = self.run_live(shadow=True)
+        self.assertEqual(self.cli_calls, [])
+        self.assertEqual(self.queue_rows(), [])
+        self.assertEqual(record["memory"], "mi_shadow")
+        (row,) = self.shadow_rows()
+        self.assertEqual(row["would_write"]["type"], "note")
+        review = row["would_review"]
+        self.assertEqual(review["type"], "todo")
+        self.assertEqual(review["title"],
+                         "Review action items: MI check: Weekly planning")
+        self.assertEqual(review["people"], ["bob"])
+        self.assertEqual(review["source_ids"], [self.REVIEW_SID])
+        for tag in ("from-meeting", "needs-review", "auto-captured"):
+            self.assertIn(tag, review["tags"])
+        (cand,) = review["candidates"]
+        self.assertEqual((cand["text"], cand["status"], cand["due"]),
+                         ("Send the plan", "valid", "2026-07-03"))
+        self.assertEqual(cand["quote"],
+                         "Bob Example: I will send the plan by Friday.")
+        logged = " ".join(str(c.args[0]) for c in mi_source.log.call_args_list)
+        self.assertIn("review todo of 1 owner action item(s)", logged)
+        self.assertNotIn("Send the plan", logged)
+
+    def test_shadow_has_no_would_review_without_owner_items(self):
+        self.answer = diff_json(
+            actions=[{"text": "Book the venue", "owner": "Ann Example"}])
+        self.run_live(shadow=True)
+        self.assertIsNone(self.shadow_rows()[0]["would_review"])
+        self.run_live(self.owner_block(mode="file"), shadow=True)
+        self.assertIsNone(self.shadow_rows()[1]["would_review"])
+        self.answer = diff_json()
+        self.run_live(shadow=True)
+        self.assertIsNone(self.shadow_rows()[2]["would_review"])
+        self.assertIsNone(self.shadow_rows()[2]["would_write"])
+
+    def test_a_failed_review_todo_leaves_the_note_and_settles_the_session(self):
+        self.fail_todo = True
+        record = self.run_live()
+        # as in a Mila capture: logged and ledgered, never a memory_error
+        self.assertNotIn("memory_error", record)
+        self.assertEqual(record["memory"], "created")     # the note is durable
+        self.assertEqual(record["memory_owner_review_error"], 1)
+        self.assertEqual(self.queue_rows(), [])
+        logged = " ".join(str(c.args[0]) for c in mi_source.log.call_args_list)
+        self.assertIn("review todo", logged)
+        self.assertIn("not fully written", logged)
+        state_record = next(iter(mi_source.load_state()["sessions"].values()))
+        self.assertEqual(state_record.get("attempts", 0), 0)
+        # the note settles the event, so the session is not offered again
+        self.write_entry(
+            "mi-note", etype="note",
+            source_ids=[f"mi:{MEETING}:{SESSION}", "mi-check:ev1"])
+        self.processed[f"mi:{MEETING}:{SESSION}"] = {
+            k: v for k, v in record.items() if k != "mi_counts"}
+        self.assertEqual(self.list_candidates(), [])
+
+    def test_the_review_todo_is_forced_new_beside_the_mila_review_todo(self):
+        self.run_live()
+        (args, _), = self.todo_calls()
+        self.assertIn("--force-new", args)
+        note_args, _ = self.cli_calls[0]
+        self.assertNotIn("--force-new", note_args)
+
+    def test_no_review_without_a_note_entry(self):
+        for verdict_out in (
+            FakeResult("", 2, "\u2717 this looks like a near-duplicate of:\n"),
+        ):
+            self.cli_calls.clear()
+            with mock.patch.object(memory_sink, "_cli",
+                                   side_effect=lambda s, a, stdin_text=None,
+                                   timeout=120: self.cli_calls.append(a)
+                                   or verdict_out), \
+                    mock.patch.object(memory_sink, "_verify_written_entry",
+                                      return_value=None):
+                record = self.run_live()
+            self.assertEqual(record["memory"], "duplicate_skipped")
+            self.assertEqual(len(self.cli_calls), 1)       # the note only
+            self.assertNotIn("memory_owner_review", record)
+            self.assertNotIn("memory_error", record)
+            self.assertEqual(self.queue_rows(), [])
+        logged = " ".join(str(c.args[0]) for c in mi_source.log.call_args_list)
+        self.assertIn("no review todo", logged)
+
+    def test_a_grounding_error_never_blocks_the_note(self):
+        with mock.patch.object(memory_sink, "ground_review_candidates",
+                               side_effect=ValueError("secret text")):
+            record = self.run_live()
+        self.assertEqual(len(self.cli_calls), 1)           # the note
+        self.assertEqual(record["memory"], "created")
+        self.assertNotIn("memory_error", record)
+        self.assertEqual(self.queue_rows(), [])
+        logged = " ".join(str(c.args[0]) for c in mi_source.log.call_args_list)
+        self.assertIn("ValueError", logged)
+        self.assertNotIn("secret text", logged)
+        # shadow too: the entry is written without a would_review
+        with mock.patch.object(memory_sink, "ground_review_candidates",
+                               side_effect=ValueError("x")):
+            self.run_live(shadow=True)
+        self.assertIsNone(self.shadow_rows()[0]["would_review"])
+
+    def test_the_prompt_asks_for_an_owner_name_from_the_owner_block(self):
+        captured = []
+        with mock.patch.object(
+                claude_bridge, "complete",
+                side_effect=lambda prompt, **kw: captured.append(prompt)
+                or self.answer):
+            self.run_live()
+        prompt = captured[0]
+        self.assertIn("set owner to one of the names in the OWNER block, "
+                      "exactly as written there", prompt)
+        block = prompt[prompt.index("The memory owner is known as"):]
+        self.assertIn("Bob Example\nBob", block.split("MI capture")[0])
+
+    def test_a_failed_note_files_no_review(self):
+        with mock.patch.object(memory_sink, "_cli",
+                               return_value=FakeResult("", 1, "boom")) as cli:
+            record = self.run_live()
+        self.assertIn("memory_error", record)
+        self.assertEqual(cli.call_count, 1)
+        self.assertEqual(self.queue_rows(), [])
+
+    def test_a_dry_run_files_nothing(self):
+        routine = self.routine(owner_todos=self.owner_block())
+        record = mi_source.process(
+            routine, dict(self.source, shadow=False), self.item, True)
+        self.assertEqual(record["memory"], "dry_run")
+        self.assertEqual((self.cli_calls, self.queue_rows()), ([], []))
+
+    def test_a_personal_primary_entry_tags_the_review_todo(self):
+        entry = (self.store / "memory" / "entries" / "2026" / "07"
+                 / "2026-07-01-weekly-planning.md")
+        text = entry.read_text().replace(
+            "- auto-captured", "- auto-captured\n- personal")
+        entry.write_text(text)
+        self.run_live(self.owner_block())
+        (args, _), = self.todo_calls()
+        self.assertIn(
+            f"{personal_tag()}", args[args.index("--tags") + 1].split(","))
 
 
 class FullCaptureLinksTheEventTest(MiBase):

@@ -49,6 +49,9 @@ TITLE_LIMIT = 120
 ACTION_ID_PREFIX = "#action-"
 REVIEW_ID_SUFFIX = ":review"
 REVIEW_TAG = "needs-review"
+# Tag of an MI cross-check note: it carries its session's `mi:` source id but
+# is a note beside a meeting, never a meeting to extract actions from.
+CROSS_CHECK_TAG = "mi-check"
 REVIEW_EVIDENCE = "meeting-owner-action-review"
 MODES = ("file", "review")
 DEFAULT_MODE = "file"
@@ -445,6 +448,12 @@ def _label_match(label, names):
                         for i in range(len(got) - len(want) + 1)):
             return True
     return False
+
+
+def is_owner_label(label, names):
+    """Public form of `_label_match`: whether `label` (a speaker label, or an
+    owner field a model wrote) IS one of the owner `names`."""
+    return _label_match(str(label or ""), names)
 
 
 def ground_without_ts(body, text, names):

@@ -795,7 +795,13 @@ class ReviewModeTest(CaptureHarness):
         self.assertEqual([c["status"] for c in self.rows()[0]["candidates"]],
                          ["valid"] * 3 + ["invalid"])
 
-    def test_near_duplicate_refusal_still_writes_the_row(self):
+    def test_a_mila_review_todo_is_not_forced_new(self):
+        self.capture(meeting_extraction(MIXED))
+        adds = [a for a, _ in self.store.calls if ":review" in " ".join(a)]
+        self.assertEqual(len(adds), 1)
+        self.assertNotIn("--force-new", adds[0])
+
+    def test_near_duplicate_refusal_writes_no_orphan_row(self):
         real = self.store.cli
 
         def refusing(store, args, stdin_text=None, timeout=120):
@@ -810,9 +816,17 @@ class ReviewModeTest(CaptureHarness):
                                return_value=None):
             out = self.capture(meeting_extraction(MIXED))
         self.assertEqual(out["memory_owner_review"], 0)
-        row, = self.rows()
-        self.assertIsNone(row["review_todo_id"])
-        self.assertEqual(len(row["candidates"]), 3)
+        self.assertEqual(out["memory_owner_review_queue"], "skipped")
+        self.assertEqual(self.rows(), [])
+        self.assertFalse(os.path.exists(self.queue))
+        self.assertIn("queue row not written", self.logged)
+
+    def test_a_todo_without_an_id_writes_no_row(self):
+        with mock.patch.object(memory_sink, "_add_owner_todo",
+                               return_value=("created", None)):
+            out = self.capture(meeting_extraction(MIXED))
+        self.assertEqual(out["memory_owner_review"], 0)
+        self.assertEqual(self.rows(), [])
 
     def test_u2028_in_a_title_cannot_split_the_row(self):
         item = dict(meeting_item(), title="Sync\u2028one\u0085two\u2029")
@@ -1414,6 +1428,23 @@ class ReviewBackfillTest(unittest.TestCase):
         self.assertEqual(row["recording_id"], "REC-8")
         self.assertEqual(row["source_kind"], "mila")
         self.assertEqual(row["source_id"], "mila:REC-8:auto")
+
+    def test_an_mi_check_note_is_never_a_meeting_to_backfill(self):
+        self.write("c1", "note", "2026-11-03", "mi:MTG:SES", "MI check: Sync",
+                   f"- {NAME} sends the plan.", tags="mi-check, auto-captured")
+        self.assertIsNone(memory_sink._meeting_source_id(
+            {"type": "note", "tags": ["mi-check"], "source_ids": ["mi:MTG:SES"]}))
+        result = self.run_backfill(entry_ids=["c1"])
+        self.assertEqual((result["skipped"], result["selected"]), (1, 0))
+        since = self.run_backfill(since="2026-11-03")
+        self.assertEqual(since["selected"], 0)
+        self.assertEqual(self.analyze.call_count, 0)
+        self.assertEqual(self.store.calls, [])
+        # an MI-only capture (no mi-check tag) is still a meeting
+        self.write("c2", "meeting", "2026-11-03", "mi:MTG:SES2", "MI only",
+                   f"- {NAME} sends the plan.", tags="work, auto-captured")
+        self.assertEqual(
+            self.run_backfill(entry_ids=["c2"])["selected"], 1)
 
     def test_a_queue_row_counts_as_already_reviewed(self):
         # e.g. the review todo was refused as a near-duplicate: no todo
