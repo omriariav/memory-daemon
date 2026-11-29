@@ -25,10 +25,17 @@ instance id) when one event stands for several instances of a series, and
 `kind` "diff" (source of the captured entry, e.g. zoom) means a capture of the
 same meeting disagrees with an earlier one: `details` is
 `{"entry_ids": [new, earlier], "differs": [one line each], "untrusted": true}`.
-`kind` "duplicate" means the memory store refused a capture as a near-duplicate:
+`kind` "duplicate" means the memory store refused a capture as a near-duplicate,
+or (Slack) the extraction judged the item a restatement of an open todo or
+pending-decision it was offered, and nothing was written:
 `memory_id` is the entry it matched (null when the store named none) and
 `details` is `{"untrusted": true, "duplicate_of"?: that id,
-"owner_actions_not_filed"?: [texts]}`. The inbox shows it as a REVIEW row.
+"owner_actions_not_filed"?: [texts]}`. A Slack skip judged by the extraction
+adds `"reason": "model"`, `"excerpt"` (one line, at most 160 characters),
+`"due"` (when the item had one) and one `owner_actions_not_filed` line
+`<title> (due X): <excerpt>` for what was not saved; its event id ignores the
+time, so a later message of the same thread judged a duplicate of the same
+entry, with the same due date, repeats the same id. The inbox shows it as a REVIEW row.
 A capture of a meeting matched to a calendar event adds `details`
 `{"calendar_event_id": str, "attendee_count": int}` on "new" and "update":
 the event's human attendees including the owner, rooms excluded. The count is
@@ -162,11 +169,15 @@ def event_id(source_id, memory_id, kind, ts, salt=None):
 
 
 def build(routine_id, kind, memory_id, source_id, title, people, ts=None,
-          details=None, salt=None):
+          details=None, salt=None, stable=None):
+    """`stable` (a string) makes the id independent of the time: lines with
+    the same (source_id, memory_id, kind, stable) share it."""
     ts = ts or utc_now_iso()
     event = {
         "v": SCHEMA_VERSION,
-        "id": event_id(source_id, memory_id, kind, ts, salt),
+        "id": (event_id(source_id, memory_id, kind, "", f"stable|{stable}")
+               if stable is not None
+               else event_id(source_id, memory_id, kind, ts, salt)),
         "ts": ts,
         "source": source_of(source_id),
         "kind": kind,
