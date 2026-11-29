@@ -15,8 +15,14 @@ with each session it can tie to a calendar event:
   its own id ``mi:<meeting>:<session>`` and the note-only link
   ``mi-check:<event id>`` (never the calendar id of the entry it sits beside:
   any such id would anchor it onto that entry; the body names the entry
-  instead), never ``--follows``, never a todo; an empty result writes
-  nothing.
+  instead), never ``--follows``; an empty result writes nothing. The note
+  is the only write unless ``memory.owner_todos`` is enabled with
+  ``mode: review`` and the owner is known: then the owner's own action items
+  in the diff (``owner`` is an owner name) also go to ONE review todo, filed
+  through the same path as a Mila review todo (``file_action_review``),
+  source id ``mi:<meeting>:<session>:review``, meeting entry = the note, so a
+  re-run updates it in place and the Mila review todo and queue row are never
+  touched. Interim, until the inbox has an accept / dismiss row for them.
 * **full**: no primary capture appeared within ``grace_minutes`` after the
   meeting ended, so MI is the only record. When ``primary_recordings_file``
   (the Mila recordings.json) is set, a Mila recording of the slot keeps the
@@ -35,7 +41,8 @@ look like a duplicate. Such a session may still cross-check.
 A Mila-only meeting is untouched: this source never sees it.
 
 ``shadow`` (default true) writes nothing to the store: the would-be note or
-entry is appended to ``state/mi-check-shadow.jsonl`` (0600) for review.
+entry, and the would-be review todo (``would_review``), are appended to
+``state/mi-check-shadow.jsonl`` (0600) for review.
 A shadowed session is settled like any other, so switching to live does not
 backfill it.
 
@@ -70,7 +77,7 @@ from zoneinfo import ZoneInfo
 import yaml
 
 from . import calendar_links, claude_bridge, llm, memory_sink, mila_source
-from . import personal, sleepclock, state
+from . import owner_todos, personal, sleepclock, state
 from . import transcripts, zoom_source
 from .chat_text import redact_secrets
 from .shell import log, utc_now_iso
@@ -1229,7 +1236,7 @@ def _review_context(store, primary_sid):
     return review_body, titles
 
 
-def _shadow_entry(item, mode, would_write, counts, diff):
+def _shadow_entry(item, mode, would_write, counts, diff, would_review=None):
     meta = item["frontmatter"]
     return {
         "at": utc_now_iso(),
@@ -1238,8 +1245,89 @@ def _shadow_entry(item, mode, would_write, counts, diff):
         "event_id": meta["calendar_event_id"],
         "primary_entry_id": meta.get("mi_primary_entry_id"),
         "would_write": would_write,
+        "would_review": would_review,
         "counts": counts,
         "diff": diff,
+    }
+
+
+# --- the owner's missed action items ---------------------------------------------
+
+def _review_row(row):
+    """One diff action item as an `owner_actions` row for
+    owner_todos.classify_actions: text capped to the todo limit, an empty
+    due or timestamp left out."""
+    text = row["text"]
+    if len(text) > owner_todos.TEXT_LIMIT:
+        text = text[:owner_todos.TEXT_LIMIT - 3].rstrip() + "..."
+    out = {"text": text}
+    if row["due"]:
+        out["due"] = row["due"]
+    if row["evidence_ts"]:
+        out["evidence_ts"] = row["evidence_ts"]
+    return out
+
+
+def _review_candidates(routine, item, diff):
+    """(review candidates, owner slug) for the owner's action items the
+    Mila capture lacks, or None when no review todo applies.
+
+    Applies only when `memory.owner_todos` is enabled with `mode: review`, the
+    owner is known (`owner_slug` and a name), and the diff lists an action
+    item whose `owner` IS an owner name (whole words, as a speaker label is
+    matched): other people's items, and items with no owner, stay in the note
+    only. At most `max_per_item` items are taken, in the diff's order. Each is
+    then grounded in the MI transcript like a Mila candidate, and one the
+    owner's own lines do not support is kept but flagged unverified."""
+    if not diff["action_items"]:
+        return None
+    if not (owner_todos.enabled(routine) and owner_todos.review_mode(routine)):
+        return None
+    rid = routine.get("id")
+    names = owner_todos.owner_names(routine)
+    slug = owner_todos.cfg(routine).get("owner_slug")
+    if not names or not (isinstance(slug, str) and slug):
+        log(f"routine={rid} mi WARN: owner slug or name unknown (set "
+            "memory.owner_todos.owner_slug and owner_name); no review todo")
+        return None
+    mine = [row for row in diff["action_items"]
+            if row["owner"] and owner_todos.is_owner_label(row["owner"], names)]
+    if not mine:
+        return None
+    limit = owner_todos.max_per_item(routine)
+    if len(mine) > limit:
+        log(f"routine={rid} mi: cap {limit}, {len(mine) - limit} owner action "
+            "item(s) stay in the note only")
+    candidates = owner_todos.classify_actions(
+        [_review_row(row) for row in mine[:limit]])
+    memory_sink.ground_review_candidates(routine, item, candidates, names)
+    return candidates, slug
+
+
+def _is_personal(routine, frontmatter):
+    """Whether the primary entry carries the personal tag (the review todo
+    then does too, as a Mila review todo of that entry would)."""
+    tag = personal.personal_tag(memory_sink.memory_cfg(routine))
+    return bool(tag) and tag in (frontmatter.get("tags") or [])
+
+
+def _would_review(routine, item, candidates, slug, title, redact,
+                  is_personal):
+    """The review todo a shadow run would file, for the shadow log."""
+    cfg = memory_sink.memory_cfg(routine)
+    kept, _trimmed = owner_todos.cap_candidates(
+        candidates, owner_todos.max_per_item(routine))
+    tags = list(dict.fromkeys(owner_todos.review_tags(
+        routine, cfg.get("tags") or [], personal.personal_tag(cfg),
+        is_personal) + [memory_sink.AUTO_TAG]))
+    return {
+        "type": "todo",
+        "title": owner_todos.review_title(title),
+        "people": [slug],
+        "source_ids": [owner_todos.review_source_id(item["source_id"])],
+        "tags": tags,
+        "candidates": [owner_todos.candidate_row(c, slug, redact)
+                       for c in kept],
     }
 
 
@@ -1338,13 +1426,22 @@ def _cross_check(routine, item, cfg, shadow):
     tags = [NOTE_TAG, memory_sink.AUTO_TAG]
     body = note_body(primary_id, diff)
     summary = ", ".join(f"{k}={v}" for k, v in counts.items())
+    review = _review_candidates(routine, item, diff)
+    personal_entry = _is_personal(routine, frontmatter)
     if shadow:
+        would_review = None
+        if review:
+            would_review = _would_review(
+                routine, item, review[0], review[1], title, redact,
+                personal_entry)
         _append_shadow(_shadow_entry(item, "cross_check", {
             "type": "note", "title": title, "people": people,
             "source_ids": source_ids, "tags": tags,
-        }, counts, diff))
-        log(f"routine={rid} mi shadow: would write {title!r} ({summary}); "
-            "nothing written")
+        }, counts, diff, would_review))
+        log(f"routine={rid} mi shadow: would write {title!r} ({summary})"
+            + (f" and a review todo of {len(would_review['candidates'])} "
+               "owner action item(s)" if would_review else "")
+            + "; nothing written")
         return {"memory": "mi_shadow", **base}
     verdict, entry_id = memory_sink.add_linked_note(
         routine, source_ids[0], source_ids[1:], "note", title, date, people,
@@ -1352,4 +1449,18 @@ def _cross_check(routine, item, cfg, shadow):
     log(f"routine={rid} mi: {verdict} {entry_id or ''} {title!r} ({summary})")
     if verdict == "error":
         return {"memory_error": "MI check note could not be written", **base}
-    return {"memory": verdict, "memory_entry_id": entry_id, **base}
+    record = {"memory": verdict, "memory_entry_id": entry_id, **base}
+    if review:
+        # The note is durable; the review todo is stable-id (the session's
+        # source id plus `:review`), so a retry updates it in place. Its
+        # meeting entry is this note, never the Mila entry: the candidates
+        # queue keeps one row per meeting entry, and the Mila row stays.
+        out = memory_sink.file_action_review(
+            routine, meeting_source_id=item["source_id"],
+            meeting_entry_id=entry_id, source_kind=KIND, recording_id=None,
+            title=title, date=date, candidates=review[0], owner_slug=review[1],
+            is_personal=personal_entry)
+        record.update(out)
+        if out.get("memory_owner_review_error"):
+            record["memory_error"] = "MI check review todo could not be written"
+    return record

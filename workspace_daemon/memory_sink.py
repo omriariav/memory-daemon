@@ -2862,25 +2862,11 @@ def _file_live_owner_todos(routine, item, entry, source_id, entry_id,
     )
 
 
-def _review_live_owner_actions(routine, item, entry, source_id, entry_id,
-                               identity, is_personal, title):
-    rid = routine.get("id")
-    candidates = owner_todos.classify_actions(entry.get("owner_actions"))
-    if candidates is None:
-        log(f"routine={rid} owner-todos review: invalid owner_actions, "
-            "nothing filed")
-        return {}
-    if not candidates:
-        log(f"routine={rid} owner-todos review: 0 candidates, "
-            "no review todo and no queue row")
-        return {}
-    names = owner_todos.owner_names(routine, _verified_owner_name(identity))
-    owner_slug = _owner_slug(routine, identity)
-    if not owner_slug or not names:
-        log(f"routine={rid} owner-todos review: owner slug or name unknown "
-            "(set memory.owner_todos.owner_slug and owner_name), "
-            f"{len(candidates)} candidate(s) not filed")
-        return {}
+def ground_review_candidates(routine, item, candidates, names):
+    """Ground review `candidates` (owner_todos.classify_actions rows) in the
+    item's transcript, in place: a `valid` row that no owner-spoken line
+    supports becomes `ungrounded`; a grounded one gets its `quote` (and a
+    code-resolved relative due date). Pure: nothing is written."""
     body = item.get("body", "")
     mapped = (item.get("frontmatter") or {}).get("mila_speaker_names") or ()
     for c in candidates:
@@ -2906,6 +2892,29 @@ def _review_live_owner_actions(routine, item, entry, source_id, entry_id,
             c["reason"] = miss
         if ts:
             c["line_at_ts"] = owner_todos.transcript_quote(body, ts)
+    return candidates
+
+
+def _review_live_owner_actions(routine, item, entry, source_id, entry_id,
+                               identity, is_personal, title):
+    rid = routine.get("id")
+    candidates = owner_todos.classify_actions(entry.get("owner_actions"))
+    if candidates is None:
+        log(f"routine={rid} owner-todos review: invalid owner_actions, "
+            "nothing filed")
+        return {}
+    if not candidates:
+        log(f"routine={rid} owner-todos review: 0 candidates, "
+            "no review todo and no queue row")
+        return {}
+    names = owner_todos.owner_names(routine, _verified_owner_name(identity))
+    owner_slug = _owner_slug(routine, identity)
+    if not owner_slug or not names:
+        log(f"routine={rid} owner-todos review: owner slug or name unknown "
+            "(set memory.owner_todos.owner_slug and owner_name), "
+            f"{len(candidates)} candidate(s) not filed")
+        return {}
+    ground_review_candidates(routine, item, candidates, names)
     meta = item.get("frontmatter") or {}
     return file_action_review(
         routine, meeting_source_id=source_id, meeting_entry_id=entry_id,

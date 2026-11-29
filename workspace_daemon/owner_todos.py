@@ -447,6 +447,12 @@ def _label_match(label, names):
     return False
 
 
+def is_owner_label(label, names):
+    """Public form of `_label_match`: whether `label` (a speaker label, or an
+    owner field a model wrote) IS one of the owner `names`."""
+    return _label_match(str(label or ""), names)
+
+
 def ground_without_ts(body, text, names):
     """(grounded, owner line) for an action that has no usable timestamp, or
     whose timestamp matched no owner line.

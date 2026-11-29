@@ -9,8 +9,15 @@
 #     the Mila entry lacks or states differently, and a non-empty result is
 #     written as ONE note "MI check: <title>" that carries only its own id
 #     mi:<meetingId>:<sessionId> plus a note-only mi-check:<event id> link, and
-#     names the Mila entry in its body (never --follows, never a todo).
+#     names the Mila entry in its body (never --follows).
 #     Nothing differs: nothing is written.
+#     The owner's own missed action items (owner_todos enabled, mode: review,
+#     owner_slug and owner_name set, below) also go to ONE review todo, "Review
+#     action items: MI check: <title>", filed like a Mila review todo (source
+#     id mi:<meetingId>:<sessionId>:review, so a re-run updates it in place);
+#     the owner closes or drops it in the inbox Tasks view. Interim, until the
+#     inbox has an accept / dismiss row for these items. Other people's items
+#     stay in the note only. Without that owner_todos setup, only the note.
 #   * no primary entry within grace_minutes after the meeting ended: MI is the
 #     only record, so it is captured like any meeting (source id
 #     mi:<meetingId>:<sessionId>, linked as mi-gcal:<event id>) with the usual
@@ -24,8 +31,9 @@
 # pinned to its arguments. MI content reaches Anthropic models only.
 #
 # shadow: true (the default) writes nothing to the store: what would be written
-# is appended to state/mi-check-shadow.jsonl (0600). Shadowed sessions are
-# settled, so switching to shadow: false does not backfill them.
+# is appended to state/mi-check-shadow.jsonl (0600), including the review todo
+# a live run would file (would_review). Shadowed sessions are settled, so
+# switching to shadow: false does not backfill them.
 id: example-mi-to-memory
 enabled: false
 description: Cross-check Mila meeting entries against the MI capture of the same meeting.
@@ -97,3 +105,12 @@ memory:
   tags: [meeting]
   owner_todos:
     owner_name: Me Example     # names the owner in the cross-check prompt
+    # Live cross-check only: file the owner's missed action items as ONE review
+    # todo (interim, until the inbox has an accept / dismiss row). Needs all
+    # of: enabled, mode review, owner_slug, owner_name. Without them: note only.
+    enabled: true
+    mode: review
+    max_per_item: 5            # cap on items in the review todo
+    tag: from-meeting
+    owner_slug: me-example
+    owner_names: [Me E.]       # aliases; an item's owner must match a name

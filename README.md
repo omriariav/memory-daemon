@@ -2043,9 +2043,34 @@ Three cases, by what the store holds for the calendar event:
   never carries a calendar id of the Mila entry, plain or `mila-gcal:`: the
   store targets an entry by ANY source id it is given, so such an id would
   anchor the note onto the Mila entry. The note body names the Mila entry id
-  instead. It is never `--follows` or `--force-new`, and no todo is touched or
-  created.
+  instead. It is never `--follows` or `--force-new`, and no existing todo is
+  touched.
   Nothing differs: nothing is written (ledger outcome `mi_check_nodiff`).
+
+  **Missed owner action items (interim review todo).** The note lists action
+  items as text only, so the owner could not accept or dismiss them. With
+  `memory.owner_todos` enabled, `mode: review`, and `owner_slug` plus
+  `owner_name` set (the same block the Mila routine uses), a live cross-check
+  also files ONE review todo through the Mila review path
+  (`Review action items: MI check: <title>`, people = the owner slug, tags =
+  `tag` + the routine's tags + `needs-review` + `auto-captured`, body = the
+  note link and one bullet per item with its grounding quote or an
+  `[unverified: ...]` / `[matched by text]` marker, one queue row in
+  `review_queue`). Only action items whose `owner` IS an owner name
+  (`owner_name` / `owner_names`, whole words, any script) count; other
+  people's items and items without an owner stay in the note only. They are
+  the items the Mila entry, its review todo and its action todos lack (the diff
+  already drops the known ones), capped at `max_per_item` in the diff's order
+  (the rest stay in the note), grounded in the MI transcript like a Mila
+  candidate and redacted as everywhere. The todo's source id is
+  `mi:<meetingId>:<sessionId>:review` and its meeting entry is the MI note, so
+  a re-run updates the same todo and queue row; the Mila review todo and its
+  queue row (keyed by the Mila entry) are never touched. The owner closes or
+  drops the review todo in the inbox Tasks view. A failed review write counts
+  toward the 3 attempts and is retried (the note is rewritten unchanged). With
+  `owner_todos` missing, disabled, in `mode: file`, or without an owner slug or
+  name, nothing changes: the note is the only write. This is an interim until
+  the inbox has an accept / dismiss row for these items.
 * **MI only.** No primary entry within `grace_minutes` (default 90) after the
   meeting end (the later of the event end and the session end). The normal
   pipeline captures it like any meeting source: source id
@@ -2099,7 +2124,10 @@ and no capture model is called for an MI-only session. What would have been
 written (the note, or the entry's type, title, source ids and people) is
 appended to `state/mi-check-shadow.jsonl` (0600, append-only, one JSON object
 per line: time, session, mode, event id, primary entry id, `would_write`,
-counts, diff), and the run log carries the title and counts only. A shadowed
+`would_review`, counts, diff), and the run log carries the title and counts
+only. `would_review` is the owner review todo a live run would file (type,
+title, people, source id, tags and its candidates with status and quote), or
+`null` when none would be. A shadowed
 session is settled in the ledger like any other, so switching to
 `shadow: false` does not backfill it: only sessions seen afterwards are
 written. Set `shadow: false` to write.
