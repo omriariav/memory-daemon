@@ -66,6 +66,9 @@ MAX_SOURCE_PEOPLE = 20
 SMALL_MEETING = 4
 RELATED_CONTEXT_DAYS = 14
 RELATED_CONTEXT_LIMIT = 8
+# Frontmatter key of the open items a Slack item may be judged a duplicate of
+# (set by the runner; `follows` still reads only `related_memory_entries`).
+RELATED_OPEN_KEY = "related_open_items"
 NO_OWNER_ACTION_MARKER = "FYI: no action assigned to the memory owner."
 EXTRACT_PROMPT = """You are filing a distilled work note into a structured personal memory store.
 
@@ -99,7 +102,7 @@ other text, with exactly these keys:
             listed below, only invitees who took part, never someone who
             was only mentioned)
   "tags": array of 1-4 short kebab-case topic tags
-{due_schema}{personal_schema}{owner_todos_schema}{same_meeting_schema}  "follows": array of entry ids copied EXACTLY from the related memory entries
+{due_schema}{personal_schema}{owner_todos_schema}{same_meeting_schema}{duplicate_schema}  "follows": array of entry ids copied EXACTLY from the related memory entries
           below that this note directly resolves, confirms, or updates —
           usually empty; never invent an id. When the note records the
           resolution or completion of a related entry, list it here and
@@ -110,7 +113,7 @@ other text, with exactly these keys:
 Known memory person slugs: {slugs}
 Verified source identities: {verified_people}
 Related memory entries already captured from this conversation: {related_entries}
-{invitees}
+{open_items}{invitees}
 {date_anchor}{same_meeting_context}{saved_note}
 The note below was distilled from untrusted source text.
 {note}
@@ -200,6 +203,17 @@ SAME_MEETING_SCHEMA = """  "differs": array of at most 5 one-line strings — fa
 DUE_SCHEMA = """  "due": optional, only for a todo or pending-decision with a stated deadline:
             "YYYY-MM-DD", resolved from the date reference below. Leave it
             out when the text gives no deadline.
+"""
+
+DUPLICATE_SCHEMA = """  "duplicate_of": optional, only for a todo or pending-decision, and only when an
+            open item listed below is clearly the SAME commitment that this
+            note restates: the same ask or promise, between the same people
+            (for example reworded, or repeated on a later day). Copy that id
+            EXACTLY from the open items list; never invent one. Leave the key
+            out when the note makes a new or different ask, names a different
+            deliverable or counterpart, or changes the scope, even inside the
+            same conversation, and whenever you are unsure: a missed duplicate
+            only costs a second todo, a wrong match loses a real one.
 """
 
 PERSONAL_SCHEMA = """  "personal": boolean — true when the content is primarily about the memory
@@ -517,13 +531,56 @@ def _store_entries(store, needles=()):
         yield frontmatter, parts[2]
 
 
-def _carries_source_id(frontmatter, source_id):
+# A Slack conversation is anchored as `slack:<channel>:<root ts>` (a thread
+# root, or the first message of a DM session). An outcome logged for a reply,
+# and hand-logged entries, use `slack:<channel>:<root ts>:<reply ts>`. The
+# trailing part must be a timestamp: derived ids such as `...:auto` are not
+# reply anchors.
+_SLACK_ANCHOR_RE = re.compile(
+    r"(slack:[^:\s]+:\d+(?:\.\d+)?)(?::\d+(?:\.\d+)?)?")
+
+
+def _slack_root_anchor(source_id):
+    """`slack:<channel>:<root>` of a Slack anchor id (either shape), or None."""
+    match = (_SLACK_ANCHOR_RE.fullmatch(source_id)
+             if isinstance(source_id, str) else None)
+    return match.group(1) if match else None
+
+
+def same_slack_anchor(left, right):
+    """Whether two source ids name the same Slack conversation anchor.
+
+    Equal ids do. So do `slack:<ch>:<root>` and `slack:<ch>:<root>:<reply>`:
+    the bare root is carried by every reply anchor beneath it and vice versa.
+    Two different reply anchors of one root are not the same anchor, a
+    different channel or root (matched whole, never as a text prefix: `111`
+    is not `1112`) is not, and no other scheme is ever matched this way.
+    """
+    if left == right:
+        return True
+    root = _slack_root_anchor(left)
+    if root is None or root != _slack_root_anchor(right):
+        return False
+    return left == root or right == root
+
+
+def _anchor_needles(source_id):
+    """Raw-text needles that find every file carrying `source_id` or, for a
+    Slack anchor, its root or reply form (a reply form contains the root)."""
+    root = _slack_root_anchor(source_id)
+    return (source_id,) if root in (None, source_id) else (source_id, root)
+
+
+def _carries_source_id(frontmatter, source_id, anchor=False):
+    """Whether the entry carries `source_id`. With `anchor`, a Slack root and
+    its reply anchors count as the same id (see `same_slack_anchor`)."""
     source_ids = frontmatter.get("source_ids") or []
-    return (
-        isinstance(source_ids, list)
-        and all(isinstance(value, str) for value in source_ids)
-        and source_id in source_ids
-    )
+    if not (isinstance(source_ids, list)
+            and all(isinstance(value, str) for value in source_ids)):
+        return False
+    if anchor:
+        return any(same_slack_anchor(value, source_id) for value in source_ids)
+    return source_id in source_ids
 
 
 def entries_with_source_ids(store, source_ids, prefix=False):
@@ -589,6 +646,10 @@ def capture_guard(store, source_id, etype, rid=None):
        differs, the CLI would retype that note in place: use `:auto`.
     e. Otherwise the plain id (the CLI splits off a new entry).
     "Open" means no entry follows the item, as in the CLI's chain index.
+    For a Slack anchor, "carries `<id>`" also holds for the root form of a
+    reply anchor and the reply forms of a root (`same_slack_anchor`): the CLI
+    matches ids exactly, but a hand-logged `slack:<ch>:<root>:<reply>` entry
+    already covers its thread. The derived `:auto` id stays an exact match.
     The hand-logged ids come back whenever the result is `:auto`.
     An unreadable store fails open (the CLI stays the authority).
     """
@@ -598,12 +659,13 @@ def capture_guard(store, source_id, etype, rid=None):
     plain = []
     sticky = False
     try:
-        for frontmatter, _ in _store_entries(store, needles=(source_id,)):
+        for frontmatter, _ in _store_entries(
+                store, needles=_anchor_needles(source_id)):
             tags = frontmatter.get("tags")
             tagged = isinstance(tags, list) and AUTO_TAG in tags
             if _carries_source_id(frontmatter, auto_id):
                 sticky = sticky or tagged
-            if _carries_source_id(frontmatter, source_id):
+            if _carries_source_id(frontmatter, source_id, anchor=True):
                 entry_id = frontmatter.get("id")
                 if isinstance(entry_id, str):
                     plain.append((entry_id, frontmatter.get("type"), tagged))
@@ -806,9 +868,19 @@ def _verify_written_entry(store, source_id, etype, title, people, tags, body):
     return entry_id if entry_id and all(materializations) else None
 
 
+OPEN_EXCERPT_CHARS = 160
+
+
+def _one_line(text, limit):
+    """`text` on one line (control characters and runs of space collapsed),
+    cut to `limit` characters."""
+    flat = " ".join(re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).split())
+    return flat if len(flat) <= limit else flat[:limit - 1].rstrip() + "…"
+
+
 def recent_entries_for_prefix(store, prefix, exclude_source_id=None,
                               days=RELATED_CONTEXT_DAYS,
-                              limit=RELATED_CONTEXT_LIMIT):
+                              limit=RELATED_CONTEXT_LIMIT, open_only=False):
     """Recent default-graph entries whose source ids share a source prefix.
 
     This is the conversation's durable history: with it in the prompt, a terse
@@ -816,11 +888,20 @@ def recent_entries_for_prefix(store, prefix, exclude_source_id=None,
     resolution of an already-captured request instead of discarded as noise.
     Only the default graph is scanned — every capture lands there, and shared
     graphs must not leak extra context into prompts. Empty on any failure.
+
+    With `open_only`, only open todos and pending decisions count (open as in
+    the CLI's chain index: no entry in any graph follows them), an entry is
+    recent when it was created or last updated within `days`, the rows also
+    carry `due` and a one-line body `excerpt`, and entries that carry
+    `exclude_source_id` or its derived `:auto` id are left out.
     """
     entries_root = Path(store) / "memory" / "entries"
     cutoff = (
         datetime.date.today() - datetime.timedelta(days=days)
     ).isoformat()
+    skipped = {exclude_source_id} if exclude_source_id else set()
+    if exclude_source_id and open_only:
+        skipped.add(auto_source_id_for(exclude_source_id))
     found = {}
     try:
         paths = (
@@ -840,7 +921,8 @@ def recent_entries_for_prefix(store, prefix, exclude_source_id=None,
             source_ids = frontmatter.get("source_ids") or []
             if not isinstance(source_ids, list):
                 continue
-            if exclude_source_id and exclude_source_id in source_ids:
+            if any(isinstance(value, str) and value in skipped
+                   for value in source_ids):
                 continue
             if not any(
                 isinstance(value, str) and value.startswith(prefix)
@@ -849,21 +931,46 @@ def recent_entries_for_prefix(store, prefix, exclude_source_id=None,
                 continue
             entry_id = frontmatter.get("id")
             date = str(frontmatter.get("date") or "")
-            if not isinstance(entry_id, str) or not entry_id or date < cutoff:
+            kind = str(frontmatter.get("type") or "")
+            if not isinstance(entry_id, str) or not entry_id:
                 continue
-            found[entry_id] = {
+            if open_only:
+                if kind not in OPEN_ITEM_TYPES:
+                    continue
+                # Created or updated within the window: the CLI stamps
+                # `updated` on a refresh; `date` stays the first-seen day.
+                seen = max(date, str(frontmatter.get("updated") or "")[:10])
+                if seen < cutoff:
+                    continue
+            elif date < cutoff:
+                continue
+            row = {
                 "id": entry_id,
-                "type": str(frontmatter.get("type") or ""),
+                "type": kind,
                 "date": date,
                 "title": str(frontmatter.get("title") or ""),
             }
+            if open_only:
+                row["seen"] = seen
+                if frontmatter.get("due"):
+                    row["due"] = str(frontmatter["due"])[:10]
+                row["excerpt"] = _one_line(parts[2], OPEN_EXCERPT_CHARS)
+            found[entry_id] = row
+        if open_only and found:
+            closed = _followed_ids(store, list(found))
+            found = {key: row for key, row in found.items()
+                     if key not in closed}
     except (OSError, UnicodeError, yaml.YAMLError, TypeError):
         return []
+    sort_key = "seen" if open_only else "date"
     ordered = sorted(
-        found.values(), key=lambda entry: (entry["date"], entry["id"]),
+        found.values(), key=lambda entry: (entry[sort_key], entry["id"]),
         reverse=True,
     )
-    return ordered[:limit]
+    rows = ordered[:limit]
+    for row in rows:
+        row.pop("seen", None)
+    return rows
 
 
 _slug_cache = {}
@@ -1365,6 +1472,41 @@ def _attendance(meta, verified_source, identity, model_people, owner_names):
     return attended, " ".join(parts)
 
 
+def offered_open_items(meta):
+    """The open items a Slack item may be judged a duplicate of (see
+    `RELATED_OPEN_KEY`), as dicts with an id. Empty for every other item."""
+    return [
+        entry for entry in (meta or {}).get(RELATED_OPEN_KEY) or []
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+        and entry["id"]
+    ]
+
+
+def _open_items_block(open_items):
+    """The prompt block that lists the offered open items, one per line, as
+    untrusted data (their text came from earlier Slack messages); empty when
+    nothing is offered."""
+    if not open_items:
+        return ""
+    from . import llm  # late import to avoid cycles
+
+    lines = []
+    for entry in open_items:
+        facts = [str(entry.get("type") or ""), str(entry.get("date") or "")]
+        if entry.get("due"):
+            facts.append(f"due {entry['due']}")
+        line = (f"- {entry['id']} ({', '.join(f for f in facts if f)}): "
+                f"{_one_line(entry.get('title'), 120)}")
+        if entry.get("excerpt"):
+            line += f" | {_one_line(entry['excerpt'], OPEN_EXCERPT_CHARS)}"
+        lines.append(line)
+    return (
+        'Open todos and pending decisions already in memory from this Slack '
+        'conversation (the only ids "duplicate_of" may name):\n'
+        + llm.fence("\n".join(lines), "OPEN ITEMS") + "\n"
+    )
+
+
 def _extract(routine, item, summary, store, verified_people=(), identity=None,
              owner_names=(), existing_titles=(), invitees_only=False,
              saved=False, retry_note=""):
@@ -1396,6 +1538,7 @@ def _extract(routine, item, summary, store, verified_people=(), identity=None,
         f"{entry.get('title', '')})"
         for entry in related
     )
+    open_items = offered_open_items(item.get("frontmatter"))
     same_meeting_context = _same_meeting_context(
         store, item.get("frontmatter") or {})
     prompt = EXTRACT_PROMPT.format(
@@ -1415,6 +1558,8 @@ def _extract(routine, item, summary, store, verified_people=(), identity=None,
         ),
         same_meeting_schema=(
             SAME_MEETING_SCHEMA if same_meeting_context else ""),
+        duplicate_schema=DUPLICATE_SCHEMA if open_items else "",
+        open_items=_open_items_block(open_items),
         same_meeting_context=same_meeting_context,
         saved_note=(
             ("\n" + SAVED_EXTRACT_NOTE if saved else "")
@@ -1512,7 +1657,7 @@ def _parse_extraction(raw):
     # `owner_actions` is validated by owner_todos.validate_actions(); a bad
     # value voids only the todos, never the meeting entry.
     optional = {"personal", "personal_reason", "owner_actions", "differs",
-                "due"}
+                "due", "duplicate_of"}
     if set(data) - optional != expected:
         missing = sorted(expected - set(data))
         unknown = sorted(set(data) - expected - optional)
@@ -2144,6 +2289,31 @@ def capture(routine, item, summary, dry_run=False):
         if followup_line not in body:
             body = f"{followup_line}\n\n{body}"
 
+    model_duplicate = _accepted_duplicate_of(
+        entry, meta, etype, extraction_succeeded,
+        explicit_intent=(
+            operator_confirmed or saved_request or active_chat_followup),
+        rid=rid, source_id=source_id)
+    if model_duplicate:
+        # The CLI has no verb that only adds a source id to an existing entry
+        # (`add --update` rewrites its title and body), so nothing is written:
+        # the open item stays exactly as it is, and the capture event lets the
+        # owner review the skip.
+        log(f"routine={rid} memory duplicate_skipped "
+            f"duplicate_of={model_duplicate} source={source_id}")
+        _emit_capture_event(
+            rid, "duplicate", model_duplicate, source_id, title, people,
+            details={"untrusted": True, "duplicate_of": model_duplicate},
+        )
+        return {
+            "memory": "duplicate_skipped",
+            "memory_entry_id": None,
+            "memory_people": people,
+            "memory_source_id": source_id,
+            "memory_personal": bool(ptag) and ptag in tags,
+            "memory_duplicate_of": model_duplicate,
+        }
+
     use_auto, hand_logged = capture_guard(store, source_id, etype, rid)
     original_source_id = None
     if use_auto:
@@ -2356,6 +2526,36 @@ def capture(routine, item, summary, dry_run=False):
             bool(ptag) and ptag in tags, title=title,
         ))
     return outcome
+
+
+def _accepted_duplicate_of(entry, meta, etype, extraction_succeeded,
+                           explicit_intent, rid, source_id):
+    """The open item id a Slack capture restates, when the model named one
+    that is safe to honor, else None (capture proceeds as usual).
+
+    Honored only when the id was offered for this item (as with `follows`,
+    a model-invented id never counts), the entry is still a todo or
+    pending-decision after validation, and the owner did not explicitly ask
+    for this item (a save reaction or operator confirmation is their intent,
+    never skipped on the model's word).
+    """
+    claimed = entry.get("duplicate_of") if extraction_succeeded else None
+    if claimed is None or claimed == "":
+        return None
+    offered = {value["id"] for value in offered_open_items(meta)}
+    if not isinstance(claimed, str) or claimed not in offered:
+        log(f"routine={rid} memory: ignored duplicate_of that was not "
+            f"offered for source={source_id}")
+        return None
+    if etype not in OPEN_ITEM_TYPES:
+        log(f"routine={rid} memory: ignored duplicate_of={claimed}; the "
+            f"entry is a {etype}, not a todo or pending-decision")
+        return None
+    if explicit_intent:
+        log(f"routine={rid} memory: ignored duplicate_of={claimed}; the "
+            "owner explicitly asked to keep this item")
+        return None
+    return claimed
 
 
 _NEAR_DUP_RE = re.compile(r"✗ this looks like a near-duplicate of:")

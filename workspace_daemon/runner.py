@@ -2647,6 +2647,55 @@ def _run_owned(routine, claims, processed, label_catalog, dry_run, totals,
     return failed_source_keys
 
 
+SLACK_KINDS = ("slack", "slack_mcp")
+_SLACK_CHANNEL_RE = re.compile(r"[A-Za-z0-9]+")
+
+
+def _slack_channel_of(item):
+    """The Slack conversation id of an item: its `slack_channel`, else the
+    channel in its `slack:<channel>:...` source id. None when neither is a
+    plain id (a prefix built from anything else could match too much)."""
+    channel = (item.get("frontmatter") or {}).get("slack_channel")
+    if not isinstance(channel, str):
+        parts = str(item.get("source_id") or "").split(":")
+        channel = parts[1] if len(parts) > 2 and parts[0] == "slack" else None
+    return channel if isinstance(channel, str) \
+        and _SLACK_CHANNEL_RE.fullmatch(channel) else None
+
+
+def _attach_open_slack_items(routine, item):
+    """Offer a Slack item the open todos and pending decisions already in
+    memory from the same conversation (source ids `slack:<channel>:`), so the
+    extraction can tell that it restates one of them (`duplicate_of`).
+
+    The list is a separate key from `related_memory_entries`: the first-pass
+    summary and `follows` (which can close a todo) are not affected.
+    Enrichment only: any lookup failure leaves the item unchanged.
+    """
+    cfg = memory_sink.memory_cfg(routine)
+    channel = _slack_channel_of(item)
+    if not cfg or not channel:
+        return
+    try:
+        open_items = memory_sink.recent_entries_for_prefix(
+            cfg["store"], f"slack:{channel}:",
+            exclude_source_id=item.get("source_id"), open_only=True,
+        )
+    except Exception as exc:
+        log(
+            f"routine={routine['id']} WARN open-item lookup failed "
+            f"for slack:{channel}: {exc}"
+        )
+        return
+    if open_items:
+        item.setdefault("frontmatter", {})[
+            memory_sink.RELATED_OPEN_KEY] = open_items
+        log(
+            f"routine={routine['id']} id={item['id']} offered "
+            f"{len(open_items)} open item(s) from slack:{channel}"
+        )
+
+
 def _attach_related_memories(routine, source, item):
     """Give Chat items their conversation's recent durable memories as context.
 
@@ -2655,6 +2704,9 @@ def _attach_related_memories(routine, source, item):
     Enrichment only: any lookup failure leaves the item unchanged.
     """
     kind = source.get("kind")
+    if kind in SLACK_KINDS:
+        _attach_open_slack_items(routine, item)
+        return
     if kind not in ("gchat", "whatsapp"):
         return
     cfg = memory_sink.memory_cfg(routine)

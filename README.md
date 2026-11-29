@@ -187,6 +187,40 @@ per run; if it cannot be resolved, mention/authored evidence is unavailable
 and only the structural signals (direct message, channel rule) can qualify an
 item.
 
+### Slack restatements of an open item
+
+One promise in one conversation can be captured again under another anchor: a
+DM session anchor, a thread root, a hand-logged `slack:<channel>:<root>:<reply>`
+id, or a new session the next day with reworded text. The store matches source
+ids exactly, so none of these merge. Three things keep them from piling up:
+
+- **Open items are offered.** For a `slack` or `slack_mcp` item the runner
+  lists the open todos and pending decisions whose source ids start with
+  `slack:<same channel>:`, created or updated in the last 14 days (newest
+  first, at most 8; open means no entry follows them). Each shows its id, type,
+  title, due date and a one-line body excerpt, fenced as untrusted data in the
+  extraction prompt. The lookup reads the store files; any failure offers
+  nothing. The item's own anchor (and its `:auto` id) is not offered: the store
+  already refreshes or settles that entry. This list is separate from the
+  related entries of Chat sources: it does not reach the first-pass summary and
+  `follows` still cannot name it.
+- **`duplicate_of` verdict.** The extraction may return `duplicate_of`: the id
+  of an offered item that this todo or pending-decision clearly restates (same
+  ask, same people). The prompt tells the model to leave it out for a new or
+  different ask in the same conversation and whenever it is unsure. The sink
+  honors it only for an id that was offered for this item, only while the entry
+  is still a todo or pending-decision, and never for an item the owner saved
+  with a reaction or confirmed. It then writes nothing: the open item is not
+  closed, edited or re-dated, and the log says `memory duplicate_skipped
+  duplicate_of=<id> source=<id>`. The ledger outcome is `duplicate_skipped` with
+  `memory_duplicate_of`, and one `duplicate` capture event shows the skip in the
+  inbox for review. The store has no verb that only adds a source id to an
+  existing entry, so the new source id is not recorded on it.
+- **Anchor match.** For the `slack:` scheme only, the capture guard reads
+  `slack:<channel>:<root>` and `slack:<channel>:<root>:<reply ts>` as one
+  anchor, at a `:` boundary and with a timestamp reply part (`111` is not
+  `1112`; `...:auto` is not a reply). Every other scheme still matches exactly.
+
 ## Requirements
 
 | | |
