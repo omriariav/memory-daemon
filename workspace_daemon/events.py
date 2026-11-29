@@ -35,7 +35,7 @@ adds `"reason": "model"`, `"excerpt"` (one line, at most 160 characters),
 `"due"` (when the item had one) and one `owner_actions_not_filed` line
 `<title> (due X): <excerpt>` for what was not saved; its event id ignores the
 time, so a later message of the same thread judged a duplicate of the same
-entry repeats the same id. The inbox shows it as a REVIEW row.
+entry, with the same due date, repeats the same id. The inbox shows it as a REVIEW row.
 A capture of a meeting matched to a calendar event adds `details`
 `{"calendar_event_id": str, "attendee_count": int}` on "new" and "update":
 the event's human attendees including the owner, rooms excluded. The count is
@@ -169,13 +169,14 @@ def event_id(source_id, memory_id, kind, ts, salt=None):
 
 
 def build(routine_id, kind, memory_id, source_id, title, people, ts=None,
-          details=None, salt=None, stable=False):
-    """`stable` makes the id independent of the time (the repeated lines of
-    one (source_id, memory_id, kind) share it)."""
+          details=None, salt=None, stable=None):
+    """`stable` (a string) makes the id independent of the time: lines with
+    the same (source_id, memory_id, kind, stable) share it."""
     ts = ts or utc_now_iso()
     event = {
         "v": SCHEMA_VERSION,
-        "id": (event_id(source_id, memory_id, kind, "", "stable") if stable
+        "id": (event_id(source_id, memory_id, kind, "", f"stable|{stable}")
+               if stable is not None
                else event_id(source_id, memory_id, kind, ts, salt)),
         "ts": ts,
         "source": source_of(source_id),

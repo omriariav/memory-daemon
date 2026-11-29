@@ -221,7 +221,8 @@ ids exactly, so none of these merge. Two things keep them from piling up:
   `reason: "model"`, the dropped item's `due` and `excerpt`, and one
   `owner_actions_not_filed` line (`<title> (due X): <excerpt>`) so the row
   shows what was not saved. The event id ignores the time, so a later message
-  of the same thread judged a duplicate of the same entry adds no second row.
+  of the same thread judged a duplicate of the same entry, with the same due
+  date, adds no second row.
   The store has no verb that only adds a source id to an existing entry, so
   the new source id is not recorded on it.
 

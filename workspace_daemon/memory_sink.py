@@ -2261,7 +2261,7 @@ def capture(routine, item, summary, dry_run=False):
         log(f"routine={rid} memory duplicate_skipped "
             f"duplicate_of={model_duplicate} source={source_id}")
         due = _entry_due(routine, item, entry, etype)
-        excerpt = _one_line(entry.get("body") or summary, OPEN_EXCERPT_CHARS)
+        excerpt = _one_line(body, OPEN_EXCERPT_CHARS)  # redacted like the entry
         line = _one_line(title, 120) + (f" (due {due})" if due else "")
         details = {
             "untrusted": True, "duplicate_of": model_duplicate,
@@ -2270,11 +2270,12 @@ def capture(routine, item, summary, dry_run=False):
         }
         if due:
             details["due"] = due
-        # One review row per (source, matched entry): a later message of the
-        # same thread judged a duplicate of the same entry adds no new row.
+        # One review row per (source, matched entry, due): a later message of
+        # the same thread judged a duplicate of the same entry with the same
+        # due date adds no new row; a new due date still shows.
         _emit_capture_event(
             rid, "duplicate", model_duplicate, source_id, title, people,
-            details=details, stable=True,
+            details=details, stable=due or "",
         )
         return {
             "memory": "duplicate_skipped",
@@ -2736,10 +2737,11 @@ def _capture_details(meta, snippet=None):
 
 
 def _emit_capture_event(rid, kind, entry_id, source_id, title, people,
-                        details=None, stable=False):
+                        details=None, stable=None):
     """Append a capture event to state/events.jsonl (best effort). With
-    `stable`, the event id ignores the time, so a repeat of the same
-    (source id, entry id, kind) is the same event and a reader drops it."""
+    `stable` (a string), the event id ignores the time, so a repeat of the
+    same (source id, entry id, kind, stable) is the same event and a reader
+    drops it."""
     from . import events  # late import to avoid cycles
     from . import llm
 

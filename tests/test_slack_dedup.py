@@ -3,7 +3,6 @@
 All data is synthetic: invented channel ids, timestamps, titles and bodies.
 """
 import datetime
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -609,7 +608,7 @@ class DuplicateOfCaptureTest(unittest.TestCase):
             details["owner_actions_not_filed"],
             ["Review the draft again (due 2026-12-05): "
              "Sam will review the draft soon."])
-        self.assertTrue(emit.call_args.kwargs["stable"])
+        self.assertEqual(emit.call_args.kwargs["stable"], "2026-12-05")
 
     def test_event_line_without_a_due_date(self):
         _, _, emit, _ = self.run_capture(self.extraction(
@@ -636,35 +635,57 @@ class DuplicateOfCaptureTest(unittest.TestCase):
         texts = [row["text"] for row in thread]
         self.assertTrue(any("Review the draft again" in t for t in texts))
 
-    def test_a_repeat_for_the_same_source_and_entry_is_the_same_event(self):
+    def emit_real(self, base, stamp, due):
+        with mock.patch("workspace_daemon.llm.base_dir",
+                        return_value=str(base)), \
+                mock.patch("workspace_daemon.events.utc_now_iso",
+                           return_value=stamp):
+            memory_sink._emit_capture_event(
+                "r", "duplicate", self.OFFERED_ID, ROOT, "t", [],
+                details={"untrusted": True}, stable=due)
+
+    def test_a_repeat_with_the_same_due_is_one_inbox_event(self):
+        from workspace_daemon.inbox import sources
         base = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(base, True))
-        ids = []
-        for stamp in ("2026-11-28T10:00:00Z", "2026-11-29T10:00:00Z"):
-            with mock.patch("workspace_daemon.llm.base_dir",
-                            return_value=str(base)), \
-                    mock.patch("workspace_daemon.shell.utc_now_iso",
-                               return_value=stamp), \
-                    mock.patch("workspace_daemon.events.utc_now_iso",
-                               return_value=stamp):
-                memory_sink._emit_capture_event(
-                    "r", "duplicate", self.OFFERED_ID, ROOT, "t", [],
-                    details={"untrusted": True}, stable=True)
-        lines = (base / "state" / "events.jsonl").read_text().splitlines()
-        ids = [json.loads(line)["id"] for line in lines]
-        self.assertEqual(len(ids), 2)
-        self.assertEqual(ids[0], ids[1])
+        self.emit_real(base, "2026-11-28T10:00:00Z", "2026-12-05")
+        self.emit_real(base, "2026-11-29T10:00:00Z", "2026-12-05")
+        self.assertEqual(len(sources.read_events(base)), 1)
+
+    def test_a_new_due_date_is_a_new_inbox_event(self):
+        from workspace_daemon.inbox import sources
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(base, True))
+        self.emit_real(base, "2026-11-28T10:00:00Z", "2026-12-05")
+        self.emit_real(base, "2026-11-29T10:00:00Z", "2026-12-12")
+        self.emit_real(base, "2026-11-29T11:00:00Z", "")
+        self.emit_real(base, "2026-11-29T12:00:00Z", "")
+        events_read = sources.read_events(base)
+        self.assertEqual(len(events_read), 3)
+        self.assertEqual(len({e["id"] for e in events_read}), 3)
 
     def test_a_different_entry_or_source_is_a_different_event(self):
         from workspace_daemon import events
-        base = events.build("r", "duplicate", "a", ROOT, "t", [], stable=True)
+        base = events.build("r", "duplicate", "a", ROOT, "t", [], stable="")
         other_entry = events.build("r", "duplicate", "b", ROOT, "t", [],
-                                   stable=True)
+                                   stable="")
         other_source = events.build("r", "duplicate", "a", REPLY, "t", [],
-                                    stable=True)
+                                    stable="")
+        other_due = events.build("r", "duplicate", "a", ROOT, "t", [],
+                                 stable="2026-12-05")
         plain = events.build("r", "duplicate", "a", ROOT, "t", [])
         self.assertEqual(len({base["id"], other_entry["id"],
-                              other_source["id"], plain["id"]}), 4)
+                              other_source["id"], other_due["id"],
+                              plain["id"]}), 5)
+
+    def test_the_excerpt_is_redacted_like_the_entry(self):
+        _, _, emit, _ = self.run_capture(self.extraction(
+            duplicate_of=self.OFFERED_ID,
+            body="Sam will review the draft. SSN 123-45-6789 on file."))
+        details = emit.call_args.kwargs["details"]
+        self.assertNotIn("123-45-6789", details["excerpt"])
+        self.assertIn("[ID]", details["excerpt"])
+        self.assertNotIn("123-45-6789", details["owner_actions_not_filed"][0])
 
 
 class OwnAnchorTest(unittest.TestCase):
