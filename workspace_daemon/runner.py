@@ -2680,6 +2680,7 @@ def _attach_open_slack_items(routine, item):
         open_items = memory_sink.recent_entries_for_prefix(
             cfg["store"], f"slack:{channel}:",
             exclude_source_id=item.get("source_id"), open_only=True,
+            skip_tag=memory_sink.personal.personal_tag(cfg),
         )
     except Exception as exc:
         log(

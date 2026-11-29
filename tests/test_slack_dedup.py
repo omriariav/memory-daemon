@@ -3,6 +3,7 @@
 All data is synthetic: invented channel ids, timestamps, titles and bodies.
 """
 import datetime
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -51,116 +52,58 @@ def write_entry(store, entry_id, source_ids, etype="todo", date=None,
     (entries / f"{entry_id}.md").write_text("\n".join(lines), encoding="utf-8")
 
 
-class SlackAnchorMatchTest(unittest.TestCase):
-    def test_root_and_reply_anchor_match_in_both_directions(self):
-        self.assertTrue(memory_sink.same_slack_anchor(ROOT, REPLY))
-        self.assertTrue(memory_sink.same_slack_anchor(REPLY, ROOT))
-        self.assertTrue(memory_sink.same_slack_anchor(ROOT, ROOT))
-        self.assertTrue(memory_sink.same_slack_anchor(REPLY, REPLY))
+class CaptureGuardIsExactTest(unittest.TestCase):
+    """The CLI matches source ids exactly, so the guard must too: a reply
+    anchor never reroutes a root capture onto `<root>:auto`."""
 
-    def test_other_channel_never_matches(self):
-        other = f"slack:{OTHER_CHANNEL}:1700000000.000100"
-        self.assertFalse(memory_sink.same_slack_anchor(other, REPLY))
-        self.assertFalse(memory_sink.same_slack_anchor(REPLY, other))
-        self.assertFalse(memory_sink.same_slack_anchor(
-            other + ":1700000300.000200", ROOT))
-
-    def test_match_is_on_a_colon_boundary_not_a_text_prefix(self):
-        self.assertFalse(memory_sink.same_slack_anchor(
-            "slack:C1:111", "slack:C1:1112"))
-        self.assertFalse(memory_sink.same_slack_anchor(
-            "slack:C1:1112", "slack:C1:111"))
-        self.assertFalse(memory_sink.same_slack_anchor(
-            "slack:C1:111", "slack:C1:1112:5"))
-        self.assertFalse(memory_sink.same_slack_anchor(
-            "slack:C1:1112:5", "slack:C1:111"))
-        self.assertTrue(memory_sink.same_slack_anchor(
-            "slack:C1:111", "slack:C1:111:5"))
-
-    def test_two_different_replies_of_one_root_are_not_the_same_anchor(self):
-        self.assertFalse(memory_sink.same_slack_anchor(
-            f"{ROOT}:1700000300.000200", f"{ROOT}:1700000400.000300"))
-
-    def test_a_derived_id_is_not_a_reply_anchor(self):
-        self.assertFalse(memory_sink.same_slack_anchor(ROOT, f"{ROOT}:auto"))
-        self.assertFalse(memory_sink.same_slack_anchor(
-            ROOT, f"{ROOT}:followup-open"))
-
-    def test_other_schemes_stay_exact(self):
-        for left, right in (
-            ("gmail:abc", "gmail:abc:def"),
-            ("gchat:AAA:daily:2026-11-01", "gchat:AAA:daily:2026-11-01:9"),
-            ("whatsapp:chat1:1", "whatsapp:chat1:1:2"),
-            ("mila:123", "mila:123:456"),
-        ):
-            self.assertFalse(memory_sink.same_slack_anchor(left, right))
-            self.assertFalse(memory_sink.same_slack_anchor(right, left))
-            self.assertTrue(memory_sink.same_slack_anchor(left, left))
-
-    def test_default_carry_check_is_still_exact(self):
-        frontmatter = {"source_ids": [REPLY]}
-        self.assertFalse(memory_sink._carries_source_id(frontmatter, ROOT))
-        self.assertTrue(memory_sink._carries_source_id(frontmatter, REPLY))
-        self.assertTrue(
-            memory_sink._carries_source_id(frontmatter, ROOT, anchor=True))
-        self.assertFalse(memory_sink._carries_source_id(
-            {"source_ids": ["gmail:abc:def"]}, "gmail:abc", anchor=True))
-        self.assertFalse(memory_sink._carries_source_id(
-            {"source_ids": [REPLY, 7]}, ROOT, anchor=True))
-
-
-class CaptureGuardAnchorTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.store = self.tmp.name
 
-    def hand(self, entry_id, source_id, etype="note"):
-        write_entry(self.store, entry_id, [source_id], etype=etype,
+    def test_hand_logged_reply_anchor_does_not_guard_a_root_capture(self):
+        write_entry(self.store, "hand-note", [REPLY], etype="note",
                     tags=["manual"])
-
-    def test_hand_logged_reply_anchor_guards_a_root_capture(self):
-        self.hand("hand-note", REPLY)
-        self.assertEqual(
-            memory_sink.capture_guard(self.store, ROOT, "note"),
-            (True, ["hand-note"]))
-
-    def test_hand_logged_root_guards_a_reply_capture(self):
-        self.hand("hand-note", ROOT)
-        self.assertEqual(
-            memory_sink.capture_guard(self.store, REPLY, "note"),
-            (True, ["hand-note"]))
-
-    def test_other_channel_and_longer_root_are_not_carriers(self):
-        self.hand("elsewhere",
-                  f"slack:{OTHER_CHANNEL}:1700000000.000100:1700000300.000200")
-        self.hand("longer", "slack:C1:1112:5")
         self.assertEqual(
             memory_sink.capture_guard(self.store, ROOT, "note"), (False, []))
-        self.assertEqual(
-            memory_sink.capture_guard(self.store, "slack:C1:111", "note"),
-            (False, []))
 
-    def test_other_schemes_stay_exact(self):
-        self.hand("mail-note", "gmail:abc:def")
+    def test_hand_logged_root_does_not_guard_a_reply_capture(self):
+        write_entry(self.store, "hand-note", [ROOT], etype="note",
+                    tags=["manual"])
         self.assertEqual(
-            memory_sink.capture_guard(self.store, "gmail:abc", "note"),
-            (False, []))
+            memory_sink.capture_guard(self.store, REPLY, "note"), (False, []))
 
-    def test_the_derived_id_is_still_matched_exactly(self):
-        # An earlier derived capture keeps the thread on `:auto`; the plain
-        # root must not read that id as one of its own reply anchors.
-        self.hand("hand-decision", ROOT, etype="decision")
-        write_entry(self.store, "daemon", [f"{ROOT}:auto"], etype="decision",
+    def test_case_a_daemon_note_with_a_hand_reply_note(self):
+        write_entry(self.store, "D", [ROOT], etype="note",
                     tags=["auto-captured"])
-        self.assertEqual(
-            memory_sink.capture_guard(self.store, ROOT, "note"),
-            (True, ["hand-decision"]))
-
-    def test_open_reply_anchored_todo_keeps_the_plain_id(self):
-        write_entry(self.store, "open-todo", [REPLY], tags=["manual"])
+        write_entry(self.store, "H", [REPLY], etype="note", tags=["manual"])
         self.assertEqual(
             memory_sink.capture_guard(self.store, ROOT, "note"), (False, []))
+
+    def test_case_b_daemon_open_todo_with_a_resolved_hand_reply_todo(self):
+        write_entry(self.store, "D", [ROOT], etype="todo",
+                    tags=["auto-captured"])
+        write_entry(self.store, "H", [REPLY], etype="todo", tags=["manual"])
+        write_entry(self.store, "X", ["gmail:x"], etype="achievement",
+                    tags=["manual"], follows=["H"])
+        self.assertEqual(
+            memory_sink.capture_guard(self.store, ROOT, "todo"), (False, []))
+
+    def test_case_c_daemon_decision_with_a_hand_reply_decision(self):
+        write_entry(self.store, "D", [ROOT], etype="decision",
+                    tags=["auto-captured"])
+        write_entry(self.store, "H", [REPLY], etype="decision",
+                    tags=["manual"])
+        self.assertEqual(
+            memory_sink.capture_guard(self.store, ROOT, "decision"),
+            (False, []))
+
+    def test_an_exact_hand_logged_carrier_still_guards(self):
+        write_entry(self.store, "hand-note", [ROOT], etype="note",
+                    tags=["manual"])
+        self.assertEqual(
+            memory_sink.capture_guard(self.store, ROOT, "note"),
+            (True, ["hand-note"]))
 
 
 class OpenItemsLookupTest(unittest.TestCase):
@@ -264,6 +207,23 @@ class OpenItemsLookupTest(unittest.TestCase):
         write_entry(self.store, "reply-anchored", [REPLY])
         self.assertEqual(self.ids(exclude_source_id=ROOT), ["reply-anchored"])
 
+    def test_personal_entries_are_skipped_only_with_a_skip_tag(self):
+        write_entry(self.store, "private", [ROOT],
+                    tags=["auto-captured", "personal"])
+        write_entry(self.store, "work", [ROOT])
+        self.assertEqual(self.ids(skip_tag="personal"), ["work"])
+        self.assertEqual(sorted(self.ids()), ["private", "work"])
+
+    def test_entries_without_the_prefix_are_not_parsed(self):
+        write_entry(self.store, "elsewhere", ["gmail:abc"])
+        entries = Path(self.store, "memory", "entries", "2026", "11")
+        (entries / "other.md").write_text(
+            "---\nid: [unclosed\nsource_ids: [gmail:abc]\n---\nx\n")
+        with mock.patch.object(memory_sink.yaml, "safe_load",
+                               wraps=memory_sink.yaml.safe_load) as load:
+            self.assertEqual(self.lookup(), [])
+        load.assert_not_called()
+
     def test_unreadable_store_is_empty(self):
         entries = Path(self.store, "memory", "entries", "2026", "11")
         entries.mkdir(parents=True)
@@ -308,7 +268,7 @@ class AttachOpenSlackItemsTest(unittest.TestCase):
             lookup, _ = self.attach(kind, item)
             lookup.assert_called_once_with(
                 "/store", f"slack:{CHANNEL}:", exclude_source_id=ROOT,
-                open_only=True)
+                open_only=True, skip_tag="personal")
             self.assertEqual(
                 item["frontmatter"][memory_sink.RELATED_OPEN_KEY], self.ROWS)
 
@@ -356,6 +316,16 @@ class AttachOpenSlackItemsTest(unittest.TestCase):
         ):
             lookup, _ = self.attach("slack", item)
             lookup.assert_not_called()
+
+    def test_the_configured_personal_tag_is_the_skip_tag(self):
+        routine = {"id": "r", "memory": {
+            "store": "/store", "personal_tag": "private-stuff"}}
+        with mock.patch.object(
+            memory_sink, "recent_entries_for_prefix", return_value=[]
+        ) as lookup, mock.patch.object(runner, "log"):
+            runner._attach_related_memories(
+                routine, {"kind": "slack"}, self.item())
+        self.assertEqual(lookup.call_args.kwargs["skip_tag"], "private-stuff")
 
     def test_no_memory_config_means_no_lookup(self):
         item = self.item()
@@ -516,8 +486,9 @@ class DuplicateOfCaptureTest(unittest.TestCase):
         self.assertEqual(emit.call_args.args[1], "duplicate")
         self.assertEqual(emit.call_args.args[2], self.OFFERED_ID)
         self.assertEqual(emit.call_args.args[3], ROOT)
-        self.assertEqual(emit.call_args.kwargs["details"],
-                         {"untrusted": True, "duplicate_of": self.OFFERED_ID})
+        details = emit.call_args.kwargs["details"]
+        self.assertTrue(details["untrusted"])
+        self.assertEqual(details["duplicate_of"], self.OFFERED_ID)
 
     def test_an_unoffered_id_is_ignored_and_the_capture_proceeds(self):
         out, calls, emit, logged = self.run_capture(
@@ -612,11 +583,244 @@ class DuplicateOfCaptureTest(unittest.TestCase):
 
     def test_a_duplicate_verdict_never_adds_follows(self):
         # `follows` can close a todo; only related_memory_entries feed it, so
-        # an offered open item is not a follows target.
+        # an offered open item is not a follows target, and a skip writes
+        # nothing at all.
         out, calls, _, _ = self.run_capture(self.extraction(
             follows=[self.OFFERED_ID]))
         self.assertEqual(len(calls), 1)
         self.assertNotIn("--follows", calls[0])
+        out, calls, _, _ = self.run_capture(self.extraction(
+            follows=[self.OFFERED_ID], duplicate_of=self.OFFERED_ID))
+        self.assertEqual(calls, [])
+        self.assertEqual(out["memory"], "duplicate_skipped")
+
+
+    def test_event_shows_what_was_dropped(self):
+        self.routine["memory"]["due_dates"] = True
+        _, _, emit, _ = self.run_capture(self.extraction(
+            duplicate_of=self.OFFERED_ID, due="2026-12-05",
+            body="Sam will review\nthe draft soon."))
+        details = emit.call_args.kwargs["details"]
+        self.assertEqual(details["reason"], "model")
+        self.assertEqual(details["due"], "2026-12-05")
+        self.assertEqual(details["excerpt"],
+                         "Sam will review the draft soon.")
+        self.assertEqual(
+            details["owner_actions_not_filed"],
+            ["Review the draft again (due 2026-12-05): "
+             "Sam will review the draft soon."])
+        self.assertTrue(emit.call_args.kwargs["stable"])
+
+    def test_event_line_without_a_due_date(self):
+        _, _, emit, _ = self.run_capture(self.extraction(
+            duplicate_of=self.OFFERED_ID))
+        details = emit.call_args.kwargs["details"]
+        self.assertNotIn("due", details)
+        self.assertEqual(details["owner_actions_not_filed"],
+                         ["Review the draft again: Sam will review."])
+
+    def test_excerpt_is_one_line_and_cut(self):
+        _, _, emit, _ = self.run_capture(self.extraction(
+            duplicate_of=self.OFFERED_ID, body="word\n" * 200))
+        excerpt = emit.call_args.kwargs["details"]["excerpt"]
+        self.assertLessEqual(len(excerpt), memory_sink.OPEN_EXCERPT_CHARS)
+        self.assertNotIn("\n", excerpt)
+
+    def test_the_inbox_renders_the_dropped_line(self):
+        from workspace_daemon.inbox import sources
+        _, _, emit, _ = self.run_capture(self.extraction(
+            duplicate_of=self.OFFERED_ID))
+        details = emit.call_args.kwargs["details"]
+        _, thread, _ = sources._duplicate_parts(
+            {"title": "t", "source_id": ROOT}, details, 0, {})
+        texts = [row["text"] for row in thread]
+        self.assertTrue(any("Review the draft again" in t for t in texts))
+
+    def test_a_repeat_for_the_same_source_and_entry_is_the_same_event(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(base, True))
+        ids = []
+        for stamp in ("2026-11-28T10:00:00Z", "2026-11-29T10:00:00Z"):
+            with mock.patch("workspace_daemon.llm.base_dir",
+                            return_value=str(base)), \
+                    mock.patch("workspace_daemon.shell.utc_now_iso",
+                               return_value=stamp), \
+                    mock.patch("workspace_daemon.events.utc_now_iso",
+                               return_value=stamp):
+                memory_sink._emit_capture_event(
+                    "r", "duplicate", self.OFFERED_ID, ROOT, "t", [],
+                    details={"untrusted": True}, stable=True)
+        lines = (base / "state" / "events.jsonl").read_text().splitlines()
+        ids = [json.loads(line)["id"] for line in lines]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(ids[0], ids[1])
+
+    def test_a_different_entry_or_source_is_a_different_event(self):
+        from workspace_daemon import events
+        base = events.build("r", "duplicate", "a", ROOT, "t", [], stable=True)
+        other_entry = events.build("r", "duplicate", "b", ROOT, "t", [],
+                                   stable=True)
+        other_source = events.build("r", "duplicate", "a", REPLY, "t", [],
+                                    stable=True)
+        plain = events.build("r", "duplicate", "a", ROOT, "t", [])
+        self.assertEqual(len({base["id"], other_entry["id"],
+                              other_source["id"], plain["id"]}), 4)
+
+
+class OwnAnchorTest(unittest.TestCase):
+    """A duplicate verdict never pre-empts the refresh of the item's own
+    anchored entry."""
+
+    SIBLING = "2026-11-01-sibling-restatement"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = self.tmp.name
+        memory_sink._slug_cache.clear()
+        contacts.clear_cache()
+        memory_sink._slug_cache[self.store] = {"alex-example"}
+        write_entry(self.store, self.SIBLING,
+                    [f"slack:{CHANNEL}:1699000000.000100"])
+        self.routine = {"id": "r", "memory": {
+            "store": self.store, "type": "note", "extract": True}}
+
+    def item(self, source_id=ROOT):
+        return {"id": f"{source_id}@1700000900.000100",
+                "source_id": source_id, "title": "t", "date": "2026-11-28",
+                "frontmatter": {
+                    "slack_channel": CHANNEL,
+                    "slack_owner_evidence": ["direct conversation"]}}
+
+    def capture(self, item=None, etype="todo", result=None):
+        calls = []
+        extraction = {
+            "worthy": True, "owner_attention": True, "type": etype,
+            "title": "Review the draft", "people": [], "tags": ["x"],
+            "follows": [], "body": "Due moved.",
+            "duplicate_of": self.SIBLING}
+        item = item or self.item()
+        with mock.patch.object(runner, "log"):
+            runner._attach_related_memories(
+                self.routine, {"kind": "slack_mcp"}, item)
+
+        def fake_cli(store, args, stdin_text=None, timeout=120):
+            calls.append(list(args))
+            return result or FakeResult("✓ updated own-entry\n")
+
+        with mock.patch.object(memory_sink, "_cli", side_effect=fake_cli), \
+                mock.patch.object(memory_sink, "_extract",
+                                  return_value=extraction), \
+                mock.patch.object(memory_sink, "_authenticated_identity",
+                                  return_value={"email": None,
+                                                "person": None,
+                                                "safe": False}), \
+                mock.patch.object(memory_sink, "_emit_capture_event") as emit, \
+                mock.patch.object(memory_sink.subprocess, "run",
+                                  return_value=FakeResult()), \
+                mock.patch.object(memory_sink, "log") as log:
+            out = memory_sink.capture(self.routine, item, "Due moved.")
+        return out, calls, emit, [str(c.args[0]) for c in log.call_args_list]
+
+    def test_an_open_own_todo_is_refreshed_not_skipped(self):
+        write_entry(self.store, "own-entry", [ROOT])
+        out, calls, emit, logged = self.capture()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "add")
+        self.assertEqual(out["memory"], "updated")
+        emit.assert_called_once()
+        self.assertEqual(emit.call_args.args[1], "update")
+        self.assertTrue(any("own anchor already holds own-entry" in line
+                            for line in logged))
+
+    def test_a_same_type_own_entry_is_refreshed_not_skipped(self):
+        write_entry(self.store, "own-entry", [ROOT], date=day(30),
+                    updated=day(30))
+        write_entry(self.store, "closer", ["gmail:x"], etype="achievement",
+                    follows=["own-entry"])
+        out, calls, _, _ = self.capture()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(out["memory"], "updated")
+
+    def test_the_derived_id_counts_as_the_own_anchor(self):
+        write_entry(self.store, "own-entry", [f"{ROOT}:auto"])
+        out, calls, _, _ = self.capture()
+        self.assertEqual(len(calls), 1)
+
+    def test_a_closed_own_entry_of_another_type_does_not_block_the_skip(self):
+        write_entry(self.store, "own-note", [ROOT], etype="note",
+                    tags=["auto-captured"])
+        out, calls, _, _ = self.capture()
+        self.assertEqual(calls, [])
+        self.assertEqual(out["memory"], "duplicate_skipped")
+
+    def test_no_own_entry_means_the_skip_is_honored(self):
+        out, calls, _, _ = self.capture()
+        self.assertEqual(calls, [])
+        self.assertEqual(out["memory_duplicate_of"], self.SIBLING)
+
+    def test_an_unreadable_store_ignores_the_verdict(self):
+        item = self.item()
+        with mock.patch.object(runner, "log"):
+            runner._attach_related_memories(
+                self.routine, {"kind": "slack_mcp"}, item)
+        self.assertEqual(
+            [row["id"] for row in item["frontmatter"]["related_open_items"]],
+            [self.SIBLING])
+        entries = Path(self.store, "memory", "entries", "2026", "11")
+        (entries / "bad.md").write_text(
+            f"---\nid: [unclosed\nsource_ids: [{ROOT}]\n---\nx\n")
+        out, calls, _, logged = self.capture(item=item)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(any("could not read the store" in line
+                            for line in logged))
+
+    def test_a_reply_anchored_item_is_offered_to_the_root_and_honored(self):
+        # End to end: the lookup offers an entry anchored on root:reply to a
+        # capture of the root, and the verdict on it is honored.
+        reply_entry = "2026-11-02-reply-anchored-todo"
+        write_entry(self.store, reply_entry, [REPLY])
+        item = self.item()
+        with mock.patch.object(runner, "log"):
+            runner._attach_related_memories(
+                self.routine, {"kind": "slack_mcp"}, item)
+        offered = [row["id"] for row in item["frontmatter"]["related_open_items"]]
+        self.assertIn(reply_entry, offered)
+        extraction = {
+            "worthy": True, "owner_attention": True, "type": "todo",
+            "title": "Review the draft", "people": [], "tags": ["x"],
+            "follows": [], "body": "b", "duplicate_of": reply_entry}
+        with mock.patch.object(memory_sink, "_cli") as cli, \
+                mock.patch.object(memory_sink, "_extract",
+                                  return_value=extraction), \
+                mock.patch.object(memory_sink, "_authenticated_identity",
+                                  return_value={"email": None,
+                                                "person": None,
+                                                "safe": False}), \
+                mock.patch.object(memory_sink, "_emit_capture_event"), \
+                mock.patch.object(memory_sink.subprocess, "run",
+                                  return_value=FakeResult()), \
+                mock.patch.object(memory_sink, "log"):
+            out = memory_sink.capture(self.routine, item, "b")
+        cli.assert_not_called()
+        self.assertEqual(out["memory"], "duplicate_skipped")
+        self.assertEqual(out["memory_duplicate_of"], reply_entry)
+
+
+class NoteFrontmatterTest(unittest.TestCase):
+    def test_offered_open_items_are_not_written_to_a_note(self):
+        from workspace_daemon import notes
+        routine = {"id": "r", "output": {"kind": "k"},
+                   "analyze": {"model": "m"}}
+        item = {"id": "x", "title": "t", "date": "2026-11-28", "frontmatter": {
+            memory_sink.RELATED_OPEN_KEY: [{"id": "e1", "title": "secret"}],
+            "related_memory_entries": [{"id": "e2"}],
+            "slack_channel": CHANNEL}}
+        text = notes.render(routine, item, "summary", None)
+        self.assertNotIn(memory_sink.RELATED_OPEN_KEY, text)
+        self.assertNotIn("secret", text)
+        self.assertIn("related_memory_entries", text)
+        self.assertIn(f"slack_channel: {CHANNEL}", text)
 
 
 if __name__ == "__main__":

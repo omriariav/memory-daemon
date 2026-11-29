@@ -232,7 +232,11 @@ def render(routine, item, summary, label):
     }
     if routine.get("_handler_id"):
         frontmatter["handler_id"] = routine["_handler_id"]
-    frontmatter.update(item.get("frontmatter", {}))
+    # The open items offered to the extraction are prompt context, not note data.
+    frontmatter.update({
+        key: value for key, value in item.get("frontmatter", {}).items()
+        if key != "related_open_items"
+    })
     frontmatter["focus_domains"] = routine["analyze"].get("focus_domains") or []
     if frontmatter["source"] == "gmail":
         # Kept unconditionally for Gmail routines (including as an explicit null)

@@ -30,7 +30,12 @@ or (Slack) the extraction judged the item a restatement of an open todo or
 pending-decision it was offered, and nothing was written:
 `memory_id` is the entry it matched (null when the store named none) and
 `details` is `{"untrusted": true, "duplicate_of"?: that id,
-"owner_actions_not_filed"?: [texts]}`. The inbox shows it as a REVIEW row.
+"owner_actions_not_filed"?: [texts]}`. A Slack skip judged by the extraction
+adds `"reason": "model"`, `"excerpt"` (one line, at most 160 characters),
+`"due"` (when the item had one) and one `owner_actions_not_filed` line
+`<title> (due X): <excerpt>` for what was not saved; its event id ignores the
+time, so a later message of the same thread judged a duplicate of the same
+entry repeats the same id. The inbox shows it as a REVIEW row.
 A capture of a meeting matched to a calendar event adds `details`
 `{"calendar_event_id": str, "attendee_count": int}` on "new" and "update":
 the event's human attendees including the owner, rooms excluded. The count is
@@ -164,11 +169,14 @@ def event_id(source_id, memory_id, kind, ts, salt=None):
 
 
 def build(routine_id, kind, memory_id, source_id, title, people, ts=None,
-          details=None, salt=None):
+          details=None, salt=None, stable=False):
+    """`stable` makes the id independent of the time (the repeated lines of
+    one (source_id, memory_id, kind) share it)."""
     ts = ts or utc_now_iso()
     event = {
         "v": SCHEMA_VERSION,
-        "id": event_id(source_id, memory_id, kind, ts, salt),
+        "id": (event_id(source_id, memory_id, kind, "", "stable") if stable
+               else event_id(source_id, memory_id, kind, ts, salt)),
         "ts": ts,
         "source": source_of(source_id),
         "kind": kind,

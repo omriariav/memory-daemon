@@ -531,56 +531,13 @@ def _store_entries(store, needles=()):
         yield frontmatter, parts[2]
 
 
-# A Slack conversation is anchored as `slack:<channel>:<root ts>` (a thread
-# root, or the first message of a DM session). An outcome logged for a reply,
-# and hand-logged entries, use `slack:<channel>:<root ts>:<reply ts>`. The
-# trailing part must be a timestamp: derived ids such as `...:auto` are not
-# reply anchors.
-_SLACK_ANCHOR_RE = re.compile(
-    r"(slack:[^:\s]+:\d+(?:\.\d+)?)(?::\d+(?:\.\d+)?)?")
-
-
-def _slack_root_anchor(source_id):
-    """`slack:<channel>:<root>` of a Slack anchor id (either shape), or None."""
-    match = (_SLACK_ANCHOR_RE.fullmatch(source_id)
-             if isinstance(source_id, str) else None)
-    return match.group(1) if match else None
-
-
-def same_slack_anchor(left, right):
-    """Whether two source ids name the same Slack conversation anchor.
-
-    Equal ids do. So do `slack:<ch>:<root>` and `slack:<ch>:<root>:<reply>`:
-    the bare root is carried by every reply anchor beneath it and vice versa.
-    Two different reply anchors of one root are not the same anchor, a
-    different channel or root (matched whole, never as a text prefix: `111`
-    is not `1112`) is not, and no other scheme is ever matched this way.
-    """
-    if left == right:
-        return True
-    root = _slack_root_anchor(left)
-    if root is None or root != _slack_root_anchor(right):
-        return False
-    return left == root or right == root
-
-
-def _anchor_needles(source_id):
-    """Raw-text needles that find every file carrying `source_id` or, for a
-    Slack anchor, its root or reply form (a reply form contains the root)."""
-    root = _slack_root_anchor(source_id)
-    return (source_id,) if root in (None, source_id) else (source_id, root)
-
-
-def _carries_source_id(frontmatter, source_id, anchor=False):
-    """Whether the entry carries `source_id`. With `anchor`, a Slack root and
-    its reply anchors count as the same id (see `same_slack_anchor`)."""
+def _carries_source_id(frontmatter, source_id):
     source_ids = frontmatter.get("source_ids") or []
-    if not (isinstance(source_ids, list)
-            and all(isinstance(value, str) for value in source_ids)):
-        return False
-    if anchor:
-        return any(same_slack_anchor(value, source_id) for value in source_ids)
-    return source_id in source_ids
+    return (
+        isinstance(source_ids, list)
+        and all(isinstance(value, str) for value in source_ids)
+        and source_id in source_ids
+    )
 
 
 def entries_with_source_ids(store, source_ids, prefix=False):
@@ -646,10 +603,6 @@ def capture_guard(store, source_id, etype, rid=None):
        differs, the CLI would retype that note in place: use `:auto`.
     e. Otherwise the plain id (the CLI splits off a new entry).
     "Open" means no entry follows the item, as in the CLI's chain index.
-    For a Slack anchor, "carries `<id>`" also holds for the root form of a
-    reply anchor and the reply forms of a root (`same_slack_anchor`): the CLI
-    matches ids exactly, but a hand-logged `slack:<ch>:<root>:<reply>` entry
-    already covers its thread. The derived `:auto` id stays an exact match.
     The hand-logged ids come back whenever the result is `:auto`.
     An unreadable store fails open (the CLI stays the authority).
     """
@@ -659,13 +612,12 @@ def capture_guard(store, source_id, etype, rid=None):
     plain = []
     sticky = False
     try:
-        for frontmatter, _ in _store_entries(
-                store, needles=_anchor_needles(source_id)):
+        for frontmatter, _ in _store_entries(store, needles=(source_id,)):
             tags = frontmatter.get("tags")
             tagged = isinstance(tags, list) and AUTO_TAG in tags
             if _carries_source_id(frontmatter, auto_id):
                 sticky = sticky or tagged
-            if _carries_source_id(frontmatter, source_id, anchor=True):
+            if _carries_source_id(frontmatter, source_id):
                 entry_id = frontmatter.get("id")
                 if isinstance(entry_id, str):
                     plain.append((entry_id, frontmatter.get("type"), tagged))
@@ -880,7 +832,8 @@ def _one_line(text, limit):
 
 def recent_entries_for_prefix(store, prefix, exclude_source_id=None,
                               days=RELATED_CONTEXT_DAYS,
-                              limit=RELATED_CONTEXT_LIMIT, open_only=False):
+                              limit=RELATED_CONTEXT_LIMIT, open_only=False,
+                              skip_tag=None):
     """Recent default-graph entries whose source ids share a source prefix.
 
     This is the conversation's durable history: with it in the prompt, a terse
@@ -893,7 +846,8 @@ def recent_entries_for_prefix(store, prefix, exclude_source_id=None,
     the CLI's chain index: no entry in any graph follows them), an entry is
     recent when it was created or last updated within `days`, the rows also
     carry `due` and a one-line body `excerpt`, and entries that carry
-    `exclude_source_id` or its derived `:auto` id are left out.
+    `exclude_source_id` or its derived `:auto` id are left out, as are
+    entries tagged `skip_tag` (the personal tag: never shown to a model).
     """
     entries_root = Path(store) / "memory" / "entries"
     cutoff = (
@@ -910,6 +864,8 @@ def recent_entries_for_prefix(store, prefix, exclude_source_id=None,
         )
         for path in paths:
             raw = path.read_text(encoding="utf-8")
+            if prefix not in raw:
+                continue  # cheap: no YAML parse for an unrelated entry
             if not raw.startswith("---"):
                 continue
             parts = raw.split("---", 2)
@@ -936,6 +892,9 @@ def recent_entries_for_prefix(store, prefix, exclude_source_id=None,
                 continue
             if open_only:
                 if kind not in OPEN_ITEM_TYPES:
+                    continue
+                tags = frontmatter.get("tags")
+                if skip_tag and isinstance(tags, list) and skip_tag in tags:
                     continue
                 # Created or updated within the window: the CLI stamps
                 # `updated` on a refresh; `date` stays the first-seen day.
@@ -2293,17 +2252,29 @@ def capture(routine, item, summary, dry_run=False):
         entry, meta, etype, extraction_succeeded,
         explicit_intent=(
             operator_confirmed or saved_request or active_chat_followup),
-        rid=rid, source_id=source_id)
+        rid=rid, source_id=source_id, store=store)
     if model_duplicate:
         # The CLI has no verb that only adds a source id to an existing entry
         # (`add --update` rewrites its title and body), so nothing is written:
-        # the open item stays exactly as it is, and the capture event lets the
-        # owner review the skip.
+        # the open item stays exactly as it is. The event shows what was
+        # dropped (title, due, excerpt) so the owner can review the skip.
         log(f"routine={rid} memory duplicate_skipped "
             f"duplicate_of={model_duplicate} source={source_id}")
+        due = _entry_due(routine, item, entry, etype)
+        excerpt = _one_line(entry.get("body") or summary, OPEN_EXCERPT_CHARS)
+        line = _one_line(title, 120) + (f" (due {due})" if due else "")
+        details = {
+            "untrusted": True, "duplicate_of": model_duplicate,
+            "reason": "model", "excerpt": excerpt,
+            "owner_actions_not_filed": [f"{line}: {excerpt}"],
+        }
+        if due:
+            details["due"] = due
+        # One review row per (source, matched entry): a later message of the
+        # same thread judged a duplicate of the same entry adds no new row.
         _emit_capture_event(
             rid, "duplicate", model_duplicate, source_id, title, people,
-            details={"untrusted": True, "duplicate_of": model_duplicate},
+            details=details, stable=True,
         )
         return {
             "memory": "duplicate_skipped",
@@ -2529,7 +2500,7 @@ def capture(routine, item, summary, dry_run=False):
 
 
 def _accepted_duplicate_of(entry, meta, etype, extraction_succeeded,
-                           explicit_intent, rid, source_id):
+                           explicit_intent, rid, source_id, store):
     """The open item id a Slack capture restates, when the model named one
     that is safe to honor, else None (capture proceeds as usual).
 
@@ -2537,7 +2508,11 @@ def _accepted_duplicate_of(entry, meta, etype, extraction_succeeded,
     a model-invented id never counts), the entry is still a todo or
     pending-decision after validation, and the owner did not explicitly ask
     for this item (a save reaction or operator confirmation is their intent,
-    never skipped on the model's word).
+    never skipped on the model's word). It also never pre-empts the refresh of
+    the item's own anchored entry: when an entry already carries the item's
+    source id (or its `:auto` id) and the capture would refresh it (same type)
+    or settle it (an open todo / pending-decision, as `capture_guard` rules
+    a and b), the verdict is ignored. An unreadable store ignores it too.
     """
     claimed = entry.get("duplicate_of") if extraction_succeeded else None
     if claimed is None or claimed == "":
@@ -2555,6 +2530,27 @@ def _accepted_duplicate_of(entry, meta, etype, extraction_succeeded,
         log(f"routine={rid} memory: ignored duplicate_of={claimed}; the "
             "owner explicitly asked to keep this item")
         return None
+    if source_id:
+        try:
+            own = [
+                (fm.get("id"), fm.get("type"))
+                for fm, _ in entries_with_source_ids(
+                    store, [source_id, auto_source_id_for(source_id)])
+            ]
+            candidates = [eid for eid, kind in own
+                          if isinstance(eid, str) and kind in OPEN_ITEM_TYPES]
+            open_ids = (set(candidates) - _followed_ids(store, candidates)
+                        if candidates else set())
+        except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+            log(f"routine={rid} memory: ignored duplicate_of={claimed}; "
+                f"could not read the store for source={source_id}")
+            return None
+        holder = next((eid for eid, kind in own
+                       if kind == etype or eid in open_ids), None)
+        if holder:
+            log(f"routine={rid} memory: ignored duplicate_of={claimed}; "
+                f"own anchor already holds {holder}")
+            return None
     return claimed
 
 
@@ -2740,8 +2736,10 @@ def _capture_details(meta, snippet=None):
 
 
 def _emit_capture_event(rid, kind, entry_id, source_id, title, people,
-                        details=None):
-    """Append a capture event to state/events.jsonl (best effort)."""
+                        details=None, stable=False):
+    """Append a capture event to state/events.jsonl (best effort). With
+    `stable`, the event id ignores the time, so a repeat of the same
+    (source id, entry id, kind) is the same event and a reader drops it."""
     from . import events  # late import to avoid cycles
     from . import llm
 
@@ -2750,6 +2748,7 @@ def _emit_capture_event(rid, kind, entry_id, source_id, title, people,
         return
     events.emit(base_dir, events.build(
         rid, kind, entry_id, source_id, title, people, details=details,
+        stable=stable,
     ))
 
 
