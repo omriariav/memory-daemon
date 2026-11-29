@@ -22,7 +22,12 @@ with each session it can tie to a calendar event:
   through the same path as a Mila review todo (``file_action_review``),
   source id ``mi:<meeting>:<session>:review``, meeting entry = the note, so a
   re-run updates it in place and the Mila review todo and queue row are never
-  touched. Interim, until the inbox has an accept / dismiss row for them.
+  touched. It is filed only when the note has an entry id, and with
+  ``--force-new`` (the store's near-duplicate guard would otherwise refuse it
+  beside the Mila review todo). A failed review write is logged and ledgered
+  (``memory_owner_review_error``) but never retried: the note already settles
+  the event, as in a Mila capture. Interim, until the inbox has an accept /
+  dismiss row for them.
 * **full**: no primary capture appeared within ``grace_minutes`` after the
   meeting ended, so MI is the only record. When ``primary_recordings_file``
   (the Mila recordings.json) is set, a Mila recording of the slot keeps the
@@ -136,7 +141,9 @@ RECORDING_TOLERANCE_MINUTES = 10
 MAX_ITEMS = 8
 MAX_FIELD_CHARS = 300
 TITLE_LIMIT = 120
-NOTE_TAG = "mi-check"
+NOTE_TAG = owner_todos.CROSS_CHECK_TAG
+# Note verdicts that leave an entry to hang the review todo on.
+WRITTEN_VERDICTS = ("created", "updated", "unchanged", "verified")
 # `superseded`: a shorter session of an event whose longer sibling is being
 # handled. It stays open, so it is reconsidered when the sibling fails or
 # expires, and expires itself at retry_hours.
@@ -159,7 +166,7 @@ Output ONLY one JSON object, with no prose and no code fence:
 Rules:
 - List only what the Mila entry and its review todo LACK or state DIFFERENTLY. When nothing differs, answer {"decisions": [], "action_items": [], "fact_conflicts": []}.
 - decisions: decisions the MI capture has that the Mila entry lacks.
-- action_items: items the MI capture has that the Mila entry, its review todo and its action todos lack. For the memory owner's own items set owner and due (YYYY-MM-DD, or "" when no date was stated); for other people's items owner may be "". evidence_ts is the MI transcript time of the line that states the item (hh:mm:ss or mm:ss).
+- action_items: items the MI capture has that the Mila entry, its review todo and its action todos lack. For the memory owner's own items set owner to one of the names in the OWNER block, exactly as written there, and due (YYYY-MM-DD, or "" when no date was stated); for other people's items owner may be "". evidence_ts is the MI transcript time of the line that states the item (hh:mm:ss or mm:ss).
 - fact_conflicts: a fact both captures state, but differently. Quote Mila's claim in "mila" and MI's claim in "mi", and give the MI transcript time in "mi_time" (hh:mm:ss or mm:ss).
 - Work content only. Never include small talk or personal chatter (for example rent, home addresses, family, health, or money matters).
 - Never copy the MI summary wholesale: write each item as one short sentence of your own.
@@ -1304,6 +1311,17 @@ def _review_candidates(routine, item, diff):
     return candidates, slug
 
 
+def _safe_review_candidates(routine, item, diff):
+    """`_review_candidates`, but an error (grounding, config) is logged by
+    type and files no review: it must never block or fail the note."""
+    try:
+        return _review_candidates(routine, item, diff)
+    except Exception as exc:
+        log(f"routine={routine.get('id')} mi WARN: review candidates failed "
+            f"({type(exc).__name__}); no review todo")
+        return None
+
+
 def _is_personal(routine, frontmatter):
     """Whether the primary entry carries the personal tag (the review todo
     then does too, as a Mila review todo of that entry would)."""
@@ -1426,10 +1444,10 @@ def _cross_check(routine, item, cfg, shadow):
     tags = [NOTE_TAG, memory_sink.AUTO_TAG]
     body = note_body(primary_id, diff)
     summary = ", ".join(f"{k}={v}" for k, v in counts.items())
-    review = _review_candidates(routine, item, diff)
     personal_entry = _is_personal(routine, frontmatter)
     if shadow:
         would_review = None
+        review = _safe_review_candidates(routine, item, diff)
         if review:
             would_review = _would_review(
                 routine, item, review[0], review[1], title, redact,
@@ -1450,17 +1468,30 @@ def _cross_check(routine, item, cfg, shadow):
     if verdict == "error":
         return {"memory_error": "MI check note could not be written", **base}
     record = {"memory": verdict, "memory_entry_id": entry_id, **base}
-    if review:
-        # The note is durable; the review todo is stable-id (the session's
-        # source id plus `:review`), so a retry updates it in place. Its
-        # meeting entry is this note, never the Mila entry: the candidates
-        # queue keeps one row per meeting entry, and the Mila row stays.
-        out = memory_sink.file_action_review(
-            routine, meeting_source_id=item["source_id"],
-            meeting_entry_id=entry_id, source_kind=KIND, recording_id=None,
-            title=title, date=date, candidates=review[0], owner_slug=review[1],
-            is_personal=personal_entry)
-        record.update(out)
-        if out.get("memory_owner_review_error"):
-            record["memory_error"] = "MI check review todo could not be written"
+    review = _safe_review_candidates(routine, item, diff)
+    if not review:
+        return record
+    if verdict not in WRITTEN_VERDICTS or not entry_id:
+        # No note entry to be the review's meeting entry (the store refused
+        # the note as a near-duplicate): no review todo, no queue row.
+        log(f"routine={rid} mi: note has no entry id ({verdict}); "
+            "no review todo")
+        return record
+    # The note is durable. The review todo has a stable id (the session's
+    # source id plus `:review`), so a re-run updates it in place, and is filed
+    # with --force-new: the store's near-duplicate guard would otherwise
+    # refuse it beside the Mila review todo (same title template). Its meeting
+    # entry is this note, never the Mila entry: the candidates queue keeps one
+    # row per meeting entry, and the Mila row stays. As in a Mila capture, a
+    # failed review write is logged and ledgered, never a memory_error: the
+    # note settles the event, so a retry would not happen anyway.
+    out = memory_sink.file_action_review(
+        routine, meeting_source_id=item["source_id"],
+        meeting_entry_id=entry_id, source_kind=KIND, recording_id=None,
+        title=title, date=date, candidates=review[0], owner_slug=review[1],
+        is_personal=personal_entry, force_new=True)
+    record.update(out)
+    if out.get("memory_owner_review_error"):
+        log(f"routine={rid} mi WARN: review todo for {item['source_id']} "
+            "not fully written; the note stands")
     return record

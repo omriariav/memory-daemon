@@ -1915,7 +1915,8 @@ grounded in the transcript), and:
   A meeting with no owner actions files nothing and writes no row. A meeting the
   store refuses as a near-duplicate of an existing entry is not captured, so it
   never reaches the queue; when only the review todo is refused as a
-  near-duplicate, the row is still written with `review_todo_id: null`.
+  near-duplicate, no row is written either (a row without its todo would be an
+  orphan).
 - logs carry counts and ids only, never candidate text.
 
 Review an already-stored meeting, whatever its entry type (told apart by its
@@ -1931,8 +1932,10 @@ missing or not a meeting makes the command exit 1. Entries sharing a meeting
 source id (a hand-logged one and its `:auto` capture, or two captures) count as
 one meeting, and the daemon's own (`auto-captured`) entry is the one reviewed.
 A meeting that already has its review todo or a queue row is skipped without a
-model call unless `--redo` (which updates the same todo and queue row), so a
-near-duplicate-refused review todo does not cause repeated model calls.
+model call unless `--redo` (which updates the same todo and queue row). A
+meeting whose review todo was refused as a near-duplicate has neither, so a
+later backfill asks the model again. An `mi-check` note (the MI cross-check
+note) is never selected: it is no meeting.
 `--dry-run` calls the model, prints counts and entry ids only, and writes
 nothing.
 
@@ -2065,10 +2068,17 @@ Three cases, by what the store holds for the calendar event:
   candidate and redacted as everywhere. The todo's source id is
   `mi:<meetingId>:<sessionId>:review` and its meeting entry is the MI note, so
   a re-run updates the same todo and queue row; the Mila review todo and its
-  queue row (keyed by the Mila entry) are never touched. The owner closes or
-  drops the review todo in the inbox Tasks view. A failed review write counts
-  toward the 3 attempts and is retried (the note is rewritten unchanged). With
-  `owner_todos` missing, disabled, in `mode: file`, or without an owner slug or
+  queue row (keyed by the Mila entry) are never touched. The todo is filed
+  with `--force-new` (the store's near-duplicate guard would otherwise refuse
+  it beside the Mila review todo; its exact source id already dedups re-runs),
+  and only when the note itself was written (a note refused as a near-duplicate
+  has no entry id: no review todo, no queue row). The owner closes or drops the
+  review todo in the inbox Tasks view. As in a Mila capture, a failed review
+  write is logged and recorded in the ledger (`memory_owner_review_error`) but
+  is not a `memory_error`: it is not retried and does not count toward the 3
+  attempts, because the note already settles the event. An error while working
+  out the candidates is logged and files no review; the note is still
+  written. With `owner_todos` missing, disabled, in `mode: file`, or without an owner slug or
   name, nothing changes: the note is the only write. This is an interim until
   the inbox has an accept / dismiss row for these items.
 * **MI only.** No primary entry within `grace_minutes` (default 90) after the

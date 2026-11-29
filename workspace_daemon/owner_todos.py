@@ -49,6 +49,9 @@ TITLE_LIMIT = 120
 ACTION_ID_PREFIX = "#action-"
 REVIEW_ID_SUFFIX = ":review"
 REVIEW_TAG = "needs-review"
+# Tag of an MI cross-check note: it carries its session's `mi:` source id but
+# is a note beside a meeting, never a meeting to extract actions from.
+CROSS_CHECK_TAG = "mi-check"
 REVIEW_EVIDENCE = "meeting-owner-action-review"
 MODES = ("file", "review")
 DEFAULT_MODE = "file"

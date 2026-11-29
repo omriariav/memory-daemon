@@ -105,9 +105,11 @@ memory:
   tags: [meeting]
   owner_todos:
     owner_name: Me Example     # names the owner in the cross-check prompt
-    # Live cross-check only: file the owner's missed action items as ONE review
+    # Live cross-check: file the owner's missed action items as ONE review
     # todo (interim, until the inbox has an accept / dismiss row). Needs all
     # of: enabled, mode review, owner_slug, owner_name. Without them: note only.
+    # The same block also governs an MI-only (full) capture, which files its
+    # owner action items like any meeting source ("mi" is a meeting kind).
     enabled: true
     mode: review
     max_per_item: 5            # cap on items in the review todo

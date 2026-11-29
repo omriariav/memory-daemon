@@ -1860,8 +1860,9 @@ class OwnerReviewTest(MiBase):
         tags = args[args.index("--tags") + 1].split(",")
         for tag in ("from-meeting", "needs-review", "auto-captured"):
             self.assertIn(tag, tags)
-        for flag in ("--follows", "--force-new", "--body"):
+        for flag in ("--follows", "--body"):
             self.assertNotIn(flag, args)
+        self.assertIn("--force-new", args)    # see the forced-new test below
         self.assertIn("(evidence: meeting-owner-action-review)", body)
         self.assertIn("- Send the plan (due 2026-07-03)", body)
         self.assertIn('quote: "Bob Example: I will send the plan by Friday."',
@@ -2061,20 +2062,83 @@ class OwnerReviewTest(MiBase):
         self.assertIsNone(self.shadow_rows()[2]["would_review"])
         self.assertIsNone(self.shadow_rows()[2]["would_write"])
 
-    def test_a_failed_review_todo_is_retried_and_counts_as_an_attempt(self):
+    def test_a_failed_review_todo_leaves_the_note_and_settles_the_session(self):
         self.fail_todo = True
         record = self.run_live()
-        self.assertIn("memory_error", record)
+        # as in a Mila capture: logged and ledgered, never a memory_error
+        self.assertNotIn("memory_error", record)
         self.assertEqual(record["memory"], "created")     # the note is durable
+        self.assertEqual(record["memory_owner_review_error"], 1)
+        self.assertEqual(self.queue_rows(), [])
+        logged = " ".join(str(c.args[0]) for c in mi_source.log.call_args_list)
+        self.assertIn("review todo", logged)
+        self.assertIn("not fully written", logged)
         state_record = next(iter(mi_source.load_state()["sessions"].values()))
-        self.assertEqual(state_record["attempts"], 1)
-        self.fail_todo = False
-        retry = self.run_live()
-        self.assertNotIn("memory_error", retry)
-        self.assertEqual(retry["memory"], "unchanged")
-        self.assertEqual(retry["memory_owner_review"], 1)
-        self.assertEqual(len([k for k in self.rows if k.endswith(":review")]), 1)
-        self.assertEqual(len(self.queue_rows()), 1)
+        self.assertEqual(state_record.get("attempts", 0), 0)
+        # the note settles the event, so the session is not offered again
+        self.write_entry(
+            "mi-note", etype="note",
+            source_ids=[f"mi:{MEETING}:{SESSION}", "mi-check:ev1"])
+        self.processed[f"mi:{MEETING}:{SESSION}"] = {
+            k: v for k, v in record.items() if k != "mi_counts"}
+        self.assertEqual(self.list_candidates(), [])
+
+    def test_the_review_todo_is_forced_new_beside_the_mila_review_todo(self):
+        self.run_live()
+        (args, _), = self.todo_calls()
+        self.assertIn("--force-new", args)
+        note_args, _ = self.cli_calls[0]
+        self.assertNotIn("--force-new", note_args)
+
+    def test_no_review_without_a_note_entry(self):
+        for verdict_out in (
+            FakeResult("", 2, "\u2717 this looks like a near-duplicate of:\n"),
+        ):
+            self.cli_calls.clear()
+            with mock.patch.object(memory_sink, "_cli",
+                                   side_effect=lambda s, a, stdin_text=None,
+                                   timeout=120: self.cli_calls.append(a)
+                                   or verdict_out), \
+                    mock.patch.object(memory_sink, "_verify_written_entry",
+                                      return_value=None):
+                record = self.run_live()
+            self.assertEqual(record["memory"], "duplicate_skipped")
+            self.assertEqual(len(self.cli_calls), 1)       # the note only
+            self.assertNotIn("memory_owner_review", record)
+            self.assertNotIn("memory_error", record)
+            self.assertEqual(self.queue_rows(), [])
+        logged = " ".join(str(c.args[0]) for c in mi_source.log.call_args_list)
+        self.assertIn("no review todo", logged)
+
+    def test_a_grounding_error_never_blocks_the_note(self):
+        with mock.patch.object(memory_sink, "ground_review_candidates",
+                               side_effect=ValueError("secret text")):
+            record = self.run_live()
+        self.assertEqual(len(self.cli_calls), 1)           # the note
+        self.assertEqual(record["memory"], "created")
+        self.assertNotIn("memory_error", record)
+        self.assertEqual(self.queue_rows(), [])
+        logged = " ".join(str(c.args[0]) for c in mi_source.log.call_args_list)
+        self.assertIn("ValueError", logged)
+        self.assertNotIn("secret text", logged)
+        # shadow too: the entry is written without a would_review
+        with mock.patch.object(memory_sink, "ground_review_candidates",
+                               side_effect=ValueError("x")):
+            self.run_live(shadow=True)
+        self.assertIsNone(self.shadow_rows()[0]["would_review"])
+
+    def test_the_prompt_asks_for_an_owner_name_from_the_owner_block(self):
+        captured = []
+        with mock.patch.object(
+                claude_bridge, "complete",
+                side_effect=lambda prompt, **kw: captured.append(prompt)
+                or self.answer):
+            self.run_live()
+        prompt = captured[0]
+        self.assertIn("set owner to one of the names in the OWNER block, "
+                      "exactly as written there", prompt)
+        block = prompt[prompt.index("The memory owner is known as"):]
+        self.assertIn("Bob Example\nBob", block.split("MI capture")[0])
 
     def test_a_failed_note_files_no_review(self):
         with mock.patch.object(memory_sink, "_cli",
