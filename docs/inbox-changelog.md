@@ -7,6 +7,42 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+## [0.13.7] - 2026-11-30
+
+Tasks can carry tags, and a task source that lists the new `tag` act lets you
+change them from the inbox. A source that sends no `meta.tags` and does not
+list `tag` behaves exactly as before.
+
+### Added
+
+- **`meta.tags`** on a task item: an optional list of strings. Missing, `null`
+  or not a list means no tags, never an error. Up to 20 are read, each cleaned
+  to one line (no control characters, no leading `#`), cut to 64 characters,
+  repeats counted once.
+- **Tag chips on a task row**: `#ops #q1-plan` on the row's second line, after
+  the people. A chip is cut to 16 characters with `…`; chips that do not fit
+  are counted as `+n`. The Detail pane has a `Tags` line with all of them
+  (no line for a task with none).
+- **The `tag` act and the `#` key.** `acts:` accepts `tag`. On a task row whose
+  source lists it, `#` (also `Tags…` in the row menu and `Edit tags…` in the
+  command palette, and `# tags` in the footer) opens a one-line input: `+foo
+  -bar` adds `foo` and removes `bar`; a bare `foo` or `#foo` adds. A tag is
+  lower-kebab (`[a-z0-9][a-z0-9-]*`, the memory store's rule, case folded) of
+  at most 64 characters; at most 10 to add and 10 to remove; none in both. The
+  input stays open and says why on anything else. It sends `tag` with
+  `{"add": [...], "remove": [...]}` after the 5 s undo window, like `due`.
+- **A local pending mark.** The row shows the new tags at once, in italics, and
+  the Detail pane says `(not synced yet)`, until the source's list was fetched
+  after it took the op. A conflict or a failure takes them back; an op kept
+  for a retry keeps them until it settles.
+
+### Changed
+
+- A pending `tag` op is never replaced by a newer op on the same task (a
+  `tag` is a change, not a state, so it joins `relay` in `EVENT_ACTS`).
+  `tag` has no inverse in the ops log.
+- The "keys of a task" toast and the help list `#`.
+
 ## [0.13.6] - 2026-11-26
 
 A row can say that the person you wait on is away, and the nudge waits. A

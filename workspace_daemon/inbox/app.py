@@ -40,7 +40,7 @@ from .screens import (ActionBusy, AuditScreen, ChoicePicker, ConfirmSend,
                       ConfirmWrite, DateScreen, HelpScreen, NoteScreen, OutcomeScreen,
                       OpsScreen,
                       PolishScreen, RowMenu, RulesScreen, SnoozePicker,
-                      TaskScreen)
+                      TagScreen, TaskScreen)
 from .sources import (SourceResult, annotate_memory, merge, units_answers,
                       units_memory_index)
 from .mrkdwn import to_slack_mrkdwn
@@ -84,24 +84,26 @@ RSVP_KEYS = {
 # Kinds that act outside the inbox: quitting inside the undo window cancels
 # them (nothing is sent), unlike the local marks, which quitting commits.
 EXTERNAL_KINDS = ("send", "nudge", "draft", "rsvp", "save", "action", "react",
-                  "waits_on", "relay", "due", "task")
+                  "waits_on", "relay", "due", "tag", "task")
 # 0.10.0 acts. `done`, `snooze` and `mute` write a local mark and then tell the
 # source (quitting commits the mark and keeps the op for a retry: it never
 # calls the source); `waits_on` and `relay` have no local mark (they are in
 # EXTERNAL_KINDS: quitting cancels them). 0.12.0 (tasks): `drop` is a mark kind
 # like `done`; `due` has no store mark (the new date shows at once, kept in
 # memory until the next list refresh) and, like `waits_on`, is cancelled by
-# quitting inside the undo window.
+# quitting inside the undo window. 0.13.7: `tag` is the same kind of act as
+# `due` (the new tags show at once, kept in memory until the list refresh).
 ACT_MARK_KINDS = ("done", "snooze", "mute", "drop")
-NO_MARK_ACT_KINDS = ("waits_on", "relay", "due")
+NO_MARK_ACT_KINDS = ("waits_on", "relay", "due", "tag")
 ACT_KINDS = ACT_MARK_KINDS + NO_MARK_ACT_KINDS
 ACTS_OFF = ("Acts are not enabled for this source (set acts: on its command "
             "source in inbox.yaml)")
 CONFLICT_TOAST = "New message since you looked; refresh"
 TASK_CONFLICT_TOAST = "The task changed since you looked; refresh"
 TASK_KEYS_TOAST = ("A task: d done, D outcome, s due date, x drop, o open, "
-                   "m remind me")
+                   "m remind me, # tags")
 REMIND_TASK_ONLY = "Remind me works on a task (the 3 Tasks view)"
+TAG_TASK_ONLY = "Tags work on a task (the 3 Tasks view)"
 DECISION_REQUIRED = "A decision needs its text. Nothing sent."
 SHADOW_WORD = "shadow"
 
@@ -232,6 +234,7 @@ class InboxApp(App):
         Binding("a", "approve", show=False), Binding("e", "edit", show=False),
         Binding("t", "task", show=False),
         Binding("greater_than_sign", "go_to_task", show=False),
+        Binding("number_sign", "tag", show=False),
         Binding("d", "done", show=False), Binding("s", "snooze", show=False),
         Binding("n", "nudge", show=False), Binding("o", "open", show=False),
         Binding("r", "refresh", show=False), Binding("u", "undo", show=False),
@@ -412,6 +415,7 @@ class InboxApp(App):
         self._strip_last = None            # the strip text last drawn
         self.today_fn = today or datetime.date.today
         self._due_marks = {}               # task key -> a due date set here, until the next refresh
+        self._tag_marks = {}               # task key -> tags set here (0.13.7), until the next refresh
         self._applying_since = None        # start of the fetch being applied
         self._list_started = {}            # units mode: source name -> when its list was last fetched (not re-evaluated)
         self._rows = {}                    # key -> row, digest and saved rows too
@@ -719,6 +723,7 @@ class InboxApp(App):
             i.task = self.task_cards.get(i.key)
             i.away = away_text(i.meta, today)
             i.local_due = self._due_marks.get(i.key, {}).get("due")
+            i.local_tags = self._tag_marks.get(i.key, {}).get("tags")
             # One mark for "this is in memory": saved here with `m`, or
             # saved by the daemon (meta.memory_id).
             i.saved = self.store.is_saved(i.key) or bool(i.memory_id)
@@ -1094,6 +1099,8 @@ class InboxApp(App):
                 keys.append(("d", "done"))
             if self._acts_on(it, "due"):
                 keys.append(("s", "due date"))
+            if self._acts_on(it, "tag"):
+                keys.append(("#", "tags"))
             keys.append(("m", "close remind" if self.remind_key == it.key
                          else "remind me"))
             return [("j/k", "scroll"), ("esc", "close" if self.remind_key
@@ -1700,6 +1707,8 @@ class InboxApp(App):
         self.last_committed = p
         if p.kind == "due":
             self._due_settled(p, res)
+        elif p.kind == "tag":
+            self._tag_settled(p, res)
         if res.ok and (res.sync or res.note) and p.kind in ACT_KINDS:
             self._synced(p, res)
         elif p.kind == "save" and not res.ok and res.duplicate and not p.force:
@@ -1830,7 +1839,7 @@ class InboxApp(App):
             self.notify(f"{word}: {what} · {who}", title="Source",
                         timeout=4, markup=False)
             if (p.kind == "waits_on" or (
-                    p.kind == "due" and res.sync == actsmod.OK)
+                    p.kind in ("due", "tag") and res.sync == actsmod.OK)
                     ) and self.polled_once:
                 self.poll(quiet=True, names=(
                     {p.item.origin} if self.units is not None else None))
@@ -1892,6 +1901,43 @@ class InboxApp(App):
         elif out.status in (actsmod.OK, actsmod.SHADOW):
             mark["settled_at"] = time.time()
 
+    # Tags edited here show at once and stay until a list fetched after the
+    # source took the op replaces them (the same rule as a due date).
+    def _set_tag_mark(self, it, tags, p=None):
+        self._tag_marks[it.key] = {"tags": tuple(tags), "op": p,
+                                   "origin": it.origin, "settled_at": None}
+        self.refilter(redraw=False)
+
+    def _clear_tag_mark(self, key, redraw=True):
+        if self._tag_marks.pop(key, None) is not None:
+            self.refilter(redraw=redraw)
+
+    def _tag_settled(self, p, res):
+        """UI thread: the tag op finished. A conflict, a failed op or a lost
+        one takes the shown tags back. An op kept for a retry (not synced)
+        keeps them until the retry settles (`_tag_retried`). An ok is
+        stamped: the mark goes once the source's list was fetched after it
+        (`_list_fresh`)."""
+        entry = self._tag_marks.get(p.item.key)
+        if entry is None or entry.get("op") is not p:
+            return
+        if (not res.ok or res.sync in (actsmod.CONFLICT, actsmod.LOST)):
+            self._clear_tag_mark(p.item.key, redraw=False)
+        elif res.sync != actsmod.PENDING:
+            entry["settled_at"] = time.time()
+
+    def _tag_retried(self, entry, out):
+        """A pending tag op was retried: an ok stamps its mark, a conflict
+        takes the shown tags back."""
+        key = entry.get("id")
+        mark = self._tag_marks.get(key)
+        if mark is None or entry.get("action") != "tag":
+            return
+        if out.status == actsmod.CONFLICT:
+            self._tag_marks.pop(key, None)
+        elif out.status in (actsmod.OK, actsmod.SHADOW):
+            mark["settled_at"] = time.time()
+
     def _list_fresh(self, mark, since):
         """True when the list the mark's source answers with was fetched after
         the mark was settled, so it already holds the new date. With units
@@ -1933,6 +1979,7 @@ class InboxApp(App):
                 if o.status != actsmod.PENDING]
         for entry, out in report.results:
             self._due_retried(entry, out)
+            self._tag_retried(entry, out)
             self.record("retry", _stub(entry), f"{entry.get('action')}: "
                         f"{out.message}", out.status)
             if out.status in (actsmod.OK, actsmod.SHADOW):
@@ -1943,7 +1990,8 @@ class InboxApp(App):
             or (e.get("log_extra") or {}).get("task") is True
             for e in conflicts)
         moved = {e.get("source") for e, o in done
-                 if e.get("action") == "due" and o.status == actsmod.OK}
+                 if e.get("action") in ("due", "tag")
+                 and o.status == actsmod.OK}
         if moved and self.polled_once:
             # The source took a due move kept for a retry: fetch its list.
             self.poll(quiet=True, names=(moved if self.units is not None
@@ -1991,6 +2039,8 @@ class InboxApp(App):
         p.audit["status"] = "undone"
         if p.kind == "due":
             self._clear_due_mark(it.key, redraw=False)
+        elif p.kind == "tag":
+            self._clear_tag_mark(it.key, redraw=False)
         self.record("undo", it, p.kind, "ok")
         self.current_key = it.key
         self.refilter(redraw=False)
@@ -3765,6 +3815,49 @@ class InboxApp(App):
                 send(by_id[choice["id"]][2])
         self.push_screen(ChoicePicker("Due date", choices, self.bidi), picked)
 
+    def action_tag(self):
+        """#: add or remove a task's tags (the `tag` act)."""
+        it = self.current
+        if it is None or not tasksmod.is_task(it):
+            self.notify(TAG_TASK_ONLY, timeout=3, markup=False)
+            return
+        self._task_tag(it)
+
+    def _task_tag(self, it):
+        """#: a one-line input (`+foo -bar`). Sends `tag` with the tags to add
+        and to remove; the row shows the new tags at once (kept in memory
+        until the next list refresh) and the Detail pane says they are not
+        synced yet. Nothing is sent for text that is not a tag change: the
+        input stays open and says why."""
+        if not self._task_gate(it, "tag"):
+            return
+
+        def send(text):
+            if text is None:
+                self.notify("Cancelled. Nothing sent.", timeout=2,
+                            markup=False)
+                return
+            add, remove, problem = tasksmod.parse_tag_input(text)
+            if problem:                 # the input checks first: not reached
+                self.notify(problem, timeout=4, severity="warning",
+                            markup=False)
+                return
+            if not self._task_gate(it, "tag"):
+                return
+            now = tasksmod.apply_tags(tasksmod.tags_of(it), add, remove)
+            words = " ".join([f"+{t}" for t in add]
+                             + [f"-{t}" for t in remove])
+            p = self._enqueue(
+                "tag", it, f"Tags {words}: {it.gist}", hide=False,
+                detail=words, act="tag",
+                act_args={"add": add, "remove": remove},
+                meta=act_meta(it))
+            self._set_tag_mark(it, now, p)
+            self.redraw(keep=it.key)
+        shown = " ".join("#" + t for t in tasksmod.tags_of(it))
+        self.push_screen(TagScreen(
+            "Tags:", it.gist, shown, tasksmod.parse_tag_input), send)
+
     def action_relay(self):
         """!: hand the item to your work session, with an optional one-line
         note (the `relay` act)."""
@@ -4277,6 +4370,8 @@ class InboxApp(App):
         since = self._applying_since
         self._due_marks = {k: v for k, v in self._due_marks.items()
                            if not self._list_fresh(v, since)}
+        self._tag_marks = {k: v for k, v in self._tag_marks.items()
+                           if not self._list_fresh(v, since)}
         rows = []
         for res in self.results:
             for raw in res.items:
@@ -4339,6 +4434,7 @@ class InboxApp(App):
             ("Waits on…", "w: who the next move is with (needs acts: waits_on on the source)", self.action_waits_on),
             ("Relay to work session…", "!: hand the item over with a note (needs acts: relay on the source)", self.action_relay),
             ("Remind me", "m on a task: where it came from, the original words, related items (read-only)", self.action_remind),
+            ("Edit tags…", "# on a task: add or remove tags, +foo -bar (needs acts: tag on the source)", self.action_tag),
             ("Toggle context pane", "c: context for the selected item (needs context: in inbox.yaml)", self.action_context),
             ("Refresh context", "C (or r inside the pane): fetch the context again", self.action_context_refresh),
             ("Summarize item", "i: AI summary in the context pane (needs summary: in inbox.yaml)", lambda: self.action_summary(False)),

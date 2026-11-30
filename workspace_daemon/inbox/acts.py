@@ -28,8 +28,10 @@ from .. import state as daemon_state
 # What `acts:` may list on a command source. `reopen` and `unmute` are not
 # listed on their own: they are sent as the inverse of `close`, `drop` and
 # `mute`. 0.12.0 (tasks) adds `drop` and `due`; the inverse of `due` is `due`
-# with the date it had before (`inverse_args`).
-ACT_SETTINGS = ("close", "snooze", "mute", "waits_on", "relay", "drop", "due")
+# with the date it had before (`inverse_args`). 0.13.7 adds `tag` (add and
+# remove a task's tags); it has no inverse: tag again to undo it.
+ACT_SETTINGS = ("close", "snooze", "mute", "waits_on", "relay", "drop", "due",
+                "tag")
 INVERSE = {"close": "reopen", "mute": "unmute", "drop": "reopen", "due": "due"}
 # The act that undoes a local mark of each kind, for the audit screen.
 OPS_LOG_NAME = "inbox-ops-log.jsonl"
@@ -53,8 +55,10 @@ OK, SHADOW, CONFLICT, PENDING = "ok", "shadow", "conflict", "pending"
 # never be retried.
 LOST = "lost"
 # Acts that are one-off events, not a state: a newer op for the same item does
-# not replace a pending one of these.
-EVENT_ACTS = ("relay",)
+# not replace a pending one of these. A `tag` op is a change (add these, remove
+# those), not a state, so a newer op must not drop an older one that is still
+# waiting for a retry.
+EVENT_ACTS = ("relay", "tag")
 
 
 def new_op_id():

@@ -453,11 +453,12 @@ sources:
 ```
 
 `acts` lists any of `close`, `snooze`, `mute`, `waits_on`, `relay`, `drop`,
-`due` (each once; omitted or `[]` means none; `drop` and `due` are for
-[tasks](#tasks)). Each act is active only on rows of the source that
+`due`, `tag` (each once; omitted or `[]` means none; `drop`, `due` and `tag`
+are for [tasks](#tasks)). Each act is active only on rows of the source that
 lists it. `reopen` and `unmute` are never listed: they are the inverses of
 `close`, `drop` and `mute`, sent from the ops log (below); the inverse of `due`
-is `due` with the date it had. Rows the views make (the
+is `due` with the date it had; `tag` has no inverse (tag again to undo it).
+Rows the views make (the
 digest and the saved-to-memory rows) never send acts.
 
 A source that wants the outcome of a Slack ask or a waiting row when you close
@@ -494,6 +495,7 @@ says, it answers `conflict` instead of applying the act. `meta` larger than
 | `relay` | `{"note": "<one line, up to 300 characters>"}` | `!` |
 | `reopen` | `{}` | `u` in the ops log, on a `close` |
 | `unmute` | `{}` | `u` in the ops log, on a `mute` |
+| `tag` | `{"add": [tags], "remove": [tags]}` (a [task](#tasks) act, 0.13.7; both lists are always present, each at most 10, lower-kebab tags, none in both) | `#` |
 
 ### The response and what the inbox does
 
@@ -536,8 +538,9 @@ be remembered).
   so is their directory. If the entry cannot even be written and the call then
   fails, the op is **lost**: an error toast says the source never got it.
 - **A newer op replaces an older pending one for the same item** (a state act
-  such as `close`, `snooze`, `mute`, `waits_on`; a `relay` is an event and is
-  never replaced), and so does a successful inverse from the ops log: a stale
+  such as `close`, `snooze`, `mute`, `waits_on`; a `relay` and a `tag` are
+  events (a `tag` says what to add and remove, not what is true) and are never
+  replaced), and so does a successful inverse from the ops log: a stale
   retry must not undo or contradict what you decided since.
 - **A conflict on a retry puts the local mark back only if it is still the one
   the op was made with**: a mark made after the op was queued (a later snooze,
@@ -623,7 +626,7 @@ source (ok or shadow) asks to confirm, then sends the inverse (`reopen`,
 `seen.ts` set to now) and drops the local mark, so the row returns; there is no
 undo window and the inverse is not retried. A row an inverse already undid
 offers no second `u`; a failed inverse leaves it undoable. Other rows have no
-inverse. `a` shows the session audit log (what `L` shows without acts), `esc` closes.
+inverse (a `tag` op among them). `a` shows the session audit log (what `L` shows without acts), `esc` closes.
 
 ### Draft for me (`D`)
 
@@ -1681,7 +1684,7 @@ A `command` source takes `argv` (list), `timeout_s` (1 to 120),
 `watch` (list of paths, default none; see "Change-driven refresh"),
 `supports_all` (`true` or `false`, default `false`): declare it only if
 `<argv> list --all` works, and `acts` (a list of `close`, `snooze`, `mute`,
-`waits_on`, `relay`, `drop`, `due`, default none; see [Acts](#acts); `timeout_s` is also the
+`waits_on`, `relay`, `drop`, `due`, `tag`, default none; see [Acts](#acts); `timeout_s` is also the
 timeout of an `act` call), and `close_outcome` (`true` or `false`, default
 `false`; needs `close` in `acts`: `d` on a Slack ask or a waiting row then asks
 for an outcome and sends it with the `close`, see [Close with an
@@ -1892,6 +1895,7 @@ title) whose `meta` says so:
 | `due` | `"YYYY-MM-DD"` or `null` |
 | `date` | `"YYYY-MM-DD"`, when the task was created (else the day of `ts`) |
 | `people` | `[names]` |
+| `tags` | optional `[strings]`, the task's tags (0.13.7). Missing, `null` or not a list means no tags, never an error: a source that has none sends nothing. Up to 20 are read; each is cleaned to one line (no control characters, no leading `#`), cut to 64 characters, and a repeat counts once |
 | `evidence` | a string or `null` |
 | `source_ids` | `[strings]` |
 | `last_activity` | optional one line (up to 200 characters): the task's last activity, read by [Remind me](#remind-me) |
@@ -1912,9 +1916,12 @@ Inbox's `DUE TODAY` section.
 
 A row reads `☐ title` (a todo) or `◇ title` (a decision), the due cell (`today`,
 `2d late`, `Thu` for the next six days, `21 Nov`, `-`), the age in days since
-`date`, and under it the people (up to two first names, then `+n`). An
-overdue row is drawn like an urgent one. The detail pane (replacing the thread
-and draft panes) shows the title, type, due date, created date, people, the
+`date`, and under it the people (up to two first names, then `+n`) and the
+tags as `#tag` chips (0.13.7: `#ops #q1-plan`; a chip is cut to 16 characters
+with `…`, and the chips that do not fit become `+n`; a task with no tags shows
+no chips). An overdue row is drawn like an urgent one. The detail pane
+(replacing the thread and draft panes) shows the title, type, due date,
+created date, people, tags (all of them; no line for a task with none), the
 evidence (wrapped) and the source ids. `o` opens `link`, or says "no link".
 
 Keys on a task row (they use the [acts](#acts) protocol: the 5 s undo window,
@@ -1927,6 +1934,7 @@ and a source with no `acts:` is read-only: the keys say so):
 | `D` | a todo: asks `Outcome:`, then closes it (a decision: same as `d`) | `close` `{"note": <outcome>}` |
 | `s` | due date picker, one key each: `1` Tomorrow, `2` Next Sunday (Next week with `work_week`), `3` +1 week, `4` Today, `5` Next work day (only with `work_week`, then always listed), then Pick date (`5`, or `6` with `work_week`; a typed date, see below) and No date (`6`, or `7` with `work_week`) | `due` `{"date": "YYYY-MM-DD" or null}` |
 | `x` | drops it, with an optional `Reason:` (enter alone drops with none; esc cancels) | `drop` `{"note": <reason or "">}` |
+| `#` | asks `Tags:` for a change, typed as `+foo -bar` (a bare `foo` or `#foo` adds; the case is folded). The prompt shows the tags the task has now; enter on text that is not a change stays open and says why; esc cancels | `tag` `{"add": [tags], "remove": [tags]}` |
 
 **Pick date** takes `YYYY-MM-DD` or a shorthand (case-insensitive). The screen
 stays open, with the accepted forms, on anything else, and refuses a day
@@ -1938,6 +1946,20 @@ before today.
 | `sun`, `Sunday`, `thu` (a weekday name or its 3-letter form) | the next such day after today; today's own weekday name means a week from today |
 | `25/11`, `3.1` (`d/m` or `d.m`, day first) | this year, or next year when that day has passed (`29/2` only when this year or next has one) |
 | `+3`, `+3d`, `+2w` | that many days (1-365) or weeks (1-52) from today |
+
+**Tags** (`#`, 0.13.7) take words separated by spaces. A tag is lower-case
+letters, digits and `-`, starting with a letter or digit (the memory store's
+tag rule), at most 64 characters; at most 10 to add and 10 to remove in one
+change, and no tag in both lists. A repeated word counts once. The row shows
+the new tags at once, in italics, and the detail pane adds `(not synced yet)` under them;
+both stay until the source's list was fetched after it took the op (like a due
+date), and a conflict or a failure takes them back. The source applies the op
+as: the current tags without `remove`, then `add` at the end (a tag that is
+already there stays where it is; removing one that is not there is not an
+error). `tag` is a change, not a state, so a `tag` op that waits for a retry is
+never replaced by a newer op on the same task. It has no inverse in the ops log.
+The key is `#` because the letters are taken; the footer shows `# tags` and the
+row menu `Tags…` only on a task whose source lists `tag`.
 
 "Today" and the typed `today` set the due date only: no time, no hiding.
 `Next work day` is the first day after today that is one of the `work_week`
@@ -1984,8 +2006,11 @@ sources:
   - name: tasks
     type: command
     argv: ["~/bin/my-task-source"]
-    acts: [close, drop, due]
+    acts: [close, drop, due, tag]    # tag: 0.13.7, optional
 ```
+
+A source that sends no `meta.tags` and does not list `tag` behaves exactly as
+before: no chips, no `#` key.
 
 ### Feed
 
@@ -2124,6 +2149,7 @@ footer shows at most these hints (seven at most, and a row can have all seven):
 | `a <label>` | the row has an approve action: `send` (a reply), `accept` (an invite), `nudge` (a waiting row), `ack` (a calendar, recording or alert row) |
 | `d done` | always (on a task row only when its source lists `close`) |
 | `s later` | always (on a task row only when its source lists `due`) |
+| `# tags` | on a task row whose source lists `tag` |
 | `t task` | `task_launcher:` is set and the row can start a task (not a digest, saved, review or agent row, an invite or an alert, and not a row whose task is still running) |
 | `o open` | the row has a link, or `slack_open:` gives it one, or the task started from it has finished and has a report link |
 | `enter more` | always |
@@ -2157,7 +2183,7 @@ It calls the same methods as the keys, so nothing about an action changes.
   (`X`, `T`), edit (`e`), done (`d`), snooze or due date (`s`), draft for me
   (`D`), polish (`P`), react (`E`), the source's acts (`w` waits on, `!`
   relay, `x` mute the conversation), in the Feed `x` mute, `-` less like this
-  and `M` rules, on a task `x` drop and `m` remind me, open (`o`), copy (`y`,
+  and `M` rules, on a task `x` drop, `#` tags (when its source lists `tag`) and `m` remind me, open (`o`), copy (`y`,
   `Y`), save to memory (`m`, only when `save:` is set and the row is not in
   memory yet), context and summary (`c`, `C`, `i`, `I`, only when configured),
   `R` on an alert, every `actions:` entry of `inbox.yaml` under its own key,
@@ -2177,7 +2203,7 @@ It calls the same methods as the keys, so nothing about an action changes.
 Every key listed below still works as before.
 
 `1`-`6` switch the view, `j`/`k` move, `g`/`G` ends, `[`/`]` previous and next
-group, `tab` switches pane, on a task row `d`, `D`, `s`, `x` and `o` (see [Tasks](#tasks)),
+group, `tab` switches pane, on a task row `d`, `D`, `s`, `x`, `#` and `o` (see [Tasks](#tasks)),
 `/` fuzzy filter, `f` source filter (routine filter in the Feed), `a` approve or ack, `e` edit draft,
 `d` done, `s` snooze (both also tell a source that lists `close` / `snooze`), `n` nudge (without a stored draft, a template on an acts source), `o` open link (the Slack thread with `slack_open:`, in a desktop app with `open_with:`), `u` undo, on a pending invite
 `a`/`X`/`T` accept, decline or answer tentative (needs `rsvp:`), `m` save to
