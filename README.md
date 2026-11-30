@@ -3598,10 +3598,13 @@ source:
   captures; then new replies to a labeled thread can leave the inbox before
   you read them.
 - Which messages: the message ids listed for the thread in this run (read or
-  not) that the search page reported unambiguously. Ids never come from model
-  output and must be 16 hex characters. A snippet can imitate a search result,
-  so a thread whose listing had any ambiguous id, or a listed id that reads
-  back from another thread, is not written at all (a `WARN` names the thread).
+  not), taken only from search pages that hold exactly the announced number
+  of result blocks, each well formed. Ids never come from model output and
+  must be 16 hex characters. A snippet can imitate a search result (and a
+  second message can break a real block to hide that), so a thread with any
+  listed id from another kind of page, or a listed id that reads back from
+  another thread, is not written at all (a `WARN` names the thread); it is
+  still captured.
   Messages rejected at fetch (unverified sender, unparseable) and messages
   withheld at listing are not touched, and neither are older messages of the
   thread outside the listing window; Gmail keeps a thread in the inbox while
@@ -3611,6 +3614,8 @@ source:
   bridge sessions per source write the pending threads (this run's captures
   and earlier failures), at most 50 message ids per call; a bigger thread gets
   sessions of its own, and threads that do not fit wait for the next run. A
+  thread with more than 200 ids (more than one run can write) is given up at
+  once with a `WARN` (`too_large`): archive it by hand. A
   session's allowlist is exactly the configured write tools, each pinned to
   its full argument set (no other argument allowed), at most one call each,
   never retried in the same run. Its fixed prompt holds only the tool names
@@ -3621,15 +3626,20 @@ source:
 - Confirmation: an action counts as done only when the tool returns a
   non-error result for the exact pinned call with an explicit positive signal:
   a JSON object with `success`/`ok` true, a success `status` or a list of done
-  ids (and no error anywhere in it), or text that reads as success, has no
-  failure or negation words and states exactly one number, the number of ids.
-  Anything unclear stays pending.
+  ids at the top, and nothing doubtful at any depth (an error key, a failure
+  or error key with a non-zero value, a `count`/`*_count` other than the
+  number of ids, a non-success `status`, a string with a failure word, another
+  number or an unrequested id); or text that reads as success, has no failure
+  or negation words, states exactly one number (the number of ids) and names
+  either no message id or exactly the requested ones. Anything unclear stays
+  pending.
 - Failures never fail the capture or the run. A failed call shared by several
   threads charges none of them; each is retried alone on the next run. A
   thread that fails alone 3 times is dropped with a `WARN`
   (`post_capture_failed` in the ledger). A guard stop (pause, budget), a
-  machine sleep, or a session where no write call was made (and none refused)
-  counts no attempt. An entry still pending after 14 days expires with a
+  machine sleep, or a session where no write tool answered or was refused
+  (other refused calls, such as a tool search, do not count) counts no
+  attempt. An entry still pending after 14 days expires with a
   `WARN`. Archiving and unstarring are idempotent, so a repeat is harmless.
 - A thread captured before `post_capture` was turned on is not touched: archive
   it by hand once.

@@ -71,11 +71,13 @@ _USAGE_SCOPE = contextvars.ContextVar("claude_usage_scope", default=None)
 _IGNORE_PAUSE = contextvars.ContextVar("claude_ignore_pause", default=False)
 
 class ToolResults(list):
-    """call_tools return value: a plain list of results plus a `partial` flag
-    and `denials`, the number of tool calls the allowlist refused in the run
-    that produced them (they leave no result row)."""
+    """call_tools return value: a plain list of results plus a `partial` flag,
+    `denials` (the number of tool calls the allowlist refused in the run that
+    produced them; they leave no result row) and `denied_tools`, those
+    refusals per tool name."""
     partial = False
     denials = 0
+    denied_tools = {}
 
 
 class BridgeError(RuntimeError):
@@ -847,7 +849,8 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
              timeout, attempt, disallowed, connect_delay, required=None,
              accept_partial=False, exact_args=False, mcp_config=None,
              max_calls=None, strict_mcp=False, mcp_config_bytes=None):
-    """One claude run. Returns (results, final result event, partial, denials).
+    """One claude run. Returns (results, final result event, partial,
+    (denials, denied per tool name)).
 
     Raises BridgeError. partial is True only when accept_partial let a
     max-turns/max-budget stop through with every required tool answered.
@@ -865,6 +868,7 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
     result_event = None
     outcome = "error"
     denials = 0
+    denied = {}  # tool name -> refused calls
     runs = _runs_dir(base_dir)
     runs.mkdir(parents=True, exist_ok=True, mode=0o700)
     needed = list(tools) if required is None else list(required)
@@ -910,6 +914,10 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
             raise BridgeError(f"claude run failed: result subtype {subtype}")
         reported = result_event.get("permission_denials")
         denials = len(reported) if isinstance(reported, list) else 0
+        for row in reported if isinstance(reported, list) else ():
+            name = row.get("tool_name") if isinstance(row, dict) else None
+            if isinstance(name, str):
+                denied[name] = denied.get(name, 0) + 1
         if denials and not tools:
             raise BridgeError(f"claude run had {denials} permission denial(s)")
 
@@ -926,6 +934,7 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
         results = []
         saw_init = False
         streamed_denials = 0
+        streamed_denied = {}
         for event in events:
             kind = event.get("type")
             if kind == "system" and event.get("subtype") == "init":
@@ -959,6 +968,8 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
                     if counted:
                         issued_counts[name] = issued_counts.get(name, 0) + 1
                     streamed_denials += not ok
+                    if not ok and isinstance(name, str):
+                        streamed_denied[name] = streamed_denied.get(name, 0) + 1
                     issued[block.get("id")] = (name, tool_input, ok, counted)
             elif kind == "user":
                 for block in _content_blocks(event):
@@ -1017,6 +1028,9 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
                     f"tool call ran despite allowlist check: "
                     f"{_safe_name(name, known)}")
             streamed_denials += max(0, issued_n - max_calls)
+            if issued_n > max_calls:
+                streamed_denied[name] = (streamed_denied.get(name, 0)
+                                         + issued_n - max_calls)
             errors = error_rows.get(name, [])
             if issued_n > max_calls and good:
                 # The hook denied the extra call(s): those error results are
@@ -1035,6 +1049,8 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
                     f"tool returned an error: {name}"
                     + _error_category(first_error[name]))
         denials = max(denials, streamed_denials)
+        for name, count in streamed_denied.items():
+            denied[name] = max(denied.get(name, 0), count)
         complete_run = all(
             any(r["name"] == n and not r["is_error"] for r in results)
             for n in needed
@@ -1044,7 +1060,7 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
             raise BridgeError(f"claude run failed: result subtype {subtype}")
         outcome = ("partial" if partial else "ok") if complete_run \
             else "missing_results"
-        return results, result_event, partial, denials
+        return results, result_event, partial, (denials, dict(denied))
     except BridgeError as exc:
         outcome = "error: " + str(exc)
         if not isinstance(exc, (BridgeOutage,) + GUARD_STOPS) and span.slept():
@@ -1081,7 +1097,8 @@ def call_tools(prompt, tools, *, model="haiku", base_dir, max_turns=6,
     subclass (ToolResults) whose `.partial` is True in that case, else False.
     A partial run is not retried. Default False: such a stop raises.
     `.denials` counts the calls the allowlist refused in the returned run
-    (a refused call leaves no result row).
+    (a refused call leaves no result row); `.denied_tools` maps each refused
+    tool name to its count (built-ins and ToolSearch included).
 
     exact_args: when True a call to an allowlisted tool must carry exactly the
     pinned arguments and no others (the hook and the stream re-check both
@@ -1143,7 +1160,7 @@ def call_tools(prompt, tools, *, model="haiku", base_dir, max_turns=6,
     )
     full_prompt = f"{instruction}\n\n{prompt}"
     for attempt in range(1, attempts + 1):
-        results, _, partial, denials = _attempt(
+        results, _, partial, (denials, denied) = _attempt(
             full_prompt, dict(tools), model=model, base_dir=base_dir,
             max_turns=max_turns, max_budget_usd=max_budget_usd,
             timeout=timeout, attempt=attempt, disallowed=disallowed_tools,
@@ -1157,6 +1174,7 @@ def call_tools(prompt, tools, *, model="haiku", base_dir, max_turns=6,
             out = ToolResults(results)
             out.partial = partial
             out.denials = denials
+            out.denied_tools = denied
             return out
     raise BridgeError(
         f"required tool results missing after {attempts} attempt(s): "

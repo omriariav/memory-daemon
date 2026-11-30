@@ -370,6 +370,7 @@ class CallToolsTest(BridgeBase):
         out = self.call()
         self.assertEqual([r["name"] for r in out], [TOOL_A])
         self.assertEqual(out.denials, 2)
+        self.assertEqual(out.denied_tools, {"Read": 1, "Grep": 1})
         entry = self.usage_lines()[0]
         self.assertEqual((entry["outcome"], entry["denials"]), ("ok", 2))
         self.assertNotIn(SECRET_OUTPUT, json.dumps(entry))
@@ -382,6 +383,7 @@ class CallToolsTest(BridgeBase):
         out = self.call(pinned, required=[TOOL_A], attempts=1)
         self.assertEqual([r["name"] for r in out], [TOOL_A])
         self.assertEqual(out.denials, 1)
+        self.assertEqual(out.denied_tools, {TOOL_B: 1})
         self.assertEqual(self.usage_lines()[0]["denials"], 1)
 
     def test_denied_required_tool_yields_no_result_and_retries(self):

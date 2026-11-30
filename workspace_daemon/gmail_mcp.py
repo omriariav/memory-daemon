@@ -109,10 +109,10 @@ no earlier version of the thread captured), so a later reply to a thread
 that is still labeled is captured but not archived out of sight.
 
 The write set is the thread's message ids as listed this run AND trusted on
-their search page (in every valid reading, see parse_search): a snippet can
-imitate a result block, so a thread with any untrusted listed id, or with a
-listed id that reads back from another thread, queues nothing (WARN with the
-thread id only). Ids read but rejected (unverified sender, unparseable) are
+their search page (a page with exactly the announced number of well-formed
+blocks, see parse_search): a snippet can imitate a result block, so a thread
+with any untrusted listed id, or with a listed id that reads back from
+another thread, queues nothing (WARN with the thread id only). Ids read but rejected (unverified sender, unparseable) are
 left out; ids never come from model output and are checked as 16-hex.
 
 The runner records `post_capture_pending` (ids, actions, the write tools,
@@ -120,7 +120,8 @@ attempts) on the thread's ledger entry; at the end of the routine up to
 MAX_WRITE_SESSIONS_PER_RUN separate bridge sessions per source write the
 pending threads (this run's captures and earlier failures), at most
 MAX_POST_CAPTURE_MESSAGES ids per call (a bigger thread gets sessions of its
-own). A session's allowlist is exactly the configured write tools, each
+own; one with more ids than a run can write is given up as too_large).
+A session's allowlist is exactly the configured write tools, each
 pinned to its full argument set (exact_args, one call each, no retry in the
 run); its fixed prompt carries only tool names and ids, never mail text.
 Archive is the connector's archive-messages tool; unstar removes the STARRED
@@ -132,8 +133,9 @@ confirmed_ids). A failed call shared by several threads charges no one and
 marks them `isolate` (each gets its own session next run); a failed call for
 one thread alone is an attempt, and after MAX_POST_CAPTURE_ATTEMPTS the
 entry is given up with a WARN (`post_capture_failed`). A guard stop, a
-machine sleep or a session with no write call at all (none refused either)
-counts no attempt. An entry pending for PENDING_MAX_AGE_SECONDS expires.
+machine sleep or a session where no write tool answered or was refused
+counts no attempt (refusals of other tools, such as a ToolSearch, do not
+count). An entry pending for PENDING_MAX_AGE_SECONDS expires.
 Both writes are idempotent. A thread captured before post_capture was
 turned on is not touched until its next first-capture-eligible version.
 Dry runs log what would be written and spawn nothing. Each run logs
@@ -211,6 +213,9 @@ MAX_POST_CAPTURE_ATTEMPTS = 3
 MAX_POST_CAPTURE_MESSAGES = 50
 # Write sessions per source per run; threads beyond wait for the next run.
 MAX_WRITE_SESSIONS_PER_RUN = 4
+# A thread with more ids than one run can write is given up (too_large).
+MAX_POST_CAPTURE_IDS_PER_THREAD = (MAX_POST_CAPTURE_MESSAGES
+                                   * MAX_WRITE_SESSIONS_PER_RUN)
 # A pending entry older than this is given up (recorded as expired).
 PENDING_MAX_AGE_SECONDS = 14 * 86400
 _GMAIL_ID = re.compile(r"\A[0-9a-f]{16}\Z")
@@ -413,7 +418,10 @@ def parse_search(text):
     fixed fields. A snippet can imitate further blocks, so when the page holds
     more pieces than the announced count, every selection of that many pieces
     (the first always included) that parses is a reading; the hits of all
-    readings are returned, and `.trusted` holds those every reading agrees on.
+    readings are returned. `.trusted` (what post-capture may write to) is
+    every hit only when the page holds exactly the announced number of
+    blocks and each parses; on any other page it is empty, since a snippet
+    can imitate a block and break a real one so that one reading remains.
     """
     if not isinstance(text, str):
         raise GmailMcpParseError("search result is not text")
@@ -459,13 +467,8 @@ def parse_search(text):
             hit = parsed[index]
             seen.setdefault((hit["id"], hit["thread"]), hit)
     hits = Hits(seen.values())
-    agreed = set.intersection(*[
-        {(parsed[i]["id"], parsed[i]["thread"]) for i in reading}
-        for reading in readings
-    ])
-    hits.trusted = [
-        h for h in hits if (h["id"], h["thread"]) in agreed
-    ]
+    exact = len(pieces) == total and all(parsed)
+    hits.trusted = list(hits) if exact else []
     if len(readings) > 1:
         log(f"gmail_mcp: ambiguous search page; {len(hits)} distinct hit(s) "
             f"across {len(readings)} readings (N={total})")
@@ -1818,12 +1821,13 @@ def queue_post_capture(processed, source_index, source, candidate):
 _WRITE_FAILURE = re.compile(
     r"\b(?:fail\w*|error\w*|not|no|none|nothing|zero|of|denied|unable|"
     r"could not|couldn't|cannot|can't|invalid|unauthori[sz]ed|forbidden|"
-    r"permission|insufficient|partial\w*|skipped|quota|limit\w*)\b", re.I)
+    r"permission|insufficient|partial\w*|skipped|quota|limit\w*|remain\w*|"
+    r"still|ignored|missing|already|without|but|only|some|except)\b", re.I)
 _WRITE_SUCCESS = re.compile(
     r"\b(?:success\w*|archived|removed|modified|updated)\b", re.I)
 _NUMBER = re.compile(r"(?<![0-9A-Za-z])\d+(?![0-9A-Za-z])")
+_ID_IN_TEXT = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{16}(?![0-9A-Za-z])", re.I)
 _ERROR_KEYS = {"error", "errors", "iserror", "is_error"}
-_FAILED_KEYS = ("failed", "failed_ids", "failed_message_ids", "failures")
 # Result-specific done lists; never `message_ids`/`ids`, which an echo of the
 # input would carry.
 _DONE_KEYS = ("archived", "modified", "succeeded", "success_ids", "updated",
@@ -1831,16 +1835,54 @@ _DONE_KEYS = ("archived", "modified", "succeeded", "success_ids", "updated",
 _SUCCESS_STATUS = {"success", "succeeded", "ok", "done", "completed"}
 
 
-def _has_error(value):
-    """A truthy error / errors / isError key anywhere in a JSON value."""
+def _text_doubts(text, wanted, exact_ids=True):
+    """Whether a text casts doubt on a write of exactly `wanted`: a failure
+    or negation word, a number other than len(wanted) (a 16-hex id is not a
+    number), or message ids other than exactly the requested set (with
+    `exact_ids` False, as for one string of a JSON result: any id outside
+    it)."""
+    if _WRITE_FAILURE.search(text):
+        return True
+    numbers = [n for n in _NUMBER.findall(text) if not _GMAIL_ID.match(n)]
+    if any(int(n) != len(wanted) for n in numbers):
+        return True
+    named = {m.lower() for m in _ID_IN_TEXT.findall(text)}
+    if not exact_ids:
+        return not named <= wanted
+    return bool(named) and named != wanted
+
+
+def _json_doubts(value, wanted):
+    """Whether any part of a JSON result, at any depth, casts doubt: an
+    error key, a key naming a failure or an error with a truthy non-zero
+    value, a `count` / `*_count` other than len(wanted), a `status` outside
+    the success set, a `success`/`ok` that is not True, or a string the
+    text rules doubt."""
     if isinstance(value, dict):
         for key, inner in value.items():
-            if str(key).casefold() in _ERROR_KEYS and inner:
+            name = str(key).casefold()
+            if name in _ERROR_KEYS and inner:
                 return True
-            if _has_error(inner):
+            if "fail" in name or "error" in name:
+                if inner and inner != 0:
+                    return True
+            elif name == "count" or name.endswith("_count"):
+                if (not isinstance(inner, int) or isinstance(inner, bool)
+                        or inner != len(wanted)):
+                    return True
+            if name == "status" and (
+                    not isinstance(inner, str)
+                    or inner.casefold() not in _SUCCESS_STATUS):
                 return True
-    elif isinstance(value, list):
-        return any(_has_error(inner) for inner in value)
+            if name in ("success", "ok") and inner is not True:
+                return True
+            if _json_doubts(inner, wanted):
+                return True
+        return False
+    if isinstance(value, list):
+        return any(_json_doubts(inner, wanted) for inner in value)
+    if isinstance(value, str):
+        return _text_doubts(value, wanted, exact_ids=False)
     return False
 
 
@@ -1849,14 +1891,13 @@ def confirmed_ids(text, ids):
 
     Conservative: anything unclear confirms nothing (a retry is harmless,
     both writes are idempotent).
-    - JSON object: nothing on an error key at any depth, `ok`/`success` not
-      True when present, or a status outside a small success set. Otherwise
-      it needs a positive signal: `success`/`ok` True, a success status, or a
-      result-specific done list (then only its ids count). Ids named under a
-      failure key are excluded; unattributable failures confirm nothing.
-    - Plain text: nothing on failure or negation words; else it must read as
-      a success and state exactly one number, equal to len(ids) (a 16-hex id
-      in the text is not a number).
+    - JSON object: nothing when any part at any depth casts doubt (see
+      _json_doubts). Otherwise it needs a positive signal at the top:
+      `success`/`ok` True, a success `status`, or a result-specific done
+      list (then only its ids count).
+    - Plain text: it must read as a success, carry no failure or negation
+      word, state exactly one number, equal to len(ids), and name either no
+      message id or exactly the requested ones.
     """
     if not isinstance(text, str) or not text.strip():
         return set()
@@ -1866,36 +1907,23 @@ def confirmed_ids(text, ids):
     except ValueError:
         doc = None
     if isinstance(doc, dict):
-        if _has_error(doc):
+        if _json_doubts(doc, wanted):
             return set()
-        flags = [doc[k] for k in ("success", "ok") if k in doc]
-        if any(flag is not True for flag in flags):
-            return set()
-        status = doc.get("status")
-        if status is not None and str(status).casefold() not in _SUCCESS_STATUS:
-            return set()
-        bad = set()
-        for key in _FAILED_KEYS:
-            value = doc.get(key)
-            if not value:
-                continue
-            named = {i for i in wanted if i in json.dumps(value)}
-            if not named:
-                return set()
-            bad |= named
         for key in _DONE_KEYS:
             value = doc.get(key)
             if isinstance(value, list):
-                return {v for v in value if v in wanted} - bad
-        if flags or status is not None:
-            return wanted - bad
+                return {v for v in value if v in wanted}
+        if doc.get("success") is True or doc.get("ok") is True or (
+                isinstance(doc.get("status"), str)
+                and doc["status"].casefold() in _SUCCESS_STATUS):
+            return wanted
         return set()
     if doc is not None:
         return set()
-    if _WRITE_FAILURE.search(text) or not _WRITE_SUCCESS.search(text):
+    if not _WRITE_SUCCESS.search(text) or _text_doubts(text, wanted):
         return set()
     numbers = [n for n in _NUMBER.findall(text) if not _GMAIL_ID.match(n)]
-    if len(numbers) != 1 or int(numbers[0]) != len(wanted):
+    if len(numbers) != 1:
         return set()
     return wanted
 
@@ -1956,7 +1984,7 @@ def _write_session(cfg, calls):
     full argument set (`exact_args`: nothing else allowed) and capped at one
     call; never retried in the run. Raises _WriteOutage when the session
     says nothing about the threads (a guard stop, a machine sleep, or no
-    write call made and none refused) and BridgeError otherwise.
+    write tool answered or was refused) and BridgeError otherwise.
     """
     tools = {tool: args for _action, tool, args in calls}
     _pace(cfg)
@@ -1982,10 +2010,12 @@ def _write_session(cfg, calls):
         if isinstance(exc, claude_bridge.BridgeOutage) or span.slept():
             raise _WriteOutage(str(exc)) from None
         raise
-    if not any(r.get("name") in tools for r in results) and not getattr(
-            results, "denials", 0):
-        # Nothing was called (connector not attached, the model did not
-        # act): nothing happened to the mailbox, so it is not the threads'.
+    denied = getattr(results, "denied_tools", None) or {}
+    if not any(r.get("name") in tools for r in results) and not any(
+            denied.get(tool) for tool in tools):
+        # No write tool answered or was refused (connector not attached, the
+        # model did not act, or it only poked at other tools): nothing
+        # happened to the mailbox, so it is not the threads' fault.
         raise _WriteOutage("no write call was made")
     confirmed = {}
     for action, tool, args in calls:
@@ -2148,6 +2178,22 @@ def _post_capture_source(rid, source, rows, processed, dry_run, totals):
             log(f"routine={rid} gmail_mcp post_capture WARN: thread "
                 f"{pending['thread_id']} was queued for other write tools; "
                 "left pending")
+            continue
+        if len(pending["message_ids"]) > MAX_POST_CAPTURE_IDS_PER_THREAD:
+            # Would never fit the sessions of one run: say so now instead of
+            # waiting for the entry to expire.
+            if dry_run:
+                log(f"routine={rid} gmail_mcp post_capture [dry-run] thread "
+                    f"{pending['thread_id']} is too large for post_capture")
+                totals["pending"] += 1
+                continue
+            log(f"routine={rid} gmail_mcp post_capture WARN: thread "
+                f"{pending['thread_id']} has {len(pending['message_ids'])} "
+                "message(s), too large for post_capture; archive it by hand")
+            failed = dict(entry, post_capture_failed={"reason": "too_large"})
+            failed.pop(POST_CAPTURE_PENDING, None)
+            processed.record(key, failed)
+            totals["failed"] += 1
             continue
         todo.append((key, entry, dict(pending, actions=actions)))
     if not todo:
