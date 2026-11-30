@@ -94,18 +94,18 @@ def words(text):
     return re.findall(r"\w+", text.lower())
 
 
-def contains_phrase(subject, phrase):
-    """Gmail-like: the phrase's words are a run of whole words of the
-    subject (punctuation ignored), never a substring of a word."""
-    have, want = words(subject), words(phrase)
-    return bool(want) and any(
-        have[i:i + len(want)] == want
-        for i in range(len(have) - len(want) + 1))
+def contains_words(subject, group):
+    """Gmail-like word group: every word of the group is a whole word of the
+    subject, in any order, ignoring case and punctuation (never a substring
+    of a word). An operator word (OR, AND, AROUND) would not be a word."""
+    have, want = set(words(subject)), words(group)
+    assert not {"OR", "AND", "AROUND"} & set(group.split()), group
+    return bool(want) and all(w in have for w in want)
 
 
 class World:
     """A scripted mailbox: `search` honours after:, label: and whole-word
-    subject: phrases."""
+    subject:(...) word groups."""
 
     def __init__(self):
         self.messages = []
@@ -121,13 +121,13 @@ class World:
         query = args["query"]
         self.queries.append(query)
         low = int(re.search(r"after:(\d+)", query).group(1))
-        phrase = re.search(r'subject:"([^"]*)"', query)
+        phrase = re.search(r"(?<!-)subject:\(([^)]*)\)", query)
         rows = []
         for m in sorted(self.messages, key=lambda x: -x["epoch"]):
             if m["epoch"] < low:
                 continue
             if phrase:
-                ok = contains_phrase(m["subject"], phrase.group(1))
+                ok = contains_words(m["subject"], phrase.group(1))
             else:
                 ok = m["labeled"] and LABEL_QUERY in query
             if ok:
@@ -223,7 +223,7 @@ class SearchTest(FollowupTestCase):
         self.list(src, store_for(src, THREAD_A))
         self.assertEqual(
             self.world.followup_queries(),
-            [f'subject:"{SUBJECT}" after:{FAFTER}'])
+            [f'subject:({SUBJECT}) after:{FAFTER}'])
         self.assertEqual(self.world.queries[0], f"({LABEL_QUERY}) after:{AFTER}")
 
     def test_followup_query_is_anded_in_parens(self):
@@ -231,7 +231,7 @@ class SearchTest(FollowupTestCase):
         self.list(src, store_for(src, THREAD_A))
         self.assertEqual(
             self.world.followup_queries(),
-            [f'(-from:payroll -subject:foo) subject:"{SUBJECT}" '
+            [f'(-from:payroll -subject:foo) subject:({SUBJECT}) '
              f"after:{FAFTER}"])
 
     def test_after_is_the_last_check_minus_overlap_not_the_cursor(self):
@@ -273,7 +273,7 @@ class SearchTest(FollowupTestCase):
         self.list(src, store)
         (pin,) = [a[SEARCH] for a in self.connector.allowlists[1:]]
         self.assertEqual(
-            pin["query"], f'subject:"x OR label inbox" after:{FAFTER}')
+            pin["query"], f'subject:(x label inbox) after:{FAFTER}')
         self.assertEqual(set(pin), {"query", "max_results"})
 
     def test_threads_sharing_a_subject_share_one_search(self):
@@ -289,6 +289,38 @@ class SearchTest(FollowupTestCase):
             sorted([(hexid(THREAD_A), hexid(M2)),
                     (hexid(THREAD_B), hexid(M3))]))
         self.assertIn("watched=2 searched=2 new=2", " ".join(self.lines))
+
+    def test_a_word_group_matches_any_order_and_case(self):
+        src = follow_source()
+        self.world.add(M2, THREAD_A, int(NOW) - 900,
+                       subject="REVIEW: the budget, quarterly")
+        out = self.list(src, store_for(src, THREAD_A))
+        self.assertEqual([c["id"] for c in out],
+                         [f"gmail:{hexid(THREAD_A)}@{hexid(M2)}"])
+
+    def test_a_subject_with_punctuation_still_finds_its_replies(self):
+        # Gmail matched a quoted phrase only with some punctuation kept; the
+        # word group does not depend on punctuation at all.
+        src = follow_source()
+        subject = "Alpha & Beta follow up: GAMMA and next steps"
+        store = store_for(src, THREAD_A, subject=subject)
+        self.world.add(M2, THREAD_A, int(NOW) - 900, subject="Re: " + subject)
+        self.world.add(M3, THREAD_A, int(NOW) - 800, subject="Re: " + subject)
+        self.world.add(M4, THREAD_B, int(NOW) - 700, subject="Unrelated news")
+        out = self.list(src, store)
+        self.assertEqual(out[0]["raw"]["message_ids"], [hexid(M2), hexid(M3)])
+        (query,) = self.world.followup_queries()
+        self.assertEqual(
+            query,
+            f"subject:(Alpha Beta follow up GAMMA and next steps) "
+            f"after:{FAFTER}")
+
+    def test_a_broader_match_is_dropped_by_the_thread_id_filter(self):
+        src = follow_source()
+        # Another thread holds every word of the subject, plus more.
+        self.world.add(M2, THREAD_B, int(NOW) - 900,
+                       subject="Quarterly budget review for the board")
+        self.assertEqual(self.list(src, store_for(src, THREAD_A)), [])
 
     def test_the_fake_mailbox_matches_whole_words_only(self):
         src = follow_source()
@@ -381,7 +413,14 @@ class SubjectTest(unittest.TestCase):
             ("Reply about Reunion", "Reply about Reunion"),
             # Punctuation and symbols are replaced, never kept.
             ("Q4-budget: don't -label:x", "Q4 budget don t label x"),
-            ("From:me OR to:you {a} [b] <c> ~d * e", "From me OR to you a b c d e"),
+            ("From:me OR to:you {a} [b] <c> ~d * e", "From me to you a b c d e"),
+            # Operator words are dropped; lowercase words are just words.
+            ("Plan OR budget AND review AROUND 3", "Plan budget review 3"),
+            ("this or that and more", "this or that and more"),
+            ("Alpha & Beta follow up: GAMMA and next steps",
+             "Alpha Beta follow up GAMMA and next steps"),
+            ("OR AND AROUND", None), ("OR plan", None),
+            ("Only", None), ("a b", None), ("ab cd", "ab cd"),
             ("Launch \U0001F680 plan ✅", "Launch plan"),
             # Look-alike quotes are not letters either.
             ("“quoted” words", "quoted words"),
@@ -414,15 +453,23 @@ class SubjectTest(unittest.TestCase):
         # A word that ends exactly at 120 is kept whole.
         exact = "a" * 115 + " abcd"
         self.assertEqual(gmail_mcp.normalize_subject(exact), exact)
+        # A word that would pass 120 is dropped whole, never cut.
         self.assertEqual(
-            gmail_mcp.normalize_subject(exact + "x"), "a" * 115)
+            gmail_mcp.normalize_subject("a" * 100 + " bbbb " + "c" * 50),
+            "a" * 100 + " bbbb")
+        # Operator words do not count towards the cut.
+        out = gmail_mcp.normalize_subject("OR " * 100 + "alpha beta")
+        self.assertEqual(out, "alpha beta")
 
-    def test_a_single_long_word_is_cut_at_the_cap(self):
-        self.assertEqual(gmail_mcp.normalize_subject("a" * 500), "a" * 120)
+    def test_a_single_word_is_not_watched(self):
+        self.assertIsNone(gmail_mcp.normalize_subject("a" * 500))
+        self.assertIsNone(gmail_mcp.normalize_subject("Quarterly"))
+        self.assertIsNone(gmail_mcp.normalize_subject("Re: Quarterly"))
 
-    def test_four_characters_is_enough(self):
+    def test_short_subjects(self):
         self.assertEqual(gmail_mcp.normalize_subject("Q4 go"), "Q4 go")
-        self.assertEqual(gmail_mcp.normalize_subject("abcd"), "abcd")
+        self.assertIsNone(gmail_mcp.normalize_subject("abcd"))
+        self.assertIsNone(gmail_mcp.normalize_subject("a b"))
 
     def test_only_letters_marks_numbers_and_single_spaces_survive(self):
         import unicodedata
@@ -433,6 +480,9 @@ class SubjectTest(unittest.TestCase):
             with self.subTest(raw=raw):
                 out = gmail_mcp.normalize_subject(raw)
                 self.assertTrue(out)
+                self.assertFalse(
+                    {"OR", "AND", "AROUND"} & set(out.split()), out)
+                self.assertNotIn(":", out)
                 self.assertNotIn("  ", out)
                 self.assertEqual(out, out.strip())
                 for char in out:
@@ -448,12 +498,13 @@ class InjectionTest(FollowupTestCase):
         self.list(src, store)
         (query,) = self.world.followup_queries()
         self.assertEqual(
-            query, f'subject:"x OR label inbox" after:{FAFTER}')
-        # One phrase: exactly two quotes, no parenthesis, no operator colon
-        # except the two the daemon wrote.
-        self.assertEqual(query.count('"'), 2)
-        self.assertNotIn("(", query)
-        self.assertNotIn(")", query)
+            query, f'subject:(x label inbox) after:{FAFTER}')
+        # One word group, no quote, no OR operator, no operator colon but
+        # the two the daemon wrote.
+        self.assertEqual(query.count('"'), 0)
+        self.assertEqual(query.count("("), 1)
+        self.assertEqual(query.count(")"), 1)
+        self.assertNotIn("OR", query)
         self.assertEqual(query.count(":"), 2)
 
     def test_lookalike_quotes_cannot_end_the_phrase(self):
@@ -462,9 +513,9 @@ class InjectionTest(FollowupTestCase):
         store = store_for(src, THREAD_A, subject=raw)
         self.list(src, store)
         (query,) = self.world.followup_queries()
-        self.assertEqual(query.count('"'), 2)
+        self.assertEqual(query.count('"'), 0)
         self.assertEqual(query.count(":"), 2)
-        self.assertIn('subject:"start OR label inbox more"', query)
+        self.assertIn('subject:(start label inbox more)', query)
 
     def test_a_hostile_subject_with_a_followup_query(self):
         src = follow_source(followup_query="-from:payroll")
@@ -472,14 +523,14 @@ class InjectionTest(FollowupTestCase):
         (query,) = self.world.followup_queries()
         self.assertEqual(
             query,
-            f'(-from:payroll) subject:"x OR label inbox" after:{FAFTER}')
+            f'(-from:payroll) subject:(x label inbox) after:{FAFTER}')
 
     def test_a_hostile_listed_subject_is_stored_normalized(self):
         src = follow_source()
         cand = batch_candidate(THREAD_A, subject=INJECTION)
         store = FakeStore({cand["id"]: {"memory": "created"}})
         written = gmail_mcp.record_followup(store, src, cand)
-        self.assertEqual(written["subject"], "x OR label inbox")
+        self.assertEqual(written["subject"], "x label inbox")
         self.assertEqual(
             store.get(cand["id"])[gmail_mcp.FOLLOWUP_FIELD], written)
 
@@ -489,7 +540,7 @@ class InjectionTest(FollowupTestCase):
         self.list(src, store)
         (query,) = self.world.followup_queries()
         self.assertEqual(
-            query, f'subject:"x OR in anywhere" after:{FAFTER}')
+            query, f'subject:(x in anywhere) after:{FAFTER}')
 
     def test_an_unwatchable_subject_is_never_searched(self):
         src = follow_source()
@@ -620,7 +671,7 @@ class WindowTest(FollowupTestCase):
                                    return_value=NOW + 100 * step):
                 gmail_mcp.candidates(dict(
                     src, _processed=store, _gmail_mcp_runtime={}))
-            seen.append([re.search(r'subject:"([^"]*)"', q).group(1)
+            seen.append([re.search(r"subject:\(([^)]*)\)", q).group(1)
                          for q in self.world.followup_queries()])
         # First run: the two most recently captured (all never checked).
         self.assertEqual(seen[0], ["Subject number 1 here",
@@ -829,7 +880,7 @@ class CheckedAtTest(FollowupTestCase):
             self.list(src, store)
         # Thirty hours on, the retry still starts at the capture - overlap.
         (query,) = self.world.followup_queries()
-        self.assertEqual(query, f'subject:"{SUBJECT}" after:{FAFTER}')
+        self.assertEqual(query, f'subject:({SUBJECT}) after:{FAFTER}')
 
     def test_a_reply_waiting_for_capture_leaves_it_unchecked(self):
         src = follow_source()

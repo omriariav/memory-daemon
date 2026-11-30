@@ -156,9 +156,11 @@ every captured thread (a memory outcome in CAPTURED_OUTCOMES) is remembered
 on its ledger entry (`gmail_followup`: thread id, normalized subject, capture
 time, source, the message ids of that version and, once searched,
 `checked_at`). Each run, after the normal listing, up to followup_max_threads
-watched threads get one search each, `(<followup_query>) subject:"<safe
-subject>" after:<unix>`, one bridge session per search with the whole argument
-set pinned. The threads are taken in rotation order (never checked first, then
+watched threads get one search each, `(<followup_query>)
+subject:(<safe words>) after:<unix>` (a word group: every word must be in the
+subject, any order; a quoted phrase did not match real subjects once their
+punctuation was removed), one bridge session per search with the whole
+argument set pinned. The threads are taken in rotation order (never checked first, then
 the longest unchecked, so a long watch list is covered over several runs) and
 each search starts at max(checked_at, capture time) minus overlap, not at the
 shared cursor. `checked_at` is stamped only after that thread's search gave a
@@ -172,9 +174,12 @@ place). A group whose newest message is already part of a captured version is
 never captured again (versions only move forward). The subject is untrusted
 text going into a query: leading Re:/Fwd:/Fw: prefixes are stripped, every
 character that is not a Unicode letter, mark or number (quotes, brackets,
-operators, punctuation, emoji, control characters) becomes a space,
-whitespace is collapsed and the result is cut at a word boundary within 120
-characters; a subject under 4 characters is not watched. A failed or
+operators, punctuation, emoji, control characters) becomes a space, the
+uppercase words OR, AND and AROUND (operators inside a group) are dropped,
+whitespace is collapsed and the words are kept while they fit in 120
+characters; a subject under 4 characters or under 2 words is not watched
+(too broad). A word group matches more threads than a phrase would; the
+Thread ID filter drops them and the page-token WARN covers overflow. A failed or
 malformed follow-up search logs a WARN and never blocks the run or the cursor.
 Each run logs `gmail_mcp followups watched=N searched=N new=N`.
 `backfill_followups` (daemon.py gmail-followups-backfill) records watches for
@@ -256,6 +261,7 @@ POST_CAPTURE_PENDING = "post_capture_pending"
 FOLLOWUP_FIELD = "gmail_followup"
 FOLLOWUP_SUBJECT_MAX = 120
 FOLLOWUP_SUBJECT_MIN = 4
+FOLLOWUP_SUBJECT_MIN_WORDS = 2
 MAX_POST_CAPTURE_ATTEMPTS = 3
 # Message ids per write call (a bigger thread is split across sessions).
 MAX_POST_CAPTURE_MESSAGES = 50
@@ -1192,20 +1198,25 @@ def _search_all(cfg, after, now, before=None):
 
 _SUBJECT_PREFIX = re.compile(r"\A\s*(?:(?:re|fwd?)\s*:\s*)+", re.I)
 MAX_WATCH_IDS = 200
+# Uppercase words Gmail reads as operators inside a word group.
+_GROUP_OPERATORS = frozenset({"OR", "AND", "AROUND"})
 
 
 def normalize_subject(value):
-    """A subject made safe for `subject:"..."`, or None when it is not
-    worth watching (not text, or under FOLLOWUP_SUBJECT_MIN characters).
+    """A subject made safe for `subject:(...)`: plain words joined by single
+    spaces, or None when it is not worth watching (not text, under
+    FOLLOWUP_SUBJECT_MIN characters or under FOLLOWUP_SUBJECT_MIN_WORDS
+    words, which would match too much).
 
     The subject is untrusted, so this is an allowlist: only Unicode letters,
     marks and numbers survive, and every other character (quotes of any
-    kind, brackets, operators, punctuation, symbols, emoji, control and
-    format characters, any space) becomes a space. The result is plain
-    words, which Gmail reads literally inside one quoted phrase, never an
-    operator or a way out of the phrase. Leading Re:/Fwd:/Fw: prefixes are
-    stripped first; the result is cut at the last whitespace at or before
-    FOLLOWUP_SUBJECT_MAX characters (a single longer word is cut there).
+    kind, brackets, punctuation, symbols, emoji, control and format
+    characters, any space) becomes a space. Leading Re:/Fwd:/Fw: prefixes are
+    stripped first. Inside a word group Gmail reads the uppercase words OR,
+    AND and AROUND as operators, so those tokens are dropped (lowercase words
+    are plain words and stay), as is any token that holds a colon (the
+    allowlist already removes it). The words are then kept while they fit in
+    FOLLOWUP_SUBJECT_MAX characters, so the cut is always at a word boundary.
     """
     if not isinstance(value, str):
         return None
@@ -1217,15 +1228,21 @@ def normalize_subject(value):
         if stripped == text:
             break
         text = stripped
-    text = " ".join("".join(
+    tokens = "".join(
         c if unicodedata.category(c)[0] in "LMN" else " " for c in text
-    ).split())
-    if len(text) > FOLLOWUP_SUBJECT_MAX:
-        head = text[:FOLLOWUP_SUBJECT_MAX + 1]
-        cut = head.rfind(" ")
-        text = head[:cut] if cut > 0 else head[:FOLLOWUP_SUBJECT_MAX]
-        text = text.strip()
-    return text if len(text) >= FOLLOWUP_SUBJECT_MIN else None
+    ).split()
+    kept, size = [], 0
+    for token in tokens:
+        if token in _GROUP_OPERATORS or ":" in token:
+            continue
+        size += len(token) + (1 if kept else 0)
+        if size > FOLLOWUP_SUBJECT_MAX:
+            break
+        kept.append(token)
+    text = " ".join(kept)
+    if len(kept) < FOLLOWUP_SUBJECT_MIN_WORDS or len(text) < FOLLOWUP_SUBJECT_MIN:
+        return None
+    return text
 
 
 def _followup_source_key(source):
@@ -1349,7 +1366,7 @@ def _followup_after(cfg, watch):
 
 def _followup_query_text(cfg, subject, after):
     head = f"({cfg['followup_query']}) " if cfg["followup_query"] else ""
-    return f'{head}subject:"{subject}" after:{int(after)}'
+    return f"{head}subject:({subject}) after:{int(after)}"
 
 
 def _followup_hits(cfg, chosen, now):

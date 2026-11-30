@@ -3601,14 +3601,20 @@ source:
   the most recent capture. A long watch list is therefore covered over several
   runs instead of the same newest threads every time.
 - The search: one search per chosen thread,
-  `(<followup_query>) subject:"<safe subject>" after:<unix>`, each in its own
+  `(<followup_query>) subject:(<safe words>) after:<unix>`, each in its own
   bridge session with the whole argument set (query and size) pinned, like the
   main listing; threads that share a subject and a start share one search. The
   `(...)` part is left out when `followup_query` is empty, so put the routine's
   own exclusions there (`-from:...`). `after:` is **not** the shared cursor: it
   is the thread's last successful check (or its capture, if never checked)
   minus `overlap`, so a reply is never missed between runs. Each search reads
-  one page of up to 50 results.
+  one page of up to 50 results. The subject goes in as a word group, not a
+  quoted phrase: every word must appear in the subject, in any order. On a real
+  connector a quoted phrase stopped matching once the subject's punctuation
+  (`&`, for one) was removed, and a word group does not depend on punctuation.
+  A word group matches more threads than a phrase would; the Thread ID filter
+  below drops those, and the page-token `WARN` below covers a result too long
+  for one page.
 - `checked_at` is stamped only when the thread's search gave a usable result
   and no capture for it is still waiting (a reply still settling, deferred or
   not yet ledgered keeps the old time). A failed, empty-handed or malformed
@@ -3636,14 +3642,17 @@ source:
   prefixes are stripped (repeated, any case); every character that is not a
   Unicode letter, mark or number (so every kind of quote, bracket, operator,
   punctuation mark, symbol, emoji and control or format character) is replaced
-  with a space; whitespace is collapsed; the result is cut at the last word
-  boundary within 120 characters (a single longer word is cut at 120). A
-  subject that is empty or shorter than 4 characters is not watched. The
-  result is always plain words in one quoted phrase, so a subject such as
-  `x") OR label:inbox (` becomes `subject:"x OR label inbox"` and can add no
-  operator. Hebrew and other scripts stay; punctuation inside a word turns into
-  a space (`don't` searches as `don t`), which Gmail matches as a phrase. The
-  stored subject is normalized again when read.
+  with a space; whitespace is collapsed. Inside a word group Gmail reads the
+  uppercase words `OR`, `AND` and `AROUND` as operators, so those words are
+  dropped (lowercase `or` and `and` are plain words and stay), and so is any
+  token holding a colon (the allowlist already removes colons). The words are
+  kept while they fit in 120 characters, so the cut is always at a word
+  boundary. A subject with fewer than 2 words or fewer than 4 characters left
+  is not watched (too broad). The result is always plain words in one group,
+  so a subject such as `x") OR label:inbox (` becomes
+  `subject:(x label inbox)` and can add no operator. Hebrew and other scripts
+  stay; punctuation inside a word turns into a space (`don't` searches as
+  `don t`). The stored subject is normalized again when read.
 - Failures: a failed, missing or malformed follow-up search logs a `WARN` (thread
   id only) and never fails the run or holds the cursor; an outage or a guard
   stop ends the remaining follow-up searches for that run.
