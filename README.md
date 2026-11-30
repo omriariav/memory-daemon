@@ -3586,22 +3586,38 @@ source:
   `followup_max_threads` are integers in the ranges above; `followup_query` is
   a non-empty string of at most 500 characters with no control characters,
   balanced parentheses and quotes, and none of `after:`, `before:`,
-  `newer_than:`, `older_than:` (the daemon adds its own `after:`). The three
-  `followup_*` keys need `followups: true`.
+  `newer_than:`, `older_than:`, `newer:`, `older:` (the daemon adds its own
+  `after:`). The three `followup_*` keys need `followups: true`.
 - What is remembered: when a thread's memory outcome is `created`, `updated`,
   `unchanged` or `verified` (the same set `post_capture` uses), its ledger entry
   gets a small `gmail_followup` field: thread id, normalized subject, capture
-  time and the source it belongs to. Nothing else is stored, and a dry run
-  stores nothing. A thread is watched from its last capture for
-  `followup_days`; a later capture renews the time.
-- The search: after the normal listing, up to `followup_max_threads` watched
-  threads, most recently captured first, each get one search,
-  `(<followup_query>) subject:"<safe subject>" after:<unix>`. The `(...)` part
-  is left out when `followup_query` is empty, so put the routine's own
-  exclusions there (`-from:...`). `after:` is the same cursor minus `overlap`
-  as the main listing. The searches go out in bridge sessions of up to
-  `calls_per_session` calls and use the same pacing as other searches; threads
-  that share a subject share one search.
+  time, the source it belongs to, the message ids of that version and, once
+  searched, `checked_at`. Nothing else is stored, and a dry run stores
+  nothing. A thread is watched from its last capture for `followup_days`; a
+  later capture renews the watch.
+- Rotation: each run searches at most `followup_max_threads` watched threads,
+  chosen by `checked_at`: threads never checked first (a fresh capture is
+  searched on the next run), then the thread checked longest ago, ties going to
+  the most recent capture. A long watch list is therefore covered over several
+  runs instead of the same newest threads every time.
+- The search: one search per chosen thread,
+  `(<followup_query>) subject:"<safe subject>" after:<unix>`, each in its own
+  bridge session with the whole argument set (query and size) pinned, like the
+  main listing; threads that share a subject and a start share one search. The
+  `(...)` part is left out when `followup_query` is empty, so put the routine's
+  own exclusions there (`-from:...`). `after:` is **not** the shared cursor: it
+  is the thread's last successful check (or its capture, if never checked)
+  minus `overlap`, so a reply is never missed between runs. Each search reads
+  one page of up to 50 results.
+- `checked_at` is stamped only when the thread's search gave a usable result
+  and no capture for it is still waiting (a reply still settling, deferred or
+  not yet ledgered keeps the old time). A failed, empty-handed or malformed
+  search, an outage, a pause or budget stop, or a failed capture therefore
+  leaves `checked_at` unchanged and the next run searches the same window
+  again, however much later it runs. If the result has a second page and none
+  of the first page belongs to the thread, it is not counted as checked
+  (a `WARN` names the thread id), so it is searched again; such a thread keeps
+  its place at the front of the rotation until it expires.
 - Thread-id filter: a subject can match other threads, so only result blocks
   whose `Thread ID` equals the watched thread's are kept; the rest are dropped.
   The kept hits are merged into the normal per-thread grouping, so the
@@ -3610,26 +3626,47 @@ source:
   memory source id has no version, so the memory is updated in place. There is
   no separate capture path. A follow-up capture is an update for `post_capture`:
   it is archived only with `post_capture_followups: true`.
+- Versions only move forward: with `followups` on, a thread group whose newest
+  message is already part of a captured version (the ids stored on the watch
+  records) is not captured again, so an older version can never overwrite a
+  memory already updated from a newer reply. The run log counts such groups as
+  `stale=N`.
 - Subject safety: the subject is untrusted text that goes into a search query,
-  so it is normalized first. Leading `Re:` / `Fwd:` / `Fw:` prefixes are
-  stripped (repeated, any case); the characters `"`, `(`, `)`, `{`, `}`, `\` and
-  all control characters are removed; whitespace is collapsed; the result is
-  cut to 120 characters. A subject that is empty or shorter than 4 characters
-  is not watched. The result is always one quoted phrase, so a subject such as
-  `x") OR label:inbox (` becomes `subject:"x OR label:inbox"` and can add no
-  operator. The stored subject is normalized again when read.
+  so it is normalized with an allowlist. Leading `Re:` / `Fwd:` / `Fw:`
+  prefixes are stripped (repeated, any case); every character that is not a
+  Unicode letter, mark or number (so every kind of quote, bracket, operator,
+  punctuation mark, symbol, emoji and control or format character) is replaced
+  with a space; whitespace is collapsed; the result is cut at the last word
+  boundary within 120 characters (a single longer word is cut at 120). A
+  subject that is empty or shorter than 4 characters is not watched. The
+  result is always plain words in one quoted phrase, so a subject such as
+  `x") OR label:inbox (` becomes `subject:"x OR label inbox"` and can add no
+  operator. Hebrew and other scripts stay; punctuation inside a word turns into
+  a space (`don't` searches as `don t`), which Gmail matches as a phrase. The
+  stored subject is normalized again when read.
 - Failures: a failed, missing or malformed follow-up search logs a `WARN` (thread
-  id only) and never fails the run or holds the cursor; a session failure stops
-  the remaining follow-up searches for that run. A reply missed that way is
-  usually found by the next run because of `overlap`, but one older than
-  `overlap` by then is not.
-- Each run logs one line, `gmail_mcp followups watched=N searched=N new=N`:
-  watched threads inside `followup_days`, threads whose search gave a usable
-  result, and threads with a candidate not yet in the ledger. Subjects are never
-  logged.
+  id only) and never fails the run or holds the cursor; an outage or a guard
+  stop ends the remaining follow-up searches for that run.
+- Each run logs one line, `gmail_mcp followups watched=N searched=N new=N`
+  (plus `stale=N` when it applies): watched threads inside `followup_days`,
+  threads whose search gave a usable result, and threads with a candidate not
+  yet in the ledger. Subjects are never logged. `--count-only` includes the
+  follow-up searches in its session estimate.
 - `--dry-run` makes no bridge call and only logs how many follow-up searches
   it would run; `--count-only` runs the searches and, like every dry run,
   writes no ledger, cursor or watch.
+- Changing `query` starts a new cursor, and watches are tied to the query
+  (their source key is a digest of it), so the old watches stop being searched.
+  Capture the thread again, or run the backfill below, if you change the query.
+- Backfill: threads captured before `followups` was turned on have no watch.
+  `daemon.py gmail-followups-backfill <routine> [--dry-run]` lists the routine's
+  main query over the last `followup_days` (read-only searches; no `fetch`, no
+  memory write) and records a watch for each thread whose
+  `gmail:<thread>@<newest id>` ledger entry is already a confirmed capture and
+  has no watch: capture time is that entry's `processed_at`, the subject comes
+  from the search block. It takes the run lock for a real run. `--dry-run`
+  prints counts only (threads listed, already captured, already watched,
+  watches to record, not watchable), never subjects, and writes nothing.
 
 **Post-capture: archive and unstar (opt-in).** This grants the bridge
 **write** tools for the owner's mailbox. It is off unless `post_capture` is

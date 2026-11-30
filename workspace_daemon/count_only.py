@@ -66,6 +66,10 @@ def report(owned, processed, base_dir, totals):
             sessions, cost = gmail_mcp.plan_cost(
                 reads, len(mail), cfg["calls_per_session"], usage, rid,
                 cfg["estimate_analyze_usd"],
+                extra_sessions=max(
+                    (claim["candidate"]["raw"].get("_batch") or {}).get(
+                        "followup_searches", 0) for claim in mail
+                ),
             )
             line += (
                 f" ({len(mail)} Gmail thread(s), {sessions} planned message "

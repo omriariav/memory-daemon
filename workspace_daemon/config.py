@@ -2202,11 +2202,13 @@ def _validate_gmail_mcp_followups(prefix, source):
         if not _non_empty_str(query):
             problems.append(
                 f"{prefix}.followup_query must be a non-empty string")
-        elif _GMAIL_TEMPORAL_OPERATOR.search(query):
+        elif (_GMAIL_TEMPORAL_OPERATOR.search(query)
+              or re.search(r"(?<![A-Za-z0-9_])(?:newer|older)\s*:", query,
+                           re.I)):
             problems.append(
                 f"{prefix}.followup_query must not contain newer_than/"
-                "older_than/after/before; the daemon adds its own after: "
-                "cursor")
+                "older_than/newer/older/after/before; the daemon adds its "
+                "own after: start")
         elif (
             any(unicodedata.category(c).startswith("C") for c in query)
             or len(query) > 500

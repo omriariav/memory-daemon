@@ -17,8 +17,12 @@ Every routine is a drop-in file in routines/*.yaml. Adding one is never a code c
   daemon.py backfill-action-review --routine ID [--entry ENTRY ...]
                                    [--since DATE] [--redo] [-n]
                                        one review todo + queue row per stored meeting
+  daemon.py gmail-followups-backfill ROUTINE [-n]
+                                       watch gmail_mcp threads captured before
+                                       followups was turned on (no memory write)
 """
 import argparse
+import contextlib
 import os
 import re
 import signal
@@ -30,7 +34,7 @@ from time import time as current_epoch
 
 import yaml
 
-from workspace_daemon import alerts, config, identity, llm, memory_sink, mila_source, preflight, runner, slack_watch, state, status, tui, watch_joins
+from workspace_daemon import alerts, config, gmail_mcp, identity, llm, memory_sink, mila_source, preflight, runner, slack_watch, state, status, tui, watch_joins
 from workspace_daemon.actions import VALID_ACTIONS
 from workspace_daemon.shell import MissingBinary, log, set_log_file
 
@@ -252,6 +256,51 @@ def cmd_backfill_owner_todos(args):
     problems = result.get("memory_owner_todos_error", 0)
     if problems:
         print(f"{problems} todo(s) failed; see the log", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_gmail_followups_backfill(args):
+    set_log_file(LOG_FILE)
+    if _pause_reason(args):
+        return 0
+    routines = {r["id"]: r for r in config.discover(BASE_DIR)}
+    routine = routines.get(args.routine)
+    if routine is None:
+        raise config.RoutineError(f"no routine with id '{args.routine}'")
+    problems = config.validate(routine)
+    if problems:
+        for p in problems:
+            log(f"invalid routine: {p}")
+        return 1
+    sources = [s for s in config.sources(routine)
+               if s.get("kind") == "gmail_mcp" and s.get("followups") is True]
+    if not sources:
+        print("the routine has no gmail_mcp source with followups: true",
+              file=sys.stderr)
+        return 1
+    gmail_mcp.configure(BASE_DIR)
+    verb = "would record" if args.dry_run else "recorded"
+    try:
+        with contextlib.ExitStack() as stack:
+            if not args.dry_run:
+                # The ledger is rewritten whole: not alongside a run.
+                stack.enter_context(
+                    state.RunLock(BASE_DIR, name="run", wait=30))
+            processed = state.Store(BASE_DIR, dry_run=args.dry_run)
+            for source in sources:
+                counts = gmail_mcp.backfill_followups(
+                    source, processed, dry_run=args.dry_run)
+                print(f"{counts['threads']} thread(s) listed, "
+                      f"{counts['captured']} already captured, "
+                      f"{counts['watched']} already watched; {verb} "
+                      f"{counts['recorded']} watch(es), "
+                      f"{counts['unwatchable']} not watchable")
+    except state.AlreadyRunning as exc:
+        print(f"{exc}; retry later", file=sys.stderr)
+        return 1
+    except (gmail_mcp.GmailMcpError, RuntimeError) as exc:
+        log(f"error: {exc}")
         return 1
     return 0
 
@@ -894,6 +943,19 @@ def main(argv=None):
                       help="call the model and print counts and ids only; "
                            "write nothing")
     p_ar.set_defaults(func=cmd_backfill_action_review)
+    p_gf = sub.add_parser(
+        "gmail-followups-backfill",
+        help="one-off: watch the recent gmail_mcp threads already captured "
+             "before followups was turned on (searches only; no fetch, no "
+             "memory write)",
+    )
+    p_gf.add_argument("routine", help="routine id with a gmail_mcp source "
+                                      "that sets followups: true")
+    p_gf.add_argument("-n", "--dry-run", action="store_true",
+                      help="search and print counts only; write nothing")
+    p_gf.add_argument("--ignore-pause", action="store_true",
+                      help="run although state/PAUSED is set")
+    p_gf.set_defaults(func=cmd_gmail_followups_backfill)
     p_jn = sub.add_parser(
         "joined",
         help="list, watch or dismiss channels suggested after you joined them",
