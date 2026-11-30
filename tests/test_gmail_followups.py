@@ -988,7 +988,7 @@ class MonotonicTest(FollowupTestCase):
         self.world.add(M1, THREAD_A, int(NOW) - 600, labeled=True)
         out = gmail_mcp.candidates(dict(src, _processed=store))
         self.assertEqual(out, [])
-        self.assertIn("stale=1", " ".join(self.lines))
+        self.assertNotIn("stale", " ".join(self.lines))
 
     def test_a_newer_message_is_still_captured(self):
         src = follow_source()
@@ -1021,19 +1021,112 @@ class MonotonicTest(FollowupTestCase):
         out = gmail_mcp.candidates(dict(src, _processed=store))
         self.assertEqual(len(out), 1)
 
-    def test_record_followup_keeps_the_message_ids_of_the_version(self):
+    def test_record_followup_keeps_the_message_ids_that_were_read(self):
         src = follow_source()
         cand = batch_candidate(THREAD_A, newest=M2)
-        cand["raw"]["message_ids"] = [hexid(M1), hexid(M2), hexid(M2), "zz"]
+        cand["raw"]["fetch_ids"] = [hexid(M1), hexid(M2), "zz"]
         store = FakeStore({cand["id"]: {"memory": "created"}})
         with mock.patch.object(gmail_mcp, "_now", return_value=NOW):
             written = gmail_mcp.record_followup(store, src, cand)
         # A malformed id list is dropped whole, never partly trusted.
         self.assertEqual(written["ids"], [])
-        cand["raw"]["message_ids"] = [hexid(M1), hexid(M2), hexid(M2)]
+        cand["raw"]["fetch_ids"] = [hexid(M1), hexid(M2), hexid(M2)]
         with mock.patch.object(gmail_mcp, "_now", return_value=NOW):
             written = gmail_mcp.record_followup(store, src, cand)
         self.assertEqual(written["ids"], [hexid(M1), hexid(M2)])
+
+    def test_a_listed_but_unread_id_is_not_marked_captured(self):
+        src = follow_source()
+        cand = batch_candidate(THREAD_A, newest=M3)
+        cand["raw"]["message_ids"] = [hexid(M1), hexid(M2), hexid(M3)]
+        cand["raw"]["fetch_ids"] = [hexid(M3)]
+        store = FakeStore({cand["id"]: {"memory": "unchanged"}})
+        with mock.patch.object(gmail_mcp, "_now", return_value=NOW):
+            written = gmail_mcp.record_followup(store, src, cand)
+        self.assertEqual(written["ids"], [hexid(M3)])
+
+    def test_the_unread_message_is_a_new_version_next_time(self):
+        src = follow_source()
+        cand = batch_candidate(THREAD_A, newest=M3)
+        cand["raw"]["fetch_ids"] = [hexid(M3)]
+        store = FakeStore({cand["id"]: {"memory": "created"}})
+        with mock.patch.object(gmail_mcp, "_now", return_value=NOW):
+            gmail_mcp.record_followup(store, src, cand)
+        self.world.add(M2, THREAD_A, int(NOW) - 900, subject="Re: " + SUBJECT)
+        self.world.add(M3, THREAD_A, int(NOW) - 800, subject="Re: " + SUBJECT)
+        out = gmail_mcp.candidates(dict(src, _processed=store))
+        # M2 was only listed before, never read: it is captured now.
+        self.assertEqual([c["id"] for c in out],
+                         [f"gmail:{hexid(THREAD_A)}@{hexid(M2)}"])
+
+
+class FetchPlanTest(FollowupTestCase):
+    """The version message is always read, however its Date sorts."""
+
+    def captured(self, src, ids):
+        store = FakeStore()
+        entry = dict(
+            watched_entry(src, THREAD_A), memory="updated",
+            source_id=f"gmail:{hexid(THREAD_A)}")
+        entry[gmail_mcp.FOLLOWUP_FIELD]["ids"] = [hexid(i) for i in ids]
+        store.entries[f"gmail:{hexid(THREAD_A)}@{hexid(ids[-1])}"] = entry
+        return store
+
+    def test_read_thread_off_reads_exactly_the_skewed_reply(self):
+        src = follow_source(read_thread=False)
+        store = self.captured(src, [M1, M2])
+        self.world.add(M2, THREAD_A, int(NOW) - 900)   # captured, newest date
+        self.world.add(M3, THREAD_A, int(NOW) - 1500)  # skewed reply
+        (cand,) = self.list(src, store)
+        self.assertEqual(cand["id"], f"gmail:{hexid(THREAD_A)}@{hexid(M3)}")
+        self.assertEqual(cand["raw"]["fetch_ids"], [hexid(M3)])
+
+    def test_read_thread_on_keeps_the_version_in_a_long_group(self):
+        src = follow_source(max_messages_per_thread=2)
+        store = self.captured(src, [M1, M2])
+        self.world.add(M1, THREAD_A, int(NOW) - 3000)
+        self.world.add(M2, THREAD_A, int(NOW) - 900)
+        self.world.add(M4, THREAD_A, int(NOW) - 800)
+        self.world.add(M5, THREAD_A, int(NOW) - 700)
+        # The reply that is new, but dated before M4 and M5.
+        self.world.add(M3, THREAD_A, int(NOW) - 2000)
+        store.entries[next(iter(store.entries))][
+            gmail_mcp.FOLLOWUP_FIELD]["ids"] += [hexid(M4), hexid(M5)]
+        (cand,) = self.list(src, store)
+        plan = cand["raw"]["fetch_ids"]
+        self.assertEqual(cand["id"], f"gmail:{hexid(THREAD_A)}@{hexid(M3)}")
+        self.assertIn(hexid(M3), plan)
+        self.assertEqual(plan[-1], hexid(M3))  # the version is read last
+        self.assertEqual(len(plan), 2)
+        # The oldest of the newest-by-Date two was given up for it.
+        self.assertEqual(plan, [hexid(M5), hexid(M3)])
+
+    def test_the_plan_is_unchanged_for_an_ordinary_group(self):
+        src = follow_source(max_messages_per_thread=3)
+        for n, mid in enumerate((M1, M2, M3, M4)):
+            self.world.add(mid, THREAD_A, int(NOW) - 5000 + 100 * n,
+                           labeled=True)
+        (cand,) = gmail_mcp.candidates(dict(
+            src, followups=False, _processed=FakeStore()))
+        self.assertEqual(cand["raw"]["fetch_ids"],
+                         [hexid(M2), hexid(M3), hexid(M4)])
+        src = follow_source(read_thread=False)
+        (cand,) = gmail_mcp.candidates(dict(src, _processed=FakeStore()))
+        self.assertEqual(cand["raw"]["fetch_ids"], [hexid(M4)])
+
+    def test_a_dropped_group_still_prunes_old_read_attempts(self):
+        src = follow_source()
+        store = self.captured(src, [M1, M2])
+        self.world.add(M1, THREAD_A, int(NOW) - 600, labeled=True)
+        self.world.add(M2, THREAD_A, int(NOW) - 900, labeled=True)
+        gmail_mcp._save_attempts({
+            f"gmail:{hexid(THREAD_A)}@{hexid(M5)}": {"n": 1, "lone": 0, "at": 1},
+            f"gmail:{hexid(THREAD_B)}@{hexid(M5)}": {"n": 1, "lone": 0, "at": 1},
+        })
+        self.assertEqual(gmail_mcp.candidates(dict(src, _processed=store)), [])
+        left = gmail_mcp._load_attempts()
+        # The captured thread's other versions go; an unrelated thread stays.
+        self.assertEqual(list(left), [f"gmail:{hexid(THREAD_B)}@{hexid(M5)}"])
 
 
 class BackfillTest(FollowupTestCase):
@@ -1406,7 +1499,7 @@ class ClockSkewTest(FollowupTestCase):
         self.world.add(M2, THREAD_A, int(NOW) - 900)
         self.assertEqual(
             gmail_mcp.candidates(dict(src, _processed=store)), [])
-        self.assertIn("stale=1", " ".join(self.lines))
+        self.assertNotIn("stale", " ".join(self.lines))
 
 
 class RotationTest(FollowupTestCase):

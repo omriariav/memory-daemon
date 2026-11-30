@@ -3638,12 +3638,17 @@ source:
 - Versions only move forward: with `followups` on, a thread group none of
   whose messages is new (every id is already part of a captured version, see
   the ids stored on the watch records) is not captured again, so an older
-  version can never overwrite a memory already updated from a newer reply. The
-  run log counts such groups as `stale=N`. A group with new messages takes the
-  newest of the new ones as its version, whatever its `Date` header says (ties
-  go by message id), so a reply whose header is older than a captured message,
-  or was clamped to the search start, is still captured as a version of its
-  own.
+  version can never overwrite a memory already updated from a newer reply. A
+  group with new messages takes the newest of the new ones as its version,
+  whatever its `Date` header says (ties go by message id), so a reply whose
+  header is older than a captured message, or was clamped to the search start,
+  is still captured as a version of its own. That version message is always
+  read: with `read_thread: false` the fetch plan is exactly it, and with
+  `read_thread: true` it replaces the oldest message when the group is longer
+  than `max_messages_per_thread`. Only messages that were in the fetch plan
+  count as captured (the ids stored on the watch record); a message that was
+  merely listed does not, so it is read by a later capture instead of being
+  marked done unread.
 - Subject safety: the subject is untrusted text that goes into a search query,
   so it is normalized with an allowlist. Leading reply and forward prefixes are
   stripped (repeated, any case: `Re`, `Fwd`, `Fw`, `AW`, `WG`, `SV`, `VS`,
@@ -3668,7 +3673,7 @@ source:
   id only) and never fails the run or holds the cursor; an outage or a guard
   stop ends the remaining follow-up searches for that run.
 - Each run logs one line, `gmail_mcp followups watched=N searched=N new=N`
-  (plus `stale=N` when it applies): watched threads inside `followup_days`,
+  watched threads inside `followup_days`,
   threads whose search gave a usable result, and threads with a candidate not
   yet in the ledger. Subjects are never logged. `--count-only` includes the
   follow-up searches in its session estimate, also when no thread is new.

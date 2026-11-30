@@ -1358,7 +1358,9 @@ def record_followup(processed, source, candidate):
     subject = normalize_subject(subjects.get(thread))
     if subject is None:
         return None
-    mark = _new_mark(source, thread, subject, _now(), raw.get("message_ids"))
+    # Only messages that were read (or already captured, which their own
+    # watch records hold) count as captured, never ones that were only listed.
+    mark = _new_mark(source, thread, subject, _now(), raw.get("fetch_ids"))
     processed.record(key, dict(entry, **{FOLLOWUP_FIELD: mark}))
     return mark
 
@@ -1491,7 +1493,7 @@ def _stamp_followups(processed, marks, attempted, checked, now):
 
 
 def _forward_groups(groups, marks):
-    """(groups, stale): drop and adjust groups so versions only move forward.
+    """The groups, adjusted so versions only move forward.
 
     A group none of whose messages is new (every id is part of a captured
     version) is stale and dropped: capturing it again would overwrite a memory
@@ -1500,7 +1502,7 @@ def _forward_groups(groups, marks):
     is older than a captured message, or was clamped to the window floor, is
     still a new version of its own and is not lost.
     """
-    out, stale = {}, 0
+    out = {}
     for thread, group in groups.items():
         captured_ids = marks.get(thread, {}).get("ids") or ()
         fresh = [(mid, epoch) for mid, epoch in group["messages"]
@@ -1508,13 +1510,13 @@ def _forward_groups(groups, marks):
         if not captured_ids or len(fresh) == len(group["messages"]):
             out[thread] = group
         elif not fresh:
-            stale += 1
+            continue
         else:
             # Messages are sorted by (date, id): the last one is the newest.
             newest_id, newest_epoch = fresh[-1]
             out[thread] = dict(
                 group, newest_id=newest_id, newest_epoch=newest_epoch)
-    return out, stale
+    return out
 
 
 def backfill_followups(source, processed, dry_run=False):
@@ -1563,7 +1565,7 @@ def backfill_followups(source, processed, dry_run=False):
             counts["skipped_expired"] += 1
             continue
         counts["recorded"] += 1
-        ids = [mid for mid, _ in group["messages"]]
+        ids = _fetch_plan(cfg, group)  # what that capture would have read
         updates[key] = dict(entry, **{FOLLOWUP_FIELD: _new_mark(
             source, thread, subject, min(at, now), ids)})
     if updates and not dry_run:
@@ -1636,11 +1638,19 @@ def _group(cfg, hits):
 
 
 def _fetch_plan(cfg, group):
-    """Message ids to read, oldest first (all seen in the window, newest cap)."""
-    ids = [mid for mid, _ in group["messages"]]
+    """Message ids to read: all seen in the window (the newest cap by Date),
+    oldest first, with the group's version message `newest_id` always in and
+    last. That message is usually the newest by Date, but a skewed reply
+    (see _forward_groups) is the version while an older-dated, already
+    captured message sorts after it: it must still be read."""
+    newest = group["newest_id"]
     if not cfg["read_thread"]:
-        return ids[-1:]
-    return ids[-cfg["max_messages_per_thread"]:]
+        return [newest]
+    ids = [mid for mid, _ in group["messages"]]
+    plan = ids[-cfg["max_messages_per_thread"]:]
+    if newest not in plan:
+        plan = plan[1:]  # make room: the oldest goes
+    return [mid for mid in plan if mid != newest] + [newest]
 
 
 def _candidate(candidate_id, source_id, thread, group, plan, batch,
@@ -1733,12 +1743,18 @@ def candidates(source):
             if extra:
                 followed.add(thread)
     groups = _group(cfg, hits)
-    stale = 0
+    dropped = {}
     if cfg["followups"]:
-        groups, stale = _forward_groups(groups, marks)
+        kept = _forward_groups(groups, marks)
+        dropped = {t: g for t, g in groups.items() if t not in kept}
+        groups = kept
     settle_before = now - cfg["settle_minutes"] * 60
     ready, waiting = [], []
     current = {}
+    for thread, group in dropped.items():
+        # A thread dropped as already captured still counts as listed, so the
+        # read attempts of its superseded versions are pruned as usual.
+        current[f"gmail:{thread}"] = f"gmail:{thread}@{group['newest_id']}"
     for thread, group in groups.items():
         source_id = f"gmail:{thread}"
         candidate_id = f"{source_id}@{group['newest_id']}"
@@ -1799,7 +1815,7 @@ def candidates(source):
                 processed, f"gmail:{thread}@{groups[thread]['newest_id']}")
         new = sum(1 for thread in followed if pending(thread))
         log(f"gmail_mcp followups watched={watched} searched={len(checked)} "
-            f"new={new}" + (f" stale={stale}" if stale else ""))
+            f"new={new}")
         if not (source.get("_dry_run") or source.get("_count_only")):
             # Every thread searched is stamped attempted (the rotation). A
             # thread with a capture still to come keeps its old checked_at,
