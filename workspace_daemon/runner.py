@@ -2593,6 +2593,18 @@ def _run_owned(routine, claims, processed, label_catalog, dry_run, totals,
                 pass  # counted as totals["trivial"], not as processed
             else:
                 totals["processed"] += 1
+            if claim["source"].get("kind") == "gmail_mcp" and not dry_run:
+                try:
+                    # Queued only when the ledger shows a confirmed memory
+                    # write; written before the batch session, so a crash
+                    # leaves a pending entry the next run retries.
+                    gmail_mcp.queue_post_capture(
+                        processed, claim["source_index"], claim["source"],
+                        candidate,
+                    )
+                except Exception as exc:  # never fail the capture over it
+                    log(f"routine={rid} gmail_mcp post_capture WARN queue "
+                        f"id={candidate['id']}: {type(exc).__name__}")
         except state.AlreadyRunning:
             raise
         except gmail_mcp.SenderUnverified as exc:
@@ -2640,6 +2652,13 @@ def _run_owned(routine, claims, processed, label_catalog, dry_run, totals,
                     )
     if new == 0:
         log(f"routine={rid} no new matches")
+    try:
+        # Opt-in archive/unstar of threads captured this run plus pending
+        # retries; a no-op (no session) unless a source sets post_capture.
+        gmail_mcp.run_post_capture(
+            rid, config.sources(routine), processed, dry_run)
+    except Exception as exc:  # never a run failure
+        log(f"routine={rid} gmail_mcp post_capture WARN: {type(exc).__name__}")
     try:
         person_briefs.process(routine, base_dir, dry_run)
     except Exception as exc:  # briefs are best effort, never a run failure
