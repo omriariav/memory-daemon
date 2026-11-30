@@ -450,7 +450,7 @@ class SubjectTest(unittest.TestCase):
              "Alpha Beta follow up GAMMA and next steps"),
             ("OR AND AROUND", None), ("OR plan", None),
             ("Only", None), ("a b", None), ("ab cd", "ab cd"),
-            ("Launch \U0001F680 plan ✅", "Launch plan"),
+            ("Launch \N{ROCKET} plan ✅", "Launch plan"),
             # Look-alike quotes are not letters either.
             ("“quoted” words", "quoted words"),
             ("＂hi there＂ now", "hi there now"),
@@ -464,7 +464,7 @@ class SubjectTest(unittest.TestCase):
             ("Re:", None), ("Re: Fw:", None), ("abc", None),
             ("Re: abc", None), ('"( )"', None), ("", None),
             (None, None), (42, None), ("   ", None),
-            ("\U0001F680\U0001F680\U0001F680\U0001F680\U0001F680", None),
+            ("\N{ROCKET}\N{ROCKET}\N{ROCKET}\N{ROCKET}\N{ROCKET}", None),
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(gmail_mcp.normalize_subject(raw), expected)
@@ -505,7 +505,7 @@ class SubjectTest(unittest.TestCase):
         for raw in (HOSTILE, 'a") -label:x ("b more', "{a OR b} (c)",
                     'xyz abc"\\', "ok text\r\n) OR in:anywhere (more",
                     "“foo” ＂bar＂ ″baz″ qux",
-                    "café ́ \U0001F600 test‮text"):
+                    "café ́ \N{GRINNING FACE} test‮text"):
             with self.subTest(raw=raw):
                 out = gmail_mcp.normalize_subject(raw)
                 self.assertTrue(out)
