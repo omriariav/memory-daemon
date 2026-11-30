@@ -21,7 +21,7 @@ from test_gmail_mcp import (
     AFTER, FETCH, NOW, SEARCH, Connector, hexid, message_text, routine,
     search_text, source,
 )
-from test_gmail_post_capture import ARCHIVE, LABEL, WriteBridge, post_source
+from test_gmail_post_capture import ARCHIVE, LABEL, WriteBridge
 
 THREAD_A = int("18f3a2b4c5d6e7f8", 16)
 THREAD_B = int("2b33d7d8e0a7c31a", 16)
