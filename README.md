@@ -3518,7 +3518,9 @@ How a run works:
    in the ledger are skipped; threads whose newest message is younger than
    `settle_minutes`, and anything beyond `max_threads_per_run` (oldest first),
    are deferred (still claiming ownership). With `exclude_self_only`, threads
-   whose listed messages all come from `owner_email` are dropped.
+   whose listed messages all come from `owner_email` are dropped. A label
+   belongs to a message, so a query like `label:X` does not list later,
+   unlabeled replies; see "Follow-ups" for how those are captured.
 3. `fetch()` reads the thread's messages seen in the window (all of them, newest
    `max_messages_per_thread`, or only the newest when `read_thread: false`) with
    `fetch_message`, up to `calls_per_session` per bridge session. Python cuts
@@ -3563,6 +3565,72 @@ blocks cannot remove a real hit (every reading of the page is parsed and the
 hits unioned). Errors and logs carry counts only, never tool inputs or message
 text, and the runner's item titles are `Gmail thread <id>`.
 
+**Follow-ups: replies that do not carry the label (opt-in).** Labels are per
+message. A thread you labeled once has later replies without the label, so a
+`label:...` query (typical with `saved_request`) lists only the old labeled
+messages and a reply is never captured. `followups` watches captured threads
+for replies instead. Off by default; with it off no extra search is made and
+nothing is stored.
+
+```yaml
+source:
+  kind: gmail_mcp
+  query: 'label:SAVE_THIS'
+  followups: true                  # default false
+  followup_days: 14                # keep watching this long after a capture (1..60)
+  followup_max_threads: 10         # watched threads searched per run (1..50)
+  followup_query: '-from:payroll -subject:invoice'   # optional extra terms
+```
+
+- Validation: `followups` is true or false; `followup_days` and
+  `followup_max_threads` are integers in the ranges above; `followup_query` is
+  a non-empty string of at most 500 characters with no control characters,
+  balanced parentheses and quotes, and none of `after:`, `before:`,
+  `newer_than:`, `older_than:` (the daemon adds its own `after:`). The three
+  `followup_*` keys need `followups: true`.
+- What is remembered: when a thread's memory outcome is `created`, `updated`,
+  `unchanged` or `verified` (the same set `post_capture` uses), its ledger entry
+  gets a small `gmail_followup` field: thread id, normalized subject, capture
+  time and the source it belongs to. Nothing else is stored, and a dry run
+  stores nothing. A thread is watched from its last capture for
+  `followup_days`; a later capture renews the time.
+- The search: after the normal listing, up to `followup_max_threads` watched
+  threads, most recently captured first, each get one search,
+  `(<followup_query>) subject:"<safe subject>" after:<unix>`. The `(...)` part
+  is left out when `followup_query` is empty, so put the routine's own
+  exclusions there (`-from:...`). `after:` is the same cursor minus `overlap`
+  as the main listing. The searches go out in bridge sessions of up to
+  `calls_per_session` calls and use the same pacing as other searches; threads
+  that share a subject share one search.
+- Thread-id filter: a subject can match other threads, so only result blocks
+  whose `Thread ID` equals the watched thread's are kept; the rest are dropped.
+  The kept hits are merged into the normal per-thread grouping, so the
+  candidate becomes `gmail:<thread id>@<newest message id>` and goes through
+  the usual settle, ledger, `fetch_message` and memory step unchanged. The
+  memory source id has no version, so the memory is updated in place. There is
+  no separate capture path. A follow-up capture is an update for `post_capture`:
+  it is archived only with `post_capture_followups: true`.
+- Subject safety: the subject is untrusted text that goes into a search query,
+  so it is normalized first. Leading `Re:` / `Fwd:` / `Fw:` prefixes are
+  stripped (repeated, any case); the characters `"`, `(`, `)`, `{`, `}`, `\` and
+  all control characters are removed; whitespace is collapsed; the result is
+  cut to 120 characters. A subject that is empty or shorter than 4 characters
+  is not watched. The result is always one quoted phrase, so a subject such as
+  `x") OR label:inbox (` becomes `subject:"x OR label:inbox"` and can add no
+  operator. The stored subject is normalized again when read.
+- Failures: a failed, missing or malformed follow-up search logs a `WARN` (thread
+  id only) and never fails the run or holds the cursor; a session failure stops
+  the remaining follow-up searches for that run. A reply missed that way is
+  usually found by the next run because of `overlap`, but one older than
+  `overlap` by then is not.
+- Each run logs one line, `gmail_mcp followups watched=N searched=N new=N`:
+  watched threads inside `followup_days`, threads whose search gave a usable
+  result, and threads with a candidate not yet in the ledger. Subjects are never
+  logged.
+- `--dry-run` makes no bridge call and only logs how many follow-up searches
+  it would run; `--count-only` runs the searches and, like every dry run,
+  writes no ledger, cursor or watch.
+
 **Post-capture: archive and unstar (opt-in).** This grants the bridge
 **write** tools for the owner's mailbox. It is off unless `post_capture` is
 set; without it no write tool can be configured and no write session is ever
@@ -3590,13 +3658,18 @@ source:
   `updated`, `unchanged` or `verified`. Never after a memory error or hold,
   `duplicate_skipped`, `skipped_not_worthy`, `skipped_extract_failed`, a
   trivial skip, an unreadable or unverified thread, or a dry run.
-- Later replies: by default only a thread's **first** capture is archived (the
-  memory was created, or no earlier version of the thread was captured). A
-  reply that arrives later in a thread that still carries the label is
-  captured as an update but **stays in the inbox**, so you see it.
+- Later replies: a Gmail label belongs to a **message**, not to a thread, so
+  a reply written after you labeled the thread does not carry the label and a
+  `label:...` query never lists it. Without `followups` (see "Follow-ups"
+  below) such a reply is **not captured at all**: the query keeps listing only
+  the old labeled messages, so the candidate id
+  `gmail:<thread id>@<newest listed message>` never changes and the ledger
+  skips it. With `followups: true` the reply is found and captured as an update
+  of the same memory. By default only a thread's **first** capture is archived
+  (the memory was created, or no earlier version of the thread was captured),
+  so a reply captured as an update **stays in the inbox** and you see it.
   `post_capture_followups: true` also archives and unstars after those later
-  captures; then new replies to a labeled thread can leave the inbox before
-  you read them.
+  captures; then new replies can leave the inbox before you read them.
 - Which messages: the message ids listed for the thread in this run (read or
   not), taken only from search pages that hold exactly the announced number
   of result blocks, each well formed. Ids never come from model output and

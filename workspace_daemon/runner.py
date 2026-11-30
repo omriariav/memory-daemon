@@ -2595,6 +2595,15 @@ def _run_owned(routine, claims, processed, label_catalog, dry_run, totals,
                 totals["processed"] += 1
             if claim["source"].get("kind") == "gmail_mcp" and not dry_run:
                 try:
+                    # Opt-in follow-ups: remember the captured thread so a
+                    # later reply (which does not carry the label) is found.
+                    gmail_mcp.record_followup(
+                        processed, claim["source"], candidate)
+                except Exception as exc:  # never fail the capture over it
+                    thread = (candidate.get("raw") or {}).get("thread_id")
+                    log(f"routine={rid} gmail_mcp followups WARN: thread "
+                        f"{thread} not watched ({type(exc).__name__})")
+                try:
                     # Queued only when the ledger shows a confirmed memory
                     # write; written before the batch session, so a crash
                     # leaves a pending entry the next run retries.

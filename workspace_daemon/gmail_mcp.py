@@ -105,8 +105,8 @@ rejected. A thread qualifies only when its memory outcome in this run is
 created / updated / unchanged / verified (never an error, a hold, a skip,
 duplicate_skipped, extraction failure or a dry run), and, unless
 post_capture_followups is on, only on its first capture (memory created, or
-no earlier version of the thread captured), so a later reply to a thread
-that is still labeled is captured but not archived out of sight.
+no earlier version of the thread captured), so a later reply captured as an
+update is not archived out of sight.
 
 The write set is the thread's message ids as listed this run AND trusted on
 their search page (a page with exactly the announced number of well-formed
@@ -140,6 +140,34 @@ Both writes are idempotent. A thread captured before post_capture was
 turned on is not touched until its next first-capture-eligible version.
 Dry runs log what would be written and spawn nothing. Each run logs
 `post_capture archive=N unstar=N pending=N failed=N` (threads).
+
+Follow-ups (opt-in, off by default). Gmail labels belong to a MESSAGE, not a
+thread: a thread labeled once has later replies that do not carry the label,
+so a `label:...` query keeps listing only the old labeled messages, the
+candidate id never changes and a reply is never captured. With
+
+    followups: true            # default false
+    followup_days: 14          # keep watching a thread this long after its
+                               # last capture (1..60)
+    followup_max_threads: 10   # watched threads searched per run (1..50)
+    followup_query: '-from:payroll'   # optional terms ANDed into the search
+
+every captured thread (a memory outcome in CAPTURED_OUTCOMES) is remembered
+on its ledger entry (`gmail_followup`: thread id, normalized subject, capture
+time, source). After the normal listing, up to followup_max_threads watched
+threads, most recently captured first, each get one search,
+`(<followup_query>) subject:"<safe subject>" after:<unix>` (same after: as
+the main listing). Only result blocks whose Thread ID equals the watched
+thread are kept and merged into the normal grouping, so the candidate becomes
+`gmail:<thread>@<newest message>` and takes the usual settle / ledger / fetch /
+memory-update path (the source id has no version, so the memory updates in
+place). The subject is untrusted text going into a query: leading Re:/Fwd:/Fw:
+prefixes are stripped, characters that can change a Gmail query (a double
+quote, parentheses, braces, a backslash, control characters) are removed,
+whitespace is collapsed and the result is cut to 120 characters; a subject
+under 4 characters is not watched. A failed or malformed follow-up search logs
+a WARN and never blocks the run or the cursor. Each run logs
+`gmail_mcp followups watched=N searched=N new=N`.
 """
 import datetime
 import email.utils
@@ -153,6 +181,7 @@ import math
 import os
 import re
 import time
+import unicodedata
 from pathlib import Path
 
 from . import claude_bridge, slack_mcp, slack_source, sleepclock, state
@@ -172,12 +201,16 @@ DEFAULTS = {
     "read_thread": True,
     "exclude_self_only": False,
     "estimate_analyze_usd": 0.12,
+    "followups": False,
+    "followup_days": 14,
+    "followup_max_threads": 10,
 }
 # Keys only a gmail_mcp source may carry (validated, not global source keys).
 SOURCE_KEYS = set(DEFAULTS) | {
     "search_tool", "fetch_tool", "owner_email", "verified_sender_domains",
     "auth_servers", "trust_from_without_auth", "saved_request",
     "post_capture", "archive_tool", "label_tool", "post_capture_followups",
+    "followup_query",
 }
 DEFAULT_AUTH_SERVERS = ("mx.google.com",)
 MAX_LOGGED_IDS = 20
@@ -208,6 +241,10 @@ STARRED_LABEL = "STARRED"
 # Memory outcomes (memory_sink.capture) that mean the thread is stored.
 CAPTURED_OUTCOMES = frozenset({"created", "updated", "unchanged", "verified"})
 POST_CAPTURE_PENDING = "post_capture_pending"
+# Follow-ups: ledger field that marks a captured thread as watched.
+FOLLOWUP_FIELD = "gmail_followup"
+FOLLOWUP_SUBJECT_MAX = 120
+FOLLOWUP_SUBJECT_MIN = 4
 MAX_POST_CAPTURE_ATTEMPTS = 3
 # Message ids per write call (a bigger thread is split across sessions).
 MAX_POST_CAPTURE_MESSAGES = 50
@@ -269,6 +306,11 @@ def settings(source):
         for s in source.get("auth_servers") or DEFAULT_AUTH_SERVERS
     ]
     cfg["saved_request"] = source.get("saved_request") is True
+    cfg["followups"] = source.get("followups") is True
+    cfg["followup_query"] = (
+        source["followup_query"].strip()
+        if isinstance(source.get("followup_query"), str) else ""
+    )
     # Also enforced here, not only by config validation: without owner_email
     # the owner's own sent mail would be read as a colleague's.
     cfg["trust_from_without_auth"] = (
@@ -1132,6 +1174,171 @@ def _search_all(cfg, after, now, before=None):
     return hits, capped
 
 
+# --- follow-ups --------------------------------------------------------------
+# A label belongs to one message, so a reply in a labeled thread is not listed
+# by the label query. Captured threads are watched instead: each gets one
+# search by its subject, and only hits of the same thread are merged in.
+
+_SUBJECT_PREFIX = re.compile(r"\A\s*(?:(?:re|fwd?)\s*:\s*)+", re.I)
+# Characters that can change what a Gmail query means (or end its phrase).
+_SUBJECT_UNSAFE = re.compile(r'["(){}\\]')
+
+
+def normalize_subject(value):
+    """A subject made safe for `subject:"..."`, or None when it is not
+    worth watching (not text, or under FOLLOWUP_SUBJECT_MIN characters).
+
+    The subject is untrusted: no quote, parenthesis, brace, backslash or
+    control character survives, so it can only ever be words inside one
+    phrase, never an operator or a way out of the phrase.
+    """
+    if not isinstance(value, str):
+        return None
+    text = "".join(
+        " " if unicodedata.category(c).startswith(("C", "Z")) else c
+        for c in value
+    )
+    text = " ".join(text.split())
+    while True:
+        stripped = _SUBJECT_PREFIX.sub("", text, count=1)
+        if stripped == text:
+            break
+        text = stripped
+    text = " ".join(_SUBJECT_UNSAFE.sub(" ", text).split())
+    text = text[:FOLLOWUP_SUBJECT_MAX].strip()
+    return text if len(text) >= FOLLOWUP_SUBJECT_MIN else None
+
+
+def _followup_source_key(source):
+    return cursor_ids(source)[CURSOR_KEY]
+
+
+def record_followup(processed, source, candidate):
+    """Remember a thread captured in this run so later replies are watched.
+
+    Called by the runner right after the item is ledgered (never in a dry
+    run). Only a confirmed memory write counts (`captured`); the watch is a
+    small field on the thread's own ledger entry, so nothing else is stored.
+    Returns the field written, or None.
+    """
+    cfg = settings(source)
+    if not cfg["followups"] or processed is None:
+        return None
+    key = candidate.get("id")
+    entry = processed.get(key)
+    if not captured(entry):
+        return None
+    raw = candidate.get("raw") or {}
+    thread = raw.get("thread_id")
+    if not (isinstance(thread, str) and _GMAIL_ID.match(thread)):
+        return None
+    subjects = (raw.get("_batch") or {}).get("subjects") or {}
+    subject = normalize_subject(subjects.get(thread))
+    if subject is None:
+        return None
+    mark = {
+        "thread": thread,
+        "subject": subject,
+        "at": int(_now()),
+        "source": _followup_source_key(source),
+    }
+    processed.record(key, dict(entry, **{FOLLOWUP_FIELD: mark}))
+    return mark
+
+
+def watched_threads(source, processed, now):
+    """(all, chosen): watched [(thread, subject)], most recently captured
+    first. `all` is every thread still inside followup_days, `chosen` the
+    first followup_max_threads of them. Read from the ledger only."""
+    cfg = settings(source)
+    if not cfg["followups"] or processed is None:
+        return [], []
+    key = _followup_source_key(source)
+    horizon = now - cfg["followup_days"] * 86400
+    latest = {}
+    for _id, entry in processed.items():
+        mark = entry.get(FOLLOWUP_FIELD) if isinstance(entry, dict) else None
+        if not isinstance(mark, dict) or not captured(entry):
+            continue
+        thread, at = mark.get("thread"), mark.get("at")
+        # The stored subject is normalized again: the ledger is a file.
+        subject = normalize_subject(mark.get("subject"))
+        if (
+            mark.get("source") != key or subject is None
+            or not (isinstance(thread, str) and _GMAIL_ID.match(thread))
+            or not isinstance(at, (int, float)) or isinstance(at, bool)
+            or at < horizon
+        ):
+            continue
+        if thread not in latest or at > latest[thread][0]:
+            latest[thread] = (at, subject)
+    order = sorted(latest, key=lambda t: (-latest[t][0], t))
+    found = [(t, latest[t][1]) for t in order]
+    return found, found[:cfg["followup_max_threads"]]
+
+
+def _followup_query_text(cfg, subject, after):
+    head = f"({cfg['followup_query']}) " if cfg["followup_query"] else ""
+    return f'{head}subject:"{subject}" after:{int(after)}'
+
+
+def _followup_hits(cfg, chosen, after, now):
+    """Hits of the watched threads: ({thread: hits}, threads whose search gave
+    a usable result). Never raises for a search problem: a failed or
+    malformed search is a WARN and the thread waits for a later run.
+
+    Threads that share a subject share one search (a planned call is matched
+    by its arguments, so a repeated call could not be told apart); each thread
+    still keeps only the blocks of its own Thread ID.
+    """
+    by_query = {}
+    for thread, subject in chosen:
+        by_query.setdefault(
+            _followup_query_text(cfg, subject, after), []).append(thread)
+    calls = [{"query": query, "max_results": SEARCH_LIMIT}
+             for query in by_query]
+    queries = list(by_query)
+    pins = {"max_results": SEARCH_LIMIT}
+    found, searched = {}, 0
+    size = cfg["calls_per_session"]
+    for start in range(0, len(calls), size):
+        try:
+            texts = _session(
+                cfg, cfg["search_tool"], pins, calls[start:start + size],
+                "search", [],
+            )
+        except claude_bridge.BridgeError as exc:
+            left = sum(len(by_query[q]) for q in queries[start:])
+            log(f"gmail_mcp WARN: follow-up searches stopped "
+                f"({type(exc).__name__}); {left} thread(s) not checked this "
+                "run")
+            break
+        for query, text in zip(queries[start:start + size], texts):
+            threads = by_query[query]
+            if text is None:
+                for thread in threads:
+                    log(f"gmail_mcp WARN: follow-up search for thread "
+                        f"{thread} returned no result")
+                continue
+            try:
+                hits, _token = parse_search(text)
+            except GmailMcpError:
+                for thread in threads:
+                    log(f"gmail_mcp WARN: follow-up search for thread "
+                        f"{thread} returned an unreadable result")
+                continue
+            trusted = {(h["id"], h["thread"]) for h in hits.trusted or ()}
+            for thread in threads:
+                searched += 1
+                # Subject collisions: keep only the watched thread's blocks.
+                found[thread] = [
+                    dict(_clamp(hit, after, now),
+                         trusted=(hit["id"], hit["thread"]) in trusted)
+                    for hit in hits if hit["thread"] == thread
+                ]
+    return found, searched
+
+
 # --- listing -----------------------------------------------------------------
 
 def _address(value):
@@ -1168,9 +1375,11 @@ def _group(cfg, hits):
             _log_skipped("from senders outside verified_sender_domains",
                          sorted(external))
     groups = {}
+    subjects = {}
     for hit in hits:
         group = groups.setdefault(hit["thread"], {"messages": {}})
         group["messages"][hit["id"]] = (hit["epoch"], hit["from"])
+        subjects[hit["id"]] = hit["subject"]
     out = {}
     for thread, group in groups.items():
         messages = sorted(
@@ -1187,6 +1396,7 @@ def _group(cfg, hits):
             "messages": [(mid, epoch) for epoch, mid, _ in messages],
             "newest_epoch": newest_epoch,
             "newest_id": newest_id,
+            "subject": subjects.get(newest_id),
             "withheld": len(withheld.get(thread, ())),
             "untrusted": sorted(untrusted.get(thread, ())),
         }
@@ -1264,12 +1474,30 @@ def candidates(source):
     after = int(slack_source._rfc3339_epoch(
         since or since_for(source, None, now)
     ))
+    processed = source.get("_processed")
     if source.get("_dry_run") and not source.get("_count_only"):
-        log("gmail_mcp dry-run: would run 1 search query; no bridge call made")
+        extra = ""
+        if cfg["followups"]:
+            count = len(watched_threads(source, processed, now)[1])
+            extra = f" and up to {count} follow-up search(es)"
+        log(f"gmail_mcp dry-run: would run 1 search query{extra}; "
+            "no bridge call made")
         return Listing()
     hits, window_end, lossy = _fit_window(cfg, after, now)
+    watched, searched, followed = 0, 0, set()
+    if cfg["followups"]:
+        everyone, chosen = watched_threads(source, processed, now)
+        watched = len(everyone)
+        found, searched = (
+            _followup_hits(cfg, chosen, after, now) if chosen else ({}, 0))
+        listed = {hit["id"] for hit in hits}
+        for thread, extra in found.items():
+            fresh = [hit for hit in extra if hit["id"] not in listed]
+            listed.update(hit["id"] for hit in fresh)
+            hits = hits + fresh
+            if extra:
+                followed.add(thread)
     groups = _group(cfg, hits)
-    processed = source.get("_processed")
     settle_before = now - cfg["settle_minutes"] * 60
     ready, waiting = [], []
     current = {}
@@ -1288,6 +1516,10 @@ def candidates(source):
         "cfg": cfg, "order": [], "threads": {}, "plans": {}, "error": None,
         "processed": processed,
         "runtime": source.get("_gmail_mcp_runtime"),
+        # Newest subject per thread, for record_followup (never in raw/logs).
+        "subjects": {
+            thread: group.get("subject") for thread, group in groups.items()
+        } if cfg["followups"] else {},
     }
     out = Listing()
     for _ts, candidate_id, source_id, thread, group in ready:
@@ -1321,6 +1553,14 @@ def candidates(source):
         runtime["lossy_windows"] = runtime.get("lossy_windows", 0) + int(lossy)
     if not source.get("_count_only"):
         _prune_attempts(current)
+    if cfg["followups"]:
+        new = sum(
+            1 for thread in followed if thread in groups
+            and not slack_mcp._already_done(
+                processed, f"gmail:{thread}@{groups[thread]['newest_id']}")
+        )
+        log(f"gmail_mcp followups watched={watched} searched={searched} "
+            f"new={new}")
     log(
         f"gmail_mcp: {len(hits)} message(s) in {len(groups)} thread(s); "
         f"{len(ready)} to process, {len(waiting)} settling, {len(over)} over "
