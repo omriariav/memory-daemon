@@ -18,10 +18,18 @@ from test_gmail_mcp import (
     routine, search_text, source,
 )
 
-# Real archive / remove-labels result strings, once observed, go here as
-# accepted-success cases: (result text, requested ids). Empty until the
-# connector's output has been seen; replace any real id with a synthetic one.
-REAL_CONNECTOR_SUCCESS = []
+# Accepted-success cases: (result text, requested ids). The 1-id texts were
+# captured from the real connector on 2026-11-30; the 2-id variants are
+# synthetic. Ids are synthetic.
+REAL_CONNECTOR_SUCCESS = [
+    ("Successfully archived 1 message(s)", ["18f3a2b4c5d6e7f8"]),
+    ("Successfully removed 1 label(s) from 1 message(s)",
+     ["18f3a2b4c5d6e7f8"]),
+    ("Successfully archived 2 message(s)",
+     ["18f3a2b4c5d6e7f8", "2b33d7d8e0a7c31a"]),
+    ("Successfully removed 1 label(s) from 2 message(s)",
+     ["18f3a2b4c5d6e7f8", "2b33d7d8e0a7c31a"]),
+]
 
 ARCHIVE = "mcp__example_gmail__archive_messages"
 LABEL = "mcp__example_gmail__remove_labels"
@@ -429,6 +437,34 @@ class ConfirmedIdsTest(unittest.TestCase):
         for text, ids in REAL_CONNECTOR_SUCCESS:
             with self.subTest(text=text):
                 self.assertEqual(gmail_mcp.confirmed_ids(text, ids), set(ids))
+
+    def test_remove_labels_reply_shape_is_narrow(self):
+        one = ["18f3a2b4c5d6e7f8"]
+        two = one + ["2b33d7d8e0a7c31a"]
+        for text, ids in (
+            ("Successfully removed 1 label(s) from 2 message(s)", one),
+            ("Successfully removed 1 label(s) from 1 message(s)", two),
+            ("Successfully removed 2 label(s) from 1 message(s)", one),
+            ("Successfully removed 0 label(s) from 1 message(s)", one),
+            ("Failed: removed 1 label(s) from 1 message(s)", one),
+            ("Successfully removed 1 label(s) from 1 message(s), 1 failed",
+             one),
+            ("Successfully removed 1 label(s) from 1 message(s) and more",
+             one),
+            ("Note: Successfully removed 1 label(s) from 1 message(s)", one),
+        ):
+            with self.subTest(text=text, ids=ids):
+                self.assertEqual(gmail_mcp.confirmed_ids(text, ids), set())
+        # Case-insensitive, trailing period and whitespace tolerated;
+        # duplicate ids count once.
+        for text in ("successfully REMOVED 1 label(s) from 1 message(s).",
+                     "  Successfully removed 1 label(s) from 1 message(s)\n"):
+            with self.subTest(text=text):
+                self.assertEqual(gmail_mcp.confirmed_ids(text, one),
+                                 set(one))
+        self.assertEqual(gmail_mcp.confirmed_ids(
+            "Successfully removed 1 label(s) from 1 message(s)",
+            one + one), set(one))
 
     def test_reviewer_cases_confirm_nothing(self):
         ids = ["%016x" % i for i in range(1, 6)]
