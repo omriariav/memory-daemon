@@ -582,7 +582,13 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
         held_source_keys=routing_holds,
     )
     if count_only:
-        return count_report(owned, processed, base_dir, totals)
+        followup_sessions = {}
+        for rid, _index, _ids, runtime in gmail_mcp_sources:
+            followup_sessions[rid] = (
+                followup_sessions.get(rid, 0)
+                + runtime.get("followup_searches", 0))
+        return count_report(
+            owned, processed, base_dir, totals, followup_sessions)
     failed_source_keys = {
         key for key, problem in source_coverage.items() if problem
     }
@@ -2594,6 +2600,15 @@ def _run_owned(routine, claims, processed, label_catalog, dry_run, totals,
             else:
                 totals["processed"] += 1
             if claim["source"].get("kind") == "gmail_mcp" and not dry_run:
+                try:
+                    # Opt-in follow-ups: remember the captured thread so a
+                    # later reply (which does not carry the label) is found.
+                    gmail_mcp.record_followup(
+                        processed, claim["source"], candidate)
+                except Exception as exc:  # never fail the capture over it
+                    thread = (candidate.get("raw") or {}).get("thread_id")
+                    log(f"routine={rid} gmail_mcp followups WARN: thread "
+                        f"{thread} not watched ({type(exc).__name__})")
                 try:
                     # Queued only when the ledger shows a confirmed memory
                     # write; written before the batch session, so a crash

@@ -50,8 +50,17 @@ source:
   # archive_tool: mcp__claude_ai_Example_Gmail__archive_messages
   # label_tool: mcp__claude_ai_Example_Gmail__remove_labels
   # Default false: only a thread's first capture is archived, so a later reply
-  # to a thread that still carries the label stays in the inbox for you.
+  # captured as an update stays in the inbox for you.
   # post_capture_followups: false
+  # Opt-in follow-ups. A Gmail label belongs to one message, so a reply in a
+  # labeled thread is NOT listed by a label query and is never captured. With
+  # followups, each captured thread is searched by its (sanitized) subject for
+  # up to followup_days, and only hits of the same thread are merged in. See
+  # "Follow-ups" in the README.
+  # followups: true
+  # followup_days: 14             # 1..60
+  # followup_max_threads: 10      # 1..50 threads searched per run
+  # followup_query: '-from:payroll'   # optional extra terms ANDed in
 
 analyze:
   provider: claude

@@ -473,6 +473,15 @@ class Store:
         write_atomic(self.path, _serialize(merged), mode=0o600)
         self.entries = merged
 
+    def record_many(self, entries):
+        """Persist several entries in one atomic write (a dict id -> entry)."""
+        if self.dry_run or not entries:
+            return
+        merged = dict(self.entries)
+        merged.update(entries)
+        write_atomic(self.path, _serialize(merged), mode=0o600)
+        self.entries = merged
+
     def record_resolving(self, item_id, entry, source_id):
         """Record success and atomically clear failed versions of one source.
 

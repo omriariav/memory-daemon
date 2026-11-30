@@ -2,6 +2,7 @@
 import datetime
 import os
 import re
+import unicodedata
 from pathlib import Path
 from string import Formatter
 from urllib.parse import urlparse
@@ -2180,7 +2181,66 @@ def _validate_gmail_mcp(prefix, source):
                 f"{prefix}.{key} is not supported by gmail_mcp"
             )
     problems.extend(_validate_gmail_mcp_post_capture(prefix, source))
+    problems.extend(_validate_gmail_mcp_followups(prefix, source))
     return problems
+
+
+def _validate_gmail_mcp_followups(prefix, source):
+    """`followups`: watch captured threads for replies without the label."""
+    problems = []
+    flag = source.get("followups")
+    if "followups" in source and not isinstance(flag, bool):
+        problems.append(f"{prefix}.followups must be true or false")
+    for key, lower, upper in (
+        ("followup_days", 1, 60), ("followup_max_threads", 1, 50),
+    ):
+        if key in source and not _bounded_int(source[key], lower, upper):
+            problems.append(
+                f"{prefix}.{key} must be an integer from {lower} to {upper}")
+    query = source.get("followup_query")
+    if "followup_query" in source:
+        if not _non_empty_str(query):
+            problems.append(
+                f"{prefix}.followup_query must be a non-empty string")
+        elif (_GMAIL_TEMPORAL_OPERATOR.search(query)
+              or re.search(r"(?<![A-Za-z0-9_])(?:newer|older)\s*:", query,
+                           re.I)):
+            problems.append(
+                f"{prefix}.followup_query must not contain newer_than/"
+                "older_than/newer/older/after/before; the daemon adds its "
+                "own after: start")
+        elif (
+            any(unicodedata.category(c).startswith("C") for c in query)
+            or len(query) > 500
+        ):
+            problems.append(
+                f"{prefix}.followup_query must be at most 500 characters "
+                "without control characters")
+        elif not _balanced_query(query):
+            problems.append(
+                f"{prefix}.followup_query has unbalanced parentheses or "
+                "quotes")
+    if flag is not True:
+        for key in ("followup_days", "followup_max_threads", "followup_query"):
+            if key in source:
+                problems.append(f"{prefix}.{key} requires followups: true")
+    return problems
+
+
+def _balanced_query(text):
+    """Parentheses and braces nest and double quotes pair up."""
+    depth = 0
+    quoted = False
+    for char in text:
+        if char == '"':
+            quoted = not quoted
+        elif not quoted and char in "({":
+            depth += 1
+        elif not quoted and char in ")}":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0 and not quoted
 
 
 def _tool_server(value):
