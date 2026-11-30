@@ -3577,43 +3577,62 @@ source:
   post_capture: [archive, unstar]                          # either or both
   archive_tool: mcp__claude_ai_Example_Gmail__archive_messages  # for archive
   label_tool: mcp__claude_ai_Example_Gmail__remove_labels       # for unstar
+  post_capture_followups: false     # default; see "Later replies" below
 ```
 
 - Validation: `post_capture` is a non-empty list of `archive` and `unstar`, no
   duplicates. `archive` needs `archive_tool` (exactly
   `mcp__<server>__archive_messages`), `unstar` needs `label_tool` (exactly
   `mcp__<server>__remove_labels`), both on the same server as `fetch_tool`. A
-  tool key whose action is not listed is rejected.
+  tool key whose action is not listed is rejected. `post_capture_followups`
+  is true or false and needs `post_capture`.
 - When: only for a thread whose memory outcome in this run is `created`,
   `updated`, `unchanged` or `verified`. Never after a memory error or hold,
   `duplicate_skipped`, `skipped_not_worthy`, `skipped_extract_failed`, a
   trivial skip, an unreadable or unverified thread, or a dry run.
-- Which messages: every message id listed for the thread in this run (read or
-  not). Ids come from the search listing only, never from model output, and
-  must be 16 hex characters. Messages withheld at listing (unverified senders,
-  the owner's own mail) are not touched, and neither are older messages of the
+- Later replies: by default only a thread's **first** capture is archived (the
+  memory was created, or no earlier version of the thread was captured). A
+  reply that arrives later in a thread that still carries the label is
+  captured as an update but **stays in the inbox**, so you see it.
+  `post_capture_followups: true` also archives and unstars after those later
+  captures; then new replies to a labeled thread can leave the inbox before
+  you read them.
+- Which messages: the message ids listed for the thread in this run (read or
+  not) that the search page reported unambiguously. Ids never come from model
+  output and must be 16 hex characters. A snippet can imitate a search result,
+  so a thread whose listing had any ambiguous id, or a listed id that reads
+  back from another thread, is not written at all (a `WARN` names the thread).
+  Messages rejected at fetch (unverified sender, unparseable) and messages
+  withheld at listing are not touched, and neither are older messages of the
   thread outside the listing window; Gmail keeps a thread in the inbox while
   any of its messages is still there.
-- How: the thread is first marked `post_capture_pending` in the ledger. At the
-  end of the routine one separate bridge session per source covers every
-  pending thread (this run's captures and earlier failures), up to 100 message
-  ids per call. Its allowlist is exactly the configured write tools, each
-  pinned to its full argument set (no other argument allowed), at most one call
-  each, never retried in the same run. Its fixed prompt holds only the tool
-  names and the ids, never mail text, so mail text and write tools never share
-  a session. `archive` calls the connector's archive tool; `unstar` removes the
-  `STARRED` label with its remove-labels tool.
-- Confirmation: a thread's action counts as done only when the tool returns a
-  non-error result for the exact pinned call that confirms every id (a JSON
-  object without an error, or text that reads as success and, if it states a
-  message count, states the right one). Anything unclear stays pending.
-- Failures never fail the capture or the run. A pending action is retried on
-  later runs; after 3 failed sessions it is dropped with a `WARN`
-  (`post_capture_failed` in the ledger). A guard stop (pause, budget) or a
-  machine sleep counts no attempt. Archiving and unstarring are idempotent, so
-  a repeat is harmless.
-- A thread captured before `post_capture` was turned on is not touched until it
-  gets a new message: archive it by hand once.
+- How: the thread is first marked `post_capture_pending` in the ledger, with
+  the write tools it is meant for. At the end of the routine up to 4 separate
+  bridge sessions per source write the pending threads (this run's captures
+  and earlier failures), at most 50 message ids per call; a bigger thread gets
+  sessions of its own, and threads that do not fit wait for the next run. A
+  session's allowlist is exactly the configured write tools, each pinned to
+  its full argument set (no other argument allowed), at most one call each,
+  never retried in the same run. Its fixed prompt holds only the tool names
+  and the ids, never mail text, so mail text and write tools never share a
+  session. `archive` calls the connector's archive tool; `unstar` removes the
+  `STARRED` label with its remove-labels tool. A pending entry whose recorded
+  tools no longer match the source's is left alone with a `WARN`.
+- Confirmation: an action counts as done only when the tool returns a
+  non-error result for the exact pinned call with an explicit positive signal:
+  a JSON object with `success`/`ok` true, a success `status` or a list of done
+  ids (and no error anywhere in it), or text that reads as success, has no
+  failure or negation words and states exactly one number, the number of ids.
+  Anything unclear stays pending.
+- Failures never fail the capture or the run. A failed call shared by several
+  threads charges none of them; each is retried alone on the next run. A
+  thread that fails alone 3 times is dropped with a `WARN`
+  (`post_capture_failed` in the ledger). A guard stop (pause, budget), a
+  machine sleep, or a session where no write call was made (and none refused)
+  counts no attempt. An entry still pending after 14 days expires with a
+  `WARN`. Archiving and unstarring are idempotent, so a repeat is harmless.
+- A thread captured before `post_capture` was turned on is not touched: archive
+  it by hand once.
 - `--dry-run` logs what would be archived and unstarred (thread ids and message
   counts) and starts nothing. Each run logs one line,
   `post_capture archive=N unstar=N pending=N failed=N` (threads); subjects and

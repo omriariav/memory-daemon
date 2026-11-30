@@ -71,8 +71,11 @@ _USAGE_SCOPE = contextvars.ContextVar("claude_usage_scope", default=None)
 _IGNORE_PAUSE = contextvars.ContextVar("claude_ignore_pause", default=False)
 
 class ToolResults(list):
-    """call_tools return value: a plain list of results plus a `partial` flag."""
+    """call_tools return value: a plain list of results plus a `partial` flag
+    and `denials`, the number of tool calls the allowlist refused in the run
+    that produced them (they leave no result row)."""
     partial = False
+    denials = 0
 
 
 class BridgeError(RuntimeError):
@@ -844,7 +847,7 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
              timeout, attempt, disallowed, connect_delay, required=None,
              accept_partial=False, exact_args=False, mcp_config=None,
              max_calls=None, strict_mcp=False, mcp_config_bytes=None):
-    """One claude run. Returns (results, final result event, partial).
+    """One claude run. Returns (results, final result event, partial, denials).
 
     Raises BridgeError. partial is True only when accept_partial let a
     max-turns/max-budget stop through with every required tool answered.
@@ -1041,7 +1044,7 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
             raise BridgeError(f"claude run failed: result subtype {subtype}")
         outcome = ("partial" if partial else "ok") if complete_run \
             else "missing_results"
-        return results, result_event, partial
+        return results, result_event, partial, denials
     except BridgeError as exc:
         outcome = "error: " + str(exc)
         if not isinstance(exc, (BridgeOutage,) + GUARD_STOPS) and span.slept():
@@ -1077,6 +1080,8 @@ def call_tools(prompt, tools, *, model="haiku", base_dir, max_turns=6,
     what was collected instead of raising. The return is always a list
     subclass (ToolResults) whose `.partial` is True in that case, else False.
     A partial run is not retried. Default False: such a stop raises.
+    `.denials` counts the calls the allowlist refused in the returned run
+    (a refused call leaves no result row).
 
     exact_args: when True a call to an allowlisted tool must carry exactly the
     pinned arguments and no others (the hook and the stream re-check both
@@ -1138,7 +1143,7 @@ def call_tools(prompt, tools, *, model="haiku", base_dir, max_turns=6,
     )
     full_prompt = f"{instruction}\n\n{prompt}"
     for attempt in range(1, attempts + 1):
-        results, _, partial = _attempt(
+        results, _, partial, denials = _attempt(
             full_prompt, dict(tools), model=model, base_dir=base_dir,
             max_turns=max_turns, max_budget_usd=max_budget_usd,
             timeout=timeout, attempt=attempt, disallowed=disallowed_tools,
@@ -1151,6 +1156,7 @@ def call_tools(prompt, tools, *, model="haiku", base_dir, max_turns=6,
                for name in needed):
             out = ToolResults(results)
             out.partial = partial
+            out.denials = denials
             return out
     raise BridgeError(
         f"required tool results missing after {attempts} attempt(s): "
@@ -1166,7 +1172,7 @@ def complete(prompt, *, model, base_dir, max_turns=1, max_budget_usd=0.25,
     strict_mcp: False (default, unchanged). True adds `--strict-mcp-config`
     with no config file, so the run loads no MCP server at all."""
     base_dir = _absolute(base_dir)
-    _, result_event, _ = _attempt(
+    _, result_event, _, _ = _attempt(
         prompt, {}, model=model, base_dir=base_dir, max_turns=max_turns,
         max_budget_usd=max_budget_usd, timeout=timeout, attempt=1,
         disallowed=disallowed_tools, connect_delay=0, strict_mcp=strict_mcp,

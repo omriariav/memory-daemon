@@ -2603,8 +2603,10 @@ def _run_owned(routine, claims, processed, label_catalog, dry_run, totals,
                         candidate,
                     )
                 except Exception as exc:  # never fail the capture over it
-                    log(f"routine={rid} gmail_mcp post_capture WARN queue "
-                        f"id={candidate['id']}: {type(exc).__name__}")
+                    thread = (candidate.get("raw") or {}).get("thread_id")
+                    log(f"routine={rid} gmail_mcp post_capture WARN: not "
+                        f"queued for thread {thread} ({type(exc).__name__}); "
+                        "archive it by hand")
         except state.AlreadyRunning:
             raise
         except gmail_mcp.SenderUnverified as exc:

@@ -2237,6 +2237,13 @@ def _validate_gmail_mcp_post_capture(prefix, source):
             problems.append(
                 f"{prefix}.{key} is set but post_capture does not list "
                 f"{action}")
+    if "post_capture_followups" in source:
+        if not isinstance(source["post_capture_followups"], bool):
+            problems.append(
+                f"{prefix}.post_capture_followups must be true or false")
+        elif not actions:
+            problems.append(
+                f"{prefix}.post_capture_followups requires post_capture")
     return problems
 
 

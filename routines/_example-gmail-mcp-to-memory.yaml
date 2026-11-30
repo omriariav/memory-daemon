@@ -49,6 +49,9 @@ source:
   # post_capture: [archive, unstar]
   # archive_tool: mcp__claude_ai_Example_Gmail__archive_messages
   # label_tool: mcp__claude_ai_Example_Gmail__remove_labels
+  # Default false: only a thread's first capture is archived, so a later reply
+  # to a thread that still carries the label stays in the inbox for you.
+  # post_capture_followups: false
 
 analyze:
   provider: claude

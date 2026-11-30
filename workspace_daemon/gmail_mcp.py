@@ -98,29 +98,46 @@ mailbox, off unless configured):
     post_capture: [archive, unstar]     # either or both
     archive_tool: mcp__<server>__archive_messages   # needed by archive
     label_tool: mcp__<server>__remove_labels        # needed by unstar
+    post_capture_followups: false       # true: also after later captures
 
 Both tools must be on fetch_tool's server; a tool key without its action is
 rejected. A thread qualifies only when its memory outcome in this run is
 created / updated / unchanged / verified (never an error, a hold, a skip,
-duplicate_skipped, extraction failure or a dry run). The runner then records
-`post_capture_pending` on the thread's ledger entry with the thread's message
-ids as listed this run (every id seen for the thread, read or not; withheld
-or owner-dropped ids are left alone), so ids come only from the listing,
-never from model output, and are checked as 16-hex. At the end of the
-routine one separate bridge session per source covers every pending thread
-(this run's captures and earlier failures): its allowlist is exactly the
-configured write tools, each pinned to its full argument set (exact_args,
-one call each, no retry in the run), and its fixed prompt carries only the
-tool names and ids, never mail text. Archive is the connector's
-archive-messages tool; unstar removes the STARRED label with its
-remove-labels tool; the save label is kept. A thread's action is done only
-when the tool's result confirms every id (see confirmed_ids); otherwise it
-stays pending and is retried on later runs, up to MAX_POST_CAPTURE_ATTEMPTS
-failed sessions, then dropped with a WARN (`post_capture_failed`). A guard
-stop or a machine sleep counts no attempt. Both writes are idempotent. A
-thread captured before post_capture was turned on is not touched until it
-gets a new message. Dry runs log what would be written and spawn nothing.
-Each run logs `post_capture archive=N unstar=N pending=N failed=N` (threads).
+duplicate_skipped, extraction failure or a dry run), and, unless
+post_capture_followups is on, only on its first capture (memory created, or
+no earlier version of the thread captured), so a later reply to a thread
+that is still labeled is captured but not archived out of sight.
+
+The write set is the thread's message ids as listed this run AND trusted on
+their search page (in every valid reading, see parse_search): a snippet can
+imitate a result block, so a thread with any untrusted listed id, or with a
+listed id that reads back from another thread, queues nothing (WARN with the
+thread id only). Ids read but rejected (unverified sender, unparseable) are
+left out; ids never come from model output and are checked as 16-hex.
+
+The runner records `post_capture_pending` (ids, actions, the write tools,
+attempts) on the thread's ledger entry; at the end of the routine up to
+MAX_WRITE_SESSIONS_PER_RUN separate bridge sessions per source write the
+pending threads (this run's captures and earlier failures), at most
+MAX_POST_CAPTURE_MESSAGES ids per call (a bigger thread gets sessions of its
+own). A session's allowlist is exactly the configured write tools, each
+pinned to its full argument set (exact_args, one call each, no retry in the
+run); its fixed prompt carries only tool names and ids, never mail text.
+Archive is the connector's archive-messages tool; unstar removes the STARRED
+label with its remove-labels tool; the save label is kept. An entry is used
+only while its recorded tools equal the source's current ones.
+
+A thread's action is done only when the result confirms every id (see
+confirmed_ids). A failed call shared by several threads charges no one and
+marks them `isolate` (each gets its own session next run); a failed call for
+one thread alone is an attempt, and after MAX_POST_CAPTURE_ATTEMPTS the
+entry is given up with a WARN (`post_capture_failed`). A guard stop, a
+machine sleep or a session with no write call at all (none refused either)
+counts no attempt. An entry pending for PENDING_MAX_AGE_SECONDS expires.
+Both writes are idempotent. A thread captured before post_capture was
+turned on is not touched until its next first-capture-eligible version.
+Dry runs log what would be written and spawn nothing. Each run logs
+`post_capture archive=N unstar=N pending=N failed=N` (threads).
 """
 import datetime
 import email.utils
@@ -158,7 +175,7 @@ DEFAULTS = {
 SOURCE_KEYS = set(DEFAULTS) | {
     "search_tool", "fetch_tool", "owner_email", "verified_sender_domains",
     "auth_servers", "trust_from_without_auth", "saved_request",
-    "post_capture", "archive_tool", "label_tool",
+    "post_capture", "archive_tool", "label_tool", "post_capture_followups",
 }
 DEFAULT_AUTH_SERVERS = ("mx.google.com",)
 MAX_LOGGED_IDS = 20
@@ -190,8 +207,12 @@ STARRED_LABEL = "STARRED"
 CAPTURED_OUTCOMES = frozenset({"created", "updated", "unchanged", "verified"})
 POST_CAPTURE_PENDING = "post_capture_pending"
 MAX_POST_CAPTURE_ATTEMPTS = 3
-# Message ids per write call; further threads wait for the next run.
-MAX_POST_CAPTURE_MESSAGES = 100
+# Message ids per write call (a bigger thread is split across sessions).
+MAX_POST_CAPTURE_MESSAGES = 50
+# Write sessions per source per run; threads beyond wait for the next run.
+MAX_WRITE_SESSIONS_PER_RUN = 4
+# A pending entry older than this is given up (recorded as expired).
+PENDING_MAX_AGE_SECONDS = 14 * 86400
 _GMAIL_ID = re.compile(r"\A[0-9a-f]{16}\Z")
 
 _base_dir = None
@@ -1067,11 +1088,15 @@ def _clamp(hit, low, high):
 def _search_all(cfg, after, now, before=None):
     """Run one query to completion or its page cap.
 
-    Returns (hits in order, capped).
+    Returns (hits in order, capped). Each hit carries `trusted`: whether its
+    (id, thread) pair was in every valid reading of a page that listed it
+    (see parse_search). Capture uses every hit; post-capture writes use only
+    trusted ones, since a snippet can imitate a result block.
     """
     high = min(before, now) if before else now
     hits = []
     seen = set()
+    trusted = set()
     token = None
     capped = False
     for page in range(cfg["max_search_pages"]):
@@ -1085,6 +1110,7 @@ def _search_all(cfg, after, now, before=None):
                 "the planned search call returned no result"
             )
         found, token = parse_search(text)
+        trusted.update((h["id"], h["thread"]) for h in found.trusted or ())
         for hit in found:
             if hit["id"] in seen:
                 continue
@@ -1098,6 +1124,8 @@ def _search_all(cfg, after, now, before=None):
             break
         if page + 1 >= cfg["max_search_pages"]:
             capped = True
+    for hit in hits:
+        hit["trusted"] = (hit["id"], hit["thread"]) in trusted
     return hits, capped
 
 
@@ -1111,6 +1139,12 @@ def _group(cfg, hits):
     """Group accepted hits by thread."""
     owner = (cfg.get("owner_email") or "").strip().casefold()
     domains = cfg.get("verified_sender_domains")
+    # thread -> listed ids not trusted on their page (post-capture blocks the
+    # whole thread; capture is unchanged)
+    untrusted = {}
+    for hit in hits:
+        if hit.get("trusted") is not True:
+            untrusted.setdefault(hit["thread"], set()).add(hit["id"])
     withheld = {}  # thread -> ids dropped at listing
     if domains:
         # The owner's own mail never carries the receiving server's verdict,
@@ -1151,6 +1185,7 @@ def _group(cfg, hits):
             "newest_epoch": newest_epoch,
             "newest_id": newest_id,
             "withheld": len(withheld.get(thread, ())),
+            "untrusted": sorted(untrusted.get(thread, ())),
         }
     return out
 
@@ -1171,6 +1206,13 @@ def _candidate(candidate_id, source_id, thread, group, plan, batch,
         "newest_message_id": group["newest_id"],
         "newest_ts": group["newest_epoch"],
         "message_ids": [mid for mid, _ in group["messages"]],
+        # Post-capture write set: listed ids trusted on their page. Any
+        # untrusted id listed for the thread blocks its post-capture.
+        "post_capture_ids": [
+            mid for mid, _ in group["messages"]
+            if mid not in group.get("untrusted", ())
+        ],
+        "post_capture_untrusted": len(group.get("untrusted", ())),
         "fetch_ids": plan,
         "listing_withheld": group.get("withheld", 0),
         "keys": [CURSOR_KEY],
@@ -1495,6 +1537,8 @@ def _judge(thread, ids, by_id):
     if by_id.get(newest) is None:
         return {"status": "missing"}
     messages = []
+    mismatched = []  # read fine but in another thread: never written to
+    unparseable = []  # read but rejected: not captured, not written to
     for mid in ids:
         text = by_id.get(mid)
         if text is None:
@@ -1506,10 +1550,12 @@ def _judge(thread, ids, by_id):
         if parsed is None or parsed["thread"] != thread:
             if mid == newest:
                 return {"status": "invalid"}
+            (mismatched if parsed is not None else unparseable).append(mid)
             continue
         parsed["id"] = mid
         messages.append(parsed)
-    return {"status": "ok", "messages": messages}
+    return {"status": "ok", "messages": messages, "mismatched": mismatched,
+            "unparseable": unparseable}
 
 
 def fetch(routine, candidate, source=None):
@@ -1546,6 +1592,12 @@ def fetch(routine, candidate, source=None):
             raise GmailMcpError("thread unreadable after repeated failures")
         raise GmailMcpError("message read returned no result")
     _clear_attempts(candidate["id"])
+    if outcome.get("mismatched"):
+        # A listed id whose message sits in another thread: the listing was
+        # wrong about it, so post-capture skips this whole thread.
+        raw["post_capture_mismatched"] = list(outcome["mismatched"])
+    if outcome.get("unparseable"):
+        raw["post_capture_unparseable"] = list(outcome["unparseable"])
     cfg = batch["cfg"]
     messages = outcome["messages"]
     unverified, from_only = [], set()
@@ -1584,6 +1636,8 @@ def fetch(routine, candidate, source=None):
             messages, lambda m: verdict[m["id"]] is not None)
         if unverified:
             _log_skipped("without a verified sender", unverified)
+            # Not captured, so never archived either.
+            raw["post_capture_unverified"] = list(unverified)
         # A From-only message with no text has nothing to carry the "not
         # authenticated" note, while its headers still reach the prompt.
         for m in messages:
@@ -1593,6 +1647,8 @@ def fetch(routine, candidate, source=None):
         messages, empty = _partition(
             messages, lambda m: verdict[m["id"]] is not None)
         unverified += empty
+        if empty:
+            raw["post_capture_unverified"] = list(unverified)
         if empty:
             _log_skipped("accepted on From only but empty", empty)
         from_only = {m["id"] for m in messages if verdict[m["id"]] == "from_only"}
@@ -1660,6 +1716,10 @@ def post_capture_actions(source):
     return out
 
 
+def _tools_for(source, actions):
+    return {a: source[POST_CAPTURE_TOOLS[a][0]] for a in actions}
+
+
 def captured(record):
     """Whether a ledger record is a confirmed memory write of this thread."""
     return (
@@ -1669,6 +1729,19 @@ def captured(record):
         and not record.get("memory_held")
         and not record.get("expand_fallback")
     )
+
+
+def _first_capture(processed, key, entry, source_id):
+    """Whether this is the thread's first capture: the memory was created, or
+    no other ledger version of the thread was captured."""
+    if entry.get("memory") == "created":
+        return True
+    for other_key, other in processed.items():
+        if other_key == key or not captured(other):
+            continue
+        if source_id in (other.get("memory_source_id"), other.get("source_id")):
+            return False
+    return True
 
 
 def _valid_ids(values):
@@ -1688,10 +1761,13 @@ def queue_post_capture(processed, source_index, source, candidate):
     """Mark a thread captured in this run as pending post-capture.
 
     Called by the runner right after the item is ledgered, so a crash before
-    the write session leaves a pending entry the next run retries. The thread
-    id and message ids come only from the deterministic listing (the
-    candidate's `raw`), never from model output, and must be 16-hex. Returns
-    the pending entry, or None when nothing is queued.
+    the write session leaves a pending entry the next run retries. The ids
+    are the listing's `post_capture_ids` only (ids trusted on their search
+    page), never model output, checked as 16-hex. A thread with any listed
+    id that was untrusted, or read back from another thread, queues nothing
+    (WARN); ids read but rejected (unverified sender, unparseable) are left
+    out. Without `post_capture_followups` only the thread's first capture
+    qualifies. Returns the pending entry, or None.
     """
     actions = post_capture_actions(source)
     if not actions or processed is None:
@@ -1702,46 +1778,85 @@ def queue_post_capture(processed, source_index, source, candidate):
         return None
     raw = candidate.get("raw") or {}
     thread = raw.get("thread_id")
-    ids = _valid_ids(raw.get("message_ids"))
-    if not (isinstance(thread, str) and _GMAIL_ID.match(thread)) or ids is None:
-        log(f"gmail_mcp WARN: post_capture skipped for {key!r}: listing ids "
-            "are malformed")
+    if not (isinstance(thread, str) and _GMAIL_ID.match(thread)):
+        log(f"gmail_mcp WARN: post_capture skipped for {key!r}: malformed "
+            "thread id")
+        return None
+    if (source.get("post_capture_followups") is not True
+            and not _first_capture(processed, key, entry, f"gmail:{thread}")):
+        log(f"gmail_mcp: post_capture skipped for thread {thread}: a "
+            "follow-up capture (post_capture_followups is off)")
+        return None
+    if raw.get("post_capture_untrusted") or raw.get("post_capture_mismatched"):
+        log(f"gmail_mcp WARN: post_capture skipped for thread {thread}: its "
+            "listing named a message id that could not be trusted")
+        return None
+    listed = _valid_ids(raw.get("post_capture_ids"))
+    if listed is None:
+        log(f"gmail_mcp WARN: post_capture skipped for thread {thread}: no "
+            "valid listed message ids")
+        return None
+    rejected = set(raw.get("post_capture_unverified") or ()) | set(
+        raw.get("post_capture_unparseable") or ())
+    ids = [mid for mid in listed if mid not in rejected]
+    if not ids:
         return None
     pending = {
         "thread_id": thread,
         "message_ids": ids,
         "actions": list(actions),
+        "tools": _tools_for(source, actions),
         "attempts": 0,
+        "isolate": False,
         "source_index": source_index,
-        "queued_at": utc_now_iso(),
+        "queued_at": _rfc3339(_now()),
     }
     processed.record(key, dict(entry, **{POST_CAPTURE_PENDING: pending}))
     return pending
 
 
 _WRITE_FAILURE = re.compile(
-    r"\b(?:fail\w*|error\w*|not found|denied|unable|could not|couldn't|"
-    r"cannot|can't|invalid|unauthori[sz]ed|forbidden|permission|partial\w*|"
-    r"skipped)\b", re.I)
+    r"\b(?:fail\w*|error\w*|not|no|none|nothing|zero|of|denied|unable|"
+    r"could not|couldn't|cannot|can't|invalid|unauthori[sz]ed|forbidden|"
+    r"permission|insufficient|partial\w*|skipped|quota|limit\w*)\b", re.I)
 _WRITE_SUCCESS = re.compile(
-    r"\b(?:success\w*|archived|removed|modified|updated|done|ok)\b", re.I)
-_WRITE_COUNT = re.compile(r"\b(\d+)\s+(?:messages?|emails?)\b", re.I)
-_FAILED_KEYS = ("failed", "failed_ids", "failed_message_ids", "failures",
-                "errors")
+    r"\b(?:success\w*|archived|removed|modified|updated)\b", re.I)
+_NUMBER = re.compile(r"(?<![0-9A-Za-z])\d+(?![0-9A-Za-z])")
+_ERROR_KEYS = {"error", "errors", "iserror", "is_error"}
+_FAILED_KEYS = ("failed", "failed_ids", "failed_message_ids", "failures")
+# Result-specific done lists; never `message_ids`/`ids`, which an echo of the
+# input would carry.
 _DONE_KEYS = ("archived", "modified", "succeeded", "success_ids", "updated",
-              "processed", "message_ids", "ids")
+              "processed")
+_SUCCESS_STATUS = {"success", "succeeded", "ok", "done", "completed"}
+
+
+def _has_error(value):
+    """A truthy error / errors / isError key anywhere in a JSON value."""
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if str(key).casefold() in _ERROR_KEYS and inner:
+                return True
+            if _has_error(inner):
+                return True
+    elif isinstance(value, list):
+        return any(_has_error(inner) for inner in value)
+    return False
 
 
 def confirmed_ids(text, ids):
     """The ids of `ids` a write tool's result text confirms (a set).
 
-    Deterministic and conservative: anything unclear confirms nothing, and a
-    retry is harmless because archiving and unstarring are idempotent.
-    - JSON object: nothing with a truthy `error` or `ok`/`success` false;
-      ids named under a failure key are excluded; when a success list is
-      present only the ids in it count, else every id counts.
-    - Plain text: nothing when it reads as a failure or states a message
-      count other than len(ids); every id when it reads as a success.
+    Conservative: anything unclear confirms nothing (a retry is harmless,
+    both writes are idempotent).
+    - JSON object: nothing on an error key at any depth, `ok`/`success` not
+      True when present, or a status outside a small success set. Otherwise
+      it needs a positive signal: `success`/`ok` True, a success status, or a
+      result-specific done list (then only its ids count). Ids named under a
+      failure key are excluded; unattributable failures confirm nothing.
+    - Plain text: nothing on failure or negation words; else it must read as
+      a success and state exactly one number, equal to len(ids) (a 16-hex id
+      in the text is not a number).
     """
     if not isinstance(text, str) or not text.strip():
         return set()
@@ -1751,8 +1866,13 @@ def confirmed_ids(text, ids):
     except ValueError:
         doc = None
     if isinstance(doc, dict):
-        if doc.get("error") or doc.get("ok") is False \
-                or doc.get("success") is False:
+        if _has_error(doc):
+            return set()
+        flags = [doc[k] for k in ("success", "ok") if k in doc]
+        if any(flag is not True for flag in flags):
+            return set()
+        status = doc.get("status")
+        if status is not None and str(status).casefold() not in _SUCCESS_STATUS:
             return set()
         bad = set()
         for key in _FAILED_KEYS:
@@ -1761,36 +1881,38 @@ def confirmed_ids(text, ids):
                 continue
             named = {i for i in wanted if i in json.dumps(value)}
             if not named:
-                return set()  # failures we cannot attribute
+                return set()
             bad |= named
         for key in _DONE_KEYS:
             value = doc.get(key)
             if isinstance(value, list):
                 return {v for v in value if v in wanted} - bad
-        return wanted - bad
+        if flags or status is not None:
+            return wanted - bad
+        return set()
     if doc is not None:
         return set()
-    if _WRITE_FAILURE.search(text):
+    if _WRITE_FAILURE.search(text) or not _WRITE_SUCCESS.search(text):
         return set()
-    counts = {int(n) for n in _WRITE_COUNT.findall(text)}
-    if counts and counts != {len(wanted)}:
+    numbers = [n for n in _NUMBER.findall(text) if not _GMAIL_ID.match(n)]
+    if len(numbers) != 1 or int(numbers[0]) != len(wanted):
         return set()
-    return wanted if _WRITE_SUCCESS.search(text) else set()
+    return wanted
 
 
-def write_calls(cfg_source, todo):
-    """[(action, tool, args)] for one write session over `todo`
-    ([(key, pending)]): one call per configured action, every message id of
-    the threads pending that action, in order, deduplicated."""
+def write_calls(source, units):
+    """[(action, tool, args)] for one write session over `units`
+    ([(pending, ids)]): one call per configured action, every id of the
+    units pending that action, in order, deduplicated."""
     calls = []
-    for action in post_capture_actions(cfg_source):
+    for action in post_capture_actions(source):
         ids = []
-        for _key, pending in todo:
+        for pending, chunk in units:
             if action in pending["actions"]:
-                ids.extend(i for i in pending["message_ids"] if i not in ids)
+                ids.extend(i for i in chunk if i not in ids)
         if not ids:
             continue
-        tool = cfg_source[POST_CAPTURE_TOOLS[action][0]]
+        tool = source[POST_CAPTURE_TOOLS[action][0]]
         args = {"message_ids": ids}
         if action == "unstar":
             args["label_ids"] = [STARRED_LABEL]
@@ -1833,8 +1955,8 @@ def _write_session(cfg, calls):
     The allowlist is exactly the write tools of `calls`, each pinned to its
     full argument set (`exact_args`: nothing else allowed) and capped at one
     call; never retried in the run. Raises _WriteOutage when the session
-    failed for reasons that are not the threads' (a guard stop, a machine
-    sleep) and BridgeError otherwise.
+    says nothing about the threads (a guard stop, a machine sleep, or no
+    write call made and none refused) and BridgeError otherwise.
     """
     tools = {tool: args for _action, tool, args in calls}
     _pace(cfg)
@@ -1860,6 +1982,11 @@ def _write_session(cfg, calls):
         if isinstance(exc, claude_bridge.BridgeOutage) or span.slept():
             raise _WriteOutage(str(exc)) from None
         raise
+    if not any(r.get("name") in tools for r in results) and not getattr(
+            results, "denials", 0):
+        # Nothing was called (connector not attached, the model did not
+        # act): nothing happened to the mailbox, so it is not the threads'.
+        raise _WriteOutage("no write call was made")
     confirmed = {}
     for action, tool, args in calls:
         row = next((
@@ -1876,9 +2003,26 @@ def _write_session(cfg, calls):
     return confirmed
 
 
+def _age_seconds(stamp):
+    try:
+        return _now() - slack_source._rfc3339_epoch(stamp)
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _give_up(processed, key, entry, rid, thread, reason, **extra):
+    updated = dict(entry)
+    updated.pop(POST_CAPTURE_PENDING, None)
+    updated["post_capture_failed"] = dict(reason=reason, **extra)
+    processed.record(key, updated)
+    log(f"routine={rid} gmail_mcp post_capture WARN: gave up on thread "
+        f"{thread} ({reason})")
+
+
 def _pending_entries(rid, processed, configured):
     """[(key, entry, pending)] of this routine's pending post-capture, oldest
-    first. A malformed entry is dropped from retry (recorded as failed)."""
+    first. A malformed entry, or one older than PENDING_MAX_AGE_SECONDS, is
+    given up (recorded as failed)."""
     out = []
     for key, entry in processed.items():
         if entry.get("rule_id") != rid:
@@ -1886,28 +2030,35 @@ def _pending_entries(rid, processed, configured):
         pending = entry.get(POST_CAPTURE_PENDING)
         if pending is None:
             continue
-        thread = pending.get("thread_id") if isinstance(pending, dict) else None
-        ids = _valid_ids(pending.get("message_ids")) \
-            if isinstance(pending, dict) else None
-        actions = pending.get("actions") if isinstance(pending, dict) else None
+        if not isinstance(pending, dict):
+            pending = {}
+        thread = pending.get("thread_id")
+        ids = _valid_ids(pending.get("message_ids"))
+        actions = pending.get("actions")
+        tools = pending.get("tools")
+        attempts = pending.get("attempts")
         if (
             not (isinstance(thread, str) and _GMAIL_ID.match(thread))
             or ids is None
-            or not isinstance(actions, list)
-            or not actions
+            or not isinstance(actions, list) or not actions
             or any(a not in POST_CAPTURE_ACTIONS for a in actions)
+            or not isinstance(tools, dict)
+            or not all(isinstance(tools.get(a), str) for a in actions)
+            or not isinstance(attempts, int) or isinstance(attempts, bool)
+            or attempts < 0
+            or _age_seconds(pending.get("queued_at")) is None
         ):
-            log(f"gmail_mcp WARN: post_capture entry {key!r} is malformed; "
-                "not retried")
-            failed = dict(entry, post_capture_failed={"reason": "malformed"})
-            failed.pop(POST_CAPTURE_PENDING, None)
-            processed.record(key, failed)
+            _give_up(processed, key, entry, rid,
+                     thread if isinstance(thread, str)
+                     and _GMAIL_ID.match(thread) else "?", "malformed")
             continue
         if pending.get("source_index") not in configured:
             continue  # post_capture turned off: nothing is reachable
-        pending = dict(pending, message_ids=ids)
-        out.append((key, entry, pending))
-    out.sort(key=lambda row: (str(row[2].get("queued_at") or ""), row[0]))
+        if _age_seconds(pending["queued_at"]) > PENDING_MAX_AGE_SECONDS:
+            _give_up(processed, key, entry, rid, thread, "expired")
+            continue
+        out.append((key, entry, dict(pending, message_ids=ids)))
+    out.sort(key=lambda row: (str(row[2].get("queued_at")), row[0]))
     return out
 
 
@@ -1915,10 +2066,10 @@ def run_post_capture(rid, sources, processed, dry_run=False):
     """Archive / unstar the threads pending post-capture for routine `rid`.
 
     `sources` is the routine's source list. Does nothing (and spawns
-    nothing) unless a gmail_mcp source configures post_capture. One write
-    session per source per run covers every pending thread (new captures of
-    this run and retries), up to MAX_POST_CAPTURE_MESSAGES ids per call.
-    Never raises; returns the summary counts, or None when not configured.
+    nothing) unless a gmail_mcp source configures post_capture. Pending
+    threads (new captures of this run and retries) are written in up to
+    MAX_WRITE_SESSIONS_PER_RUN sessions per source. Never raises; returns
+    the summary counts, or None when not configured.
     """
     configured = {
         index: source for index, source in enumerate(sources or [])
@@ -1929,13 +2080,19 @@ def run_post_capture(rid, sources, processed, dry_run=False):
     totals = {"archive": 0, "unstar": 0, "pending": 0, "failed": 0}
     try:
         rows = _pending_entries(rid, processed, configured)
-        for index, source in configured.items():
-            _post_capture_source(
-                rid, source, [r for r in rows if r[2]["source_index"] == index],
-                processed, dry_run, totals)
     except Exception as exc:  # never fail the capture or the run
+        rows = []
         log(f"routine={rid} gmail_mcp post_capture WARN: "
             f"{type(exc).__name__}")
+    for index, source in configured.items():
+        try:
+            _post_capture_source(
+                rid, source,
+                [r for r in rows if r[2]["source_index"] == index],
+                processed, dry_run, totals)
+        except Exception as exc:  # one source never stops another
+            log(f"routine={rid} gmail_mcp post_capture WARN: "
+                f"{type(exc).__name__}")
     tag = " [dry-run]" if dry_run else ""
     log(f"routine={rid} gmail_mcp post_capture{tag} "
         f"archive={totals['archive']} unstar={totals['unstar']} "
@@ -1943,20 +2100,55 @@ def run_post_capture(rid, sources, processed, dry_run=False):
     return totals
 
 
+def _plan_sessions(rows):
+    """(sessions, deferred rows). A session is [(row, ids chunk)].
+
+    Threads share one session (up to MAX_POST_CAPTURE_MESSAGES ids). A
+    thread marked `isolate` (it was in a failed shared call) or with more
+    ids than one call takes gets sessions of its own, one per chunk, so an
+    attempt is only ever charged to a thread that failed alone.
+    """
+    cap = MAX_POST_CAPTURE_MESSAGES
+    sessions, deferred, shared = [], [], None
+    for row in rows:
+        ids = row[2]["message_ids"]
+        if row[2].get("isolate") or len(ids) > cap:
+            chunks = [ids[i:i + cap] for i in range(0, len(ids), cap)]
+            if len(sessions) + len(chunks) > MAX_WRITE_SESSIONS_PER_RUN:
+                deferred.append(row)
+                continue
+            sessions.extend([(row, chunk)] for chunk in chunks)
+            continue
+        if shared is None:
+            if len(sessions) >= MAX_WRITE_SESSIONS_PER_RUN:
+                deferred.append(row)
+                continue
+            shared = []
+            sessions.append(shared)
+        if sum(len(chunk) for _row, chunk in shared) + len(ids) > cap:
+            deferred.append(row)
+            continue
+        shared.append((row, ids))
+    return sessions, deferred
+
+
 def _post_capture_source(rid, source, rows, processed, dry_run, totals):
     if not rows:
         return
     allowed = post_capture_actions(source)
-    todo, size = [], 0
+    current_tools = _tools_for(source, allowed)
+    todo = []
     for key, entry, pending in rows:
         actions = [a for a in pending["actions"] if a in allowed]
         if not actions:
             totals["pending"] += 1  # its action was turned off: left alone
             continue
-        if todo and size + len(pending["message_ids"]) > MAX_POST_CAPTURE_MESSAGES:
-            totals["pending"] += 1  # waits for the next run, no attempt
+        if any(pending["tools"].get(a) != current_tools[a] for a in actions):
+            totals["pending"] += 1
+            log(f"routine={rid} gmail_mcp post_capture WARN: thread "
+                f"{pending['thread_id']} was queued for other write tools; "
+                "left pending")
             continue
-        size += len(pending["message_ids"])
         todo.append((key, entry, dict(pending, actions=actions)))
     if not todo:
         return
@@ -1969,29 +2161,48 @@ def _post_capture_source(rid, source, rows, processed, dry_run, totals):
                 f"{would} of thread {pending['thread_id']}")
         totals["pending"] += len(todo)
         return
-    if claude_bridge.scope_stop() is not None:
-        totals["pending"] += len(todo)
-        log(f"routine={rid} gmail_mcp post_capture held by a guard")
-        return
-    calls = write_calls(source, [(k, p) for k, _e, p in todo])
+    sessions, deferred = _plan_sessions(todo)
+    totals["pending"] += len(deferred)  # waits for the next run, no attempt
     cfg = settings(source)
-    outage = False
-    try:
-        confirmed = _write_session(cfg, calls)
-    except _WriteOutage as exc:
-        outage = True
-        confirmed = {}
-        log(f"routine={rid} gmail_mcp post_capture deferred: {exc}")
-    except claude_bridge.BridgeError as exc:
-        confirmed = {}
-        log(f"routine={rid} gmail_mcp post_capture session failed: {exc}")
+    # per row key: {action: confirmed ids}, and how its failures happened
+    confirmed = {row[0]: {a: set() for a in row[2]["actions"]} for row in todo}
+    alone_fail, shared_fail = set(), set()
+    for session in sessions:
+        keys = {row[0] for row, _chunk in session}
+        if claude_bridge.scope_stop() is not None:
+            continue  # a guard stop: no session, no attempt
+        calls = write_calls(source, [(row[2], chunk) for row, chunk in session])
+        outage = False
+        try:
+            result = _write_session(cfg, calls)
+        except _WriteOutage as exc:
+            outage, result = True, {}
+            log(f"routine={rid} gmail_mcp post_capture deferred: {exc}")
+        except claude_bridge.BridgeError as exc:
+            result = {}
+            log(f"routine={rid} gmail_mcp post_capture session failed: {exc}")
+        for row, chunk in session:
+            for action in row[2]["actions"]:
+                got = result.get(action, set()) & set(chunk)
+                confirmed[row[0]][action] |= got
+                if got >= set(chunk):
+                    continue
+                if outage:
+                    continue  # says nothing about the thread
+                if len(keys) == 1:
+                    alone_fail.add(row[0])
+                else:
+                    shared_fail.add(row[0])
+    planned = {row[0] for session in sessions for row, _chunk in session}
     for key, entry, pending in todo:
-        done = [a for a in pending["actions"]
-                if set(pending["message_ids"]) <= confirmed.get(a, set())]
+        if key not in planned:
+            continue
+        ids = set(pending["message_ids"])
+        done = [a for a in pending["actions"] if ids <= confirmed[key][a]]
         for action in done:
             totals[action] += 1
-        left = [a for a in entry[POST_CAPTURE_PENDING]["actions"]
-                if a not in done]
+        stored = entry[POST_CAPTURE_PENDING]
+        left = [a for a in stored["actions"] if a not in done]
         updated = dict(entry)
         if done:
             updated["post_capture_done"] = sorted(
@@ -2001,19 +2212,23 @@ def _post_capture_source(rid, source, rows, processed, dry_run, totals):
             updated.pop(POST_CAPTURE_PENDING, None)
             processed.record(key, updated)
             continue
-        attempts = int(entry[POST_CAPTURE_PENDING].get("attempts") or 0)
-        if not outage and [a for a in pending["actions"] if a not in done]:
+        attempts = stored["attempts"]
+        isolate = bool(stored.get("isolate"))
+        if key in alone_fail:
             attempts += 1
+        elif key in shared_fail:
+            isolate = True  # next run: its own session, no attempt charged
         if attempts >= MAX_POST_CAPTURE_ATTEMPTS:
             updated.pop(POST_CAPTURE_PENDING, None)
             updated["post_capture_failed"] = {
-                "actions": left, "attempts": attempts, "at": utc_now_iso()}
+                "reason": "attempts", "actions": left, "attempts": attempts,
+                "at": utc_now_iso()}
             totals["failed"] += 1
             log(f"routine={rid} gmail_mcp post_capture WARN: gave up on "
                 f"{', '.join(left)} for thread {pending['thread_id']} after "
                 f"{attempts} attempt(s)")
         else:
             updated[POST_CAPTURE_PENDING] = dict(
-                entry[POST_CAPTURE_PENDING], actions=left, attempts=attempts)
+                stored, actions=left, attempts=attempts, isolate=isolate)
             totals["pending"] += 1
         processed.record(key, updated)
