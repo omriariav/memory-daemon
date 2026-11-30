@@ -582,7 +582,13 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
         held_source_keys=routing_holds,
     )
     if count_only:
-        return count_report(owned, processed, base_dir, totals)
+        followup_sessions = {}
+        for rid, _index, _ids, runtime in gmail_mcp_sources:
+            followup_sessions[rid] = (
+                followup_sessions.get(rid, 0)
+                + runtime.get("followup_searches", 0))
+        return count_report(
+            owned, processed, base_dir, totals, followup_sessions)
     failed_source_keys = {
         key for key, problem in source_coverage.items() if problem
     }

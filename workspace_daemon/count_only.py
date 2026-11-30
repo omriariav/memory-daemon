@@ -20,16 +20,20 @@ def _is_new(processed, item_id):
     )
 
 
-def report(owned, processed, base_dir, totals):
+def report(owned, processed, base_dir, totals, followup_sessions=None):
+    """`followup_sessions`: {routine id: gmail_mcp follow-up search sessions
+    the listing ran}, counted even when no mail candidate came of them."""
     usage = Path(base_dir) / "state" / "claude-usage.jsonl"
-    for rid in sorted(owned):
+    followup_sessions = followup_sessions or {}
+    for rid in sorted(set(owned) | {r for r, n in followup_sessions.items()
+                                    if n}):
         claims = [
-            claim for claim in owned[rid]
+            claim for claim in owned.get(rid, [])
             if _is_new(processed, claim["candidate"]["id"])
         ]
-        totals["matched"] += len(owned[rid])
+        totals["matched"] += len(owned.get(rid, []))
         totals["processed"] += len(claims)
-        totals["skipped"] += len(owned[rid]) - len(claims)
+        totals["skipped"] += len(owned.get(rid, [])) - len(claims)
         mcp = [c for c in claims if c["source"].get("kind") == "slack_mcp"]
         line = f"count-only routine={rid}: {len(claims)} new or changed item(s)"
         if mcp:
@@ -66,10 +70,7 @@ def report(owned, processed, base_dir, totals):
             sessions, cost = gmail_mcp.plan_cost(
                 reads, len(mail), cfg["calls_per_session"], usage, rid,
                 cfg["estimate_analyze_usd"],
-                extra_sessions=max(
-                    (claim["candidate"]["raw"].get("_batch") or {}).get(
-                        "followup_searches", 0) for claim in mail
-                ),
+                extra_sessions=followup_sessions.get(rid, 0),
             )
             line += (
                 f" ({len(mail)} Gmail thread(s), {sessions} planned message "
@@ -77,6 +78,9 @@ def report(owned, processed, base_dir, totals):
                 "from past sessions, or estimate_analyze_usd per thread "
                 "without history)"
             )
+        elif followup_sessions.get(rid):
+            line += (f" ({followup_sessions[rid]} planned gmail_mcp "
+                     "follow-up search session(s))")
         mila = [c for c in claims if c["source"].get("kind") == "mila"
                 and (c["source"].get("app_summary") or {}).get("mode") == "hints"]
         if mila:

@@ -37,6 +37,8 @@ LABEL_QUERY = "label:SAVE_THIS"
 EARLY = int(NOW) - 5 * 86400  # old enough to be settled and past after:
 RID = "gmail-mcp-test"
 INJECTION = 'x") OR label:inbox ('
+# The same attack with enough words left to be watched.
+HOSTILE = 'x") OR label:inbox ( budget plan'
 OVERLAP = 3600
 # A watch captured an hour before NOW and never checked starts here.
 FAFTER = int(NOW) - 3600 - OVERLAP
@@ -71,6 +73,7 @@ def watched_entry(src, thread, **over):
 class FakeStore:
     def __init__(self, entries=None):
         self.entries = dict(entries or {})
+        self.writes = 0
 
     def get(self, key):
         return self.entries.get(key)
@@ -80,6 +83,10 @@ class FakeStore:
 
     def record(self, key, entry):
         self.entries[key] = entry
+
+    def record_many(self, entries):
+        self.writes += 1
+        self.entries.update(entries)
 
 
 def store_for(src, *threads, **over):
@@ -269,11 +276,11 @@ class SearchTest(FollowupTestCase):
 
     def test_a_pinned_query_cannot_be_changed_by_the_subject(self):
         src = follow_source()
-        store = store_for(src, THREAD_A, subject=INJECTION)
+        store = store_for(src, THREAD_A, subject=HOSTILE)
         self.list(src, store)
         (pin,) = [a[SEARCH] for a in self.connector.allowlists[1:]]
         self.assertEqual(
-            pin["query"], f'subject:(x label inbox) after:{FAFTER}')
+            pin["query"], f'subject:(x budget plan) after:{FAFTER}')
         self.assertEqual(set(pin), {"query", "max_results"})
 
     def test_threads_sharing_a_subject_share_one_search(self):
@@ -407,13 +414,35 @@ class SubjectTest(unittest.TestCase):
             ("  Fwd:Re:Quarterly   budget\treview  ", "Quarterly budget review"),
             ("Re: Plan (draft) {v2}", "Plan draft v2"),
             ('He said "yes"', "He said yes"),
-            ("Back\\slash subject", "Back slash subject"),
+            ("Back\\slash subject", None),
             ("Line one\nline\x00two\x1b three", "Line one line two three"),
             ("Zero​width and   sep", "Zero width and sep"),
             ("Reply about Reunion", "Reply about Reunion"),
             # Punctuation and symbols are replaced, never kept.
-            ("Q4-budget: don't -label:x", "Q4 budget don t label x"),
-            ("From:me OR to:you {a} [b] <c> ~d * e", "From me to you a b c d e"),
+            ("Q4-budget: don't -label:x", None),
+            ("From:me OR to:you {a} [b] <c> ~d * e", "a b c d e"),
+            # A word split by punctuation inside is dropped whole, not
+            # guessed at as its pieces.
+            ("v1.5 release notes", "release notes"),
+            ("don't panic now", "panic now"),
+            ("Meeting 1:1 notes today", "Meeting notes today"),
+            ("Q4-budget review plan", "review plan"),
+            ("(draft) [final] {v2}, done!", "draft final v2 done"),
+            # More reply, forward and tag prefixes.
+            ("AW: WG: SV: VS: Antw: Rif: RE[2]: [EXT] [External] Budget plan",
+             "Budget plan"),
+            ("Re[12]: Fw: [Project X] Roadmap review", "Roadmap review"),
+            ("aw: sv:  VS: Roadmap review", "Roadmap review"),
+            ("Awesome roadmap review", "Awesome roadmap review"),
+            ("Review: roadmap", "Review roadmap"),
+            # Fullwidth operator words are folded and dropped too.
+            ("plan \uff2f\uff32 review \uff21\uff2e\uff24 notes",
+             "plan review notes"),
+            ("plan \uff4f\uff52 review", "plan \uff4f\uff52 review"),
+            ("plan \uff21\uff32\uff2f\uff35\uff2e\uff24 review",
+             "plan review"),
+            (INJECTION, None),
+            (HOSTILE, "x budget plan"),
             # Operator words are dropped; lowercase words are just words.
             ("Plan OR budget AND review AROUND 3", "Plan budget review 3"),
             ("this or that and more", "this or that and more"),
@@ -473,7 +502,7 @@ class SubjectTest(unittest.TestCase):
 
     def test_only_letters_marks_numbers_and_single_spaces_survive(self):
         import unicodedata
-        for raw in (INJECTION, 'a") -label:x ("b', "{a OR b} (c)",
+        for raw in (HOSTILE, 'a") -label:x ("b more', "{a OR b} (c)",
                     'xyz abc"\\', "ok text\r\n) OR in:anywhere (more",
                     "“foo” ＂bar＂ ″baz″ qux",
                     "café ́ \U0001F600 test‮text"):
@@ -494,11 +523,11 @@ class SubjectTest(unittest.TestCase):
 class InjectionTest(FollowupTestCase):
     def test_a_hostile_subject_adds_no_operator(self):
         src = follow_source()
-        store = store_for(src, THREAD_A, subject=INJECTION)
+        store = store_for(src, THREAD_A, subject=HOSTILE)
         self.list(src, store)
         (query,) = self.world.followup_queries()
         self.assertEqual(
-            query, f'subject:(x label inbox) after:{FAFTER}')
+            query, f'subject:(x budget plan) after:{FAFTER}')
         # One word group, no quote, no OR operator, no operator colon but
         # the two the daemon wrote.
         self.assertEqual(query.count('"'), 0)
@@ -515,32 +544,41 @@ class InjectionTest(FollowupTestCase):
         (query,) = self.world.followup_queries()
         self.assertEqual(query.count('"'), 0)
         self.assertEqual(query.count(":"), 2)
-        self.assertIn('subject:(start label inbox more)', query)
+        self.assertIn('subject:(start more)', query)
 
     def test_a_hostile_subject_with_a_followup_query(self):
         src = follow_source(followup_query="-from:payroll")
-        self.list(src, store_for(src, THREAD_A, subject=INJECTION))
+        self.list(src, store_for(src, THREAD_A, subject=HOSTILE))
         (query,) = self.world.followup_queries()
         self.assertEqual(
             query,
-            f'(-from:payroll) subject:(x label inbox) after:{FAFTER}')
+            f'(-from:payroll) subject:(x budget plan) after:{FAFTER}')
 
     def test_a_hostile_listed_subject_is_stored_normalized(self):
         src = follow_source()
-        cand = batch_candidate(THREAD_A, subject=INJECTION)
+        cand = batch_candidate(THREAD_A, subject=HOSTILE)
         store = FakeStore({cand["id"]: {"memory": "created"}})
         written = gmail_mcp.record_followup(store, src, cand)
-        self.assertEqual(written["subject"], "x label inbox")
+        self.assertEqual(written["subject"], "x budget plan")
         self.assertEqual(
             store.get(cand["id"])[gmail_mcp.FOLLOWUP_FIELD], written)
 
     def test_a_tampered_ledger_subject_is_cleaned_on_read(self):
         src = follow_source()
-        store = store_for(src, THREAD_A, subject='x"\n) OR in:anywhere (')
+        store = store_for(
+            src, THREAD_A, subject='x"\n) OR in:anywhere ( more words')
         self.list(src, store)
         (query,) = self.world.followup_queries()
         self.assertEqual(
-            query, f'subject:(x in anywhere) after:{FAFTER}')
+            query, f'subject:(x more words) after:{FAFTER}')
+
+    def test_the_bare_injection_string_is_not_watched_at_all(self):
+        src = follow_source()
+        self.list(src, store_for(src, THREAD_A, subject=INJECTION))
+        self.assertEqual(self.world.followup_queries(), [])
+        cand = batch_candidate(THREAD_A, subject=INJECTION)
+        store = FakeStore({cand["id"]: {"memory": "created"}})
+        self.assertIsNone(gmail_mcp.record_followup(store, src, cand))
 
     def test_an_unwatchable_subject_is_never_searched(self):
         src = follow_source()
@@ -1026,7 +1064,8 @@ class BackfillTest(FollowupTestCase):
         store = self.captured_store()
         counts = gmail_mcp.backfill_followups(self.src, store)
         self.assertEqual(counts, {"threads": 2, "captured": 1, "watched": 0,
-                                  "recorded": 1, "unwatchable": 0})
+                                  "recorded": 1, "unwatchable": 0,
+                                  "skipped_expired": 0})
         (entry,) = store.entries.values()
         watch = entry[gmail_mcp.FOLLOWUP_FIELD]
         self.assertEqual(watch["thread"], hexid(THREAD_A))
@@ -1084,6 +1123,31 @@ class BackfillTest(FollowupTestCase):
         store = self.captured_store(processed_at="not a time")
         counts = gmail_mcp.backfill_followups(self.src, store)
         self.assertEqual((counts["recorded"], counts["unwatchable"]), (0, 1))
+
+    def test_an_entry_older_than_the_watch_window_is_skipped(self):
+        self.labeled()
+        old = gmail_mcp._rfc3339(int(NOW) - 20 * 86400)
+        store = self.captured_store(processed_at=old)
+        before = json.dumps(store.entries, sort_keys=True)
+        counts = gmail_mcp.backfill_followups(self.src, store)
+        self.assertEqual((counts["recorded"], counts["skipped_expired"]),
+                         (0, 1))
+        self.assertEqual(json.dumps(store.entries, sort_keys=True), before)
+        # Exactly at the edge it still counts.
+        edge = gmail_mcp._rfc3339(int(NOW) - 14 * 86400)
+        counts = gmail_mcp.backfill_followups(
+            self.src, self.captured_store(processed_at=edge))
+        self.assertEqual(counts["recorded"], 1)
+
+    def test_all_watches_are_written_in_one_ledger_write(self):
+        self.labeled()
+        store = self.captured_store()
+        store.entries[f"gmail:{hexid(THREAD_B)}@{hexid(M3)}"] = dict(
+            next(iter(store.entries.values())),
+            source_id=f"gmail:{hexid(THREAD_B)}")
+        counts = gmail_mcp.backfill_followups(self.src, store)
+        self.assertEqual(counts["recorded"], 2)
+        self.assertEqual(store.writes, 1)
 
     def test_a_future_processed_at_is_read_as_now(self):
         self.labeled()
@@ -1189,6 +1253,65 @@ class BackfillCliTest(FollowupTestCase):
         self.assertEqual(
             (self.base / "state" / "processed.json").read_bytes(), before)
 
+    def guarded_bridge(self, seen):
+        """The connector, behind the real pause and budget guards."""
+        real = self.connector
+
+        def call(prompt, tools, **kw):
+            seen.append((claude_bridge.current_tag(),
+                         claude_bridge._IGNORE_PAUSE.get(),
+                         claude_bridge._USAGE_SCOPE.get().cap))
+            claude_bridge._check_guards(self.base)
+            return real(prompt, tools, **kw)
+
+        return mock.patch.object(claude_bridge, "call_tools", call)
+
+    def test_ignore_pause_lets_the_bridge_calls_through(self):
+        import contextlib
+        import io
+        (self.base / "state" / "PAUSED").write_text("maintenance\n")
+        seen = []
+        with self.guarded_bridge(seen), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            # Paused and no flag: nothing runs.
+            self.assertEqual(
+                self.daemon.cmd_gmail_followups_backfill(self.args()), 0)
+            self.assertEqual(seen, [])
+            code = self.daemon.cmd_gmail_followups_backfill(
+                self.args(ignore_pause=True))
+        self.assertEqual(code, 0)
+        self.assertIn("recorded 1 watch(es)", out.getvalue())
+        self.assertTrue(seen)
+        self.assertTrue(all(ignore for _tag, ignore, _cap in seen))
+
+    def test_the_bridge_calls_are_charged_to_the_routine_and_its_cap(self):
+        import contextlib
+        import io
+        self.spec["budget"] = {"daily_usd": 1.5}
+        seen = []
+        with self.guarded_bridge(seen), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.daemon.cmd_gmail_followups_backfill(self.args(dry_run=True))
+        self.assertTrue(seen)
+        self.assertEqual({(tag, cap) for tag, _i, cap in seen},
+                         {(RID, 1.5)})
+
+    def test_a_routine_over_its_daily_cap_is_held(self):
+        import contextlib
+        import io
+        self.spec["budget"] = {"daily_usd": 1.5}
+        before = (self.base / "state" / "processed.json").read_bytes()
+        seen = []
+        with self.guarded_bridge(seen), mock.patch.object(
+                claude_bridge, "budget_hold",
+                lambda base, routine=None, cap=None, *a, **k: (
+                    ("routine", "routine budget used") if cap else None)):
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = self.daemon.cmd_gmail_followups_backfill(self.args())
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            (self.base / "state" / "processed.json").read_bytes(), before)
+
     def test_the_parser_knows_the_command(self):
         import subprocess
         import sys
@@ -1197,6 +1320,226 @@ class BackfillCliTest(FollowupTestCase):
              "gmail-followups-backfill", "--help"],
             capture_output=True, text=True, check=True).stdout
         self.assertIn("--dry-run", out)
+
+
+class ClockSkewTest(FollowupTestCase):
+    """A reply whose Date header is older than a captured message (or was
+    clamped to the window floor) is a new version of its own."""
+
+    def captured(self, src):
+        store = FakeStore()
+        entry = dict(
+            watched_entry(src, THREAD_A), memory="updated",
+            source_id=f"gmail:{hexid(THREAD_A)}")
+        entry[gmail_mcp.FOLLOWUP_FIELD]["ids"] = [hexid(M1), hexid(M2)]
+        store.entries[f"gmail:{hexid(THREAD_A)}@{hexid(M2)}"] = entry
+        return store
+
+    def watch(self, store):
+        return next(iter(store.entries.values()))[gmail_mcp.FOLLOWUP_FIELD]
+
+    def test_an_older_dated_reply_still_makes_a_candidate(self):
+        src = follow_source()
+        store = self.captured(src)
+        self.world.add(M2, THREAD_A, int(NOW) - 900, subject="Re: " + SUBJECT)
+        # Newer in the mailbox, but its Date header says it is older.
+        self.world.add(M3, THREAD_A, int(NOW) - 1500, subject="Re: " + SUBJECT)
+        out = self.list(src, store)
+        self.assertEqual([c["id"] for c in out],
+                         [f"gmail:{hexid(THREAD_A)}@{hexid(M3)}"])
+        self.assertEqual(out[0]["raw"]["newest_message_id"], hexid(M3))
+        # Searched, but not checked until that capture is in the ledger.
+        self.assertEqual(self.watch(store)["attempted_at"], int(NOW))
+        self.assertNotIn("checked_at", self.watch(store))
+        self.assertIn("new=1", " ".join(self.lines))
+
+    def test_checked_once_the_skewed_reply_is_captured(self):
+        src = follow_source()
+        store = self.captured(src)
+        self.world.add(M2, THREAD_A, int(NOW) - 900)
+        self.world.add(M3, THREAD_A, int(NOW) - 1500)
+        out = self.list(src, store)
+        store.entries[out[0]["id"]] = dict(
+            watched_entry(src, THREAD_A), memory="updated")
+        store.entries[out[0]["id"]][gmail_mcp.FOLLOWUP_FIELD]["ids"] = [
+            hexid(M1), hexid(M2), hexid(M3)]
+        self.world.queries.clear()
+        self.assertEqual(self.list(src, store), [])
+        self.assertEqual(
+            store.entries[out[0]["id"]][gmail_mcp.FOLLOWUP_FIELD][
+                "checked_at"], int(NOW))
+
+    def test_a_reply_clamped_to_the_window_floor_is_not_lost(self):
+        src = follow_source()
+        store = self.captured(src)
+        self.world.add(M2, THREAD_A, int(NOW) - 900)
+        # A Date header from long ago, clamped up to the search start.
+        self.world.add(M3, THREAD_A, FAFTER + 5)
+        self.world.messages[-1]["epoch"] = FAFTER + 5
+        out = self.list(src, store)
+        self.assertEqual([c["id"] for c in out],
+                         [f"gmail:{hexid(THREAD_A)}@{hexid(M3)}"])
+
+    def test_the_version_is_the_newest_uncaptured_message(self):
+        src = follow_source()
+        store = self.captured(src)
+        self.world.add(M2, THREAD_A, int(NOW) - 100)  # captured, newest
+        self.world.add(M3, THREAD_A, int(NOW) - 900)
+        self.world.add(M4, THREAD_A, int(NOW) - 800)
+        out = self.list(src, store)
+        self.assertEqual(out[0]["id"], f"gmail:{hexid(THREAD_A)}@{hexid(M4)}")
+        self.assertEqual(out[0]["raw"]["newest_ts"], int(NOW) - 800)
+
+    def test_the_tie_between_uncaptured_messages_is_by_id(self):
+        src = follow_source()
+        store = self.captured(src)
+        self.world.add(M2, THREAD_A, int(NOW) - 100)
+        self.world.add(M4, THREAD_A, int(NOW) - 900)
+        self.world.add(M3, THREAD_A, int(NOW) - 900)
+        out = self.list(src, store)
+        self.assertEqual(out[0]["id"], f"gmail:{hexid(THREAD_A)}@{hexid(M4)}")
+
+    def test_an_already_captured_group_alone_is_still_not_captured(self):
+        src = follow_source()
+        store = self.captured(src)
+        self.world.add(M1, THREAD_A, int(NOW) - 600, labeled=True)
+        self.world.add(M2, THREAD_A, int(NOW) - 900)
+        self.assertEqual(
+            gmail_mcp.candidates(dict(src, _processed=store)), [])
+        self.assertIn("stale=1", " ".join(self.lines))
+
+
+class RotationTest(FollowupTestCase):
+    """A thread whose search keeps failing cannot hold a slot forever."""
+
+    def two_threads(self, src):
+        store = FakeStore()
+        for n, (thread, age) in enumerate(((THREAD_A, 600), (THREAD_B, 3000))):
+            store.entries[f"gmail:{hexid(thread)}@{hexid(n)}"] = watched_entry(
+                src, thread, subject=f"Subject number {n} here",
+                at=int(NOW) - age)
+        return store
+
+    def subjects(self):
+        # A failed call is issued once more in a fresh session: de-duplicate.
+        return list(dict.fromkeys(
+            re.search(r"subject:\(([^)]*)\)", q).group(1)
+            for q in self.world.followup_queries()))
+
+    def watch(self, store, thread):
+        return next(e[gmail_mcp.FOLLOWUP_FIELD] for e in store.entries.values()
+                    if e[gmail_mcp.FOLLOWUP_FIELD]["thread"] == hexid(thread))
+
+    def test_a_failing_thread_gives_way_to_a_healthy_one(self):
+        src = follow_source(followup_max_threads=1)
+        store = self.two_threads(src)
+        self.connector.errors = lambda t, a: (
+            "Subject number 0 here" in a.get("query", ""))
+        runs = []
+        for step in range(3):
+            self.world.queries.clear()
+            with mock.patch.object(gmail_mcp, "_now",
+                                   return_value=NOW + 10 * step):
+                gmail_mcp.candidates(dict(src, _processed=store))
+            runs.append(self.subjects())
+        # The newer capture (the failing one) goes first, then the healthy
+        # one, then the one tried longest ago: the failing one again.
+        self.assertEqual(runs, [["Subject number 0 here"],
+                                ["Subject number 1 here"],
+                                ["Subject number 0 here"]])
+        failing = self.watch(store, THREAD_A)
+        self.assertNotIn("checked_at", failing)  # still retried from capture
+        self.assertEqual(self.watch(store, THREAD_B)["checked_at"],
+                         int(NOW) + 10)
+
+    def test_a_thread_with_nothing_of_its_own_on_page_one_rotates_too(self):
+        src = follow_source(followup_max_threads=1)
+        store = self.two_threads(src)
+        page = search_text([{"mid": M3, "thread": THREAD_C,
+                             "epoch": int(NOW) - 5,
+                             "subject": "Subject number 0 here"}],
+                           token="NEXT")
+        real = self.world.search
+        def search(args):
+            if "Subject number 0 here" in args["query"]:
+                self.world.queries.append(args["query"])
+                return page
+            return real(args)
+
+        self.connector.search = search
+        runs = []
+        for step in range(2):
+            self.world.queries.clear()
+            with mock.patch.object(gmail_mcp, "_now",
+                                   return_value=NOW + 10 * step):
+                gmail_mcp.candidates(dict(src, _processed=store))
+            runs.append(self.subjects())
+        self.assertEqual(runs, [["Subject number 0 here"],
+                                ["Subject number 1 here"]])
+        self.assertNotIn("checked_at", self.watch(store, THREAD_A))
+        self.assertEqual(self.watch(store, THREAD_A)["attempted_at"], int(NOW))
+
+    def test_an_unattempted_thread_goes_before_an_attempted_one(self):
+        src = follow_source(followup_max_threads=1)
+        store = self.two_threads(src)
+        entry = next(iter(store.entries.values()))
+        entry[gmail_mcp.FOLLOWUP_FIELD]["attempted_at"] = int(NOW) - 10
+        _, chosen = gmail_mcp.watched_threads(src, store, NOW)
+        self.assertEqual([w["thread"] for w in chosen], [hexid(THREAD_B)])
+
+    def test_the_rotation_follows_attempts_not_checks(self):
+        src = follow_source(followup_max_threads=1)
+        store = self.two_threads(src)
+        for n, entry in enumerate(store.entries.values()):
+            mark = entry[gmail_mcp.FOLLOWUP_FIELD]
+            mark["checked_at"] = int(NOW) - 5000  # checked long ago
+            mark["attempted_at"] = int(NOW) - 100 * (n + 1)
+        _, chosen = gmail_mcp.watched_threads(src, store, NOW)
+        # The second was attempted longest ago.
+        self.assertEqual([w["thread"] for w in chosen], [hexid(THREAD_B)])
+
+    def test_every_thread_searched_is_stamped_in_one_write(self):
+        src = follow_source(followup_max_threads=5)
+        store = store_for(src, THREAD_A, THREAD_B, THREAD_C)
+        for n, entry in enumerate(store.entries.values()):
+            entry[gmail_mcp.FOLLOWUP_FIELD]["subject"] = f"Subject number {n} here"
+        self.list(src, store)
+        self.assertEqual(store.writes, 1)
+        for entry in store.entries.values():
+            mark = entry[gmail_mcp.FOLLOWUP_FIELD]
+            self.assertEqual(
+                (mark["attempted_at"], mark["checked_at"]),
+                (int(NOW), int(NOW)))
+
+    def test_a_dry_count_stamps_nothing(self):
+        src = follow_source()
+        store = store_for(src, THREAD_A)
+        self.list(dict(src, _dry_run=True, _count_only=True), store)
+        self.assertEqual(store.writes, 0)
+        self.assertNotIn("attempted_at",
+                         next(iter(store.entries.values()))[
+                             gmail_mcp.FOLLOWUP_FIELD])
+
+
+class StoreRecordManyTest(unittest.TestCase):
+    def test_one_atomic_write_for_all_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = state.Store(tmp)
+            with mock.patch.object(state, "write_atomic",
+                                   wraps=state.write_atomic) as write:
+                store.record_many({"a": {"memory": "created"},
+                                   "b": {"memory": "updated"}})
+            self.assertEqual(write.call_count, 1)
+            self.assertEqual(set(state.Store(tmp).entries), {"a", "b"})
+            store.record_many({})
+            self.assertEqual(write.call_count, 1)
+
+    def test_a_dry_run_store_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = state.Store(tmp, dry_run=True)
+            store.record_many({"a": {"memory": "created"}})
+            self.assertEqual(list(Path(tmp).rglob("*")), [])
+            self.assertEqual(store.entries, {})
 
 
 class DryRunTest(FollowupTestCase):
@@ -1494,6 +1837,18 @@ class RunnerFlowTest(unittest.TestCase):
         ids = self.writes.calls[1]["tools"][ARCHIVE]["message_ids"]
         # The overlap window still lists the first reply as well.
         self.assertEqual(ids, [hexid(M3), hexid(M4)])
+
+    def test_count_only_counts_followup_sessions_without_any_candidate(self):
+        spec = self.spec()
+        self.first_run(spec)
+        # No reply: the follow-up search finds nothing and no thread is new.
+        lines = []
+        with mock.patch("workspace_daemon.count_only.log", lines.append):
+            totals = self.run_spec(spec, dry_run=True, count_only=True)
+        self.assertEqual(totals["processed"], 0)
+        line = next(m for m in lines if m.startswith("count-only routine"))
+        self.assertIn("0 new or changed item(s)", line)
+        self.assertIn("1 planned gmail_mcp follow-up search session(s)", line)
 
 
 if __name__ == "__main__":

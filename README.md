@@ -3596,10 +3596,12 @@ source:
   nothing. A thread is watched from its last capture for `followup_days`; a
   later capture renews the watch.
 - Rotation: each run searches at most `followup_max_threads` watched threads,
-  chosen by `checked_at`: threads never checked first (a fresh capture is
-  searched on the next run), then the thread checked longest ago, ties going to
-  the most recent capture. A long watch list is therefore covered over several
-  runs instead of the same newest threads every time.
+  chosen by `attempted_at`, the time a thread's search last ran, whether it
+  worked or not: threads never attempted first (a fresh capture is searched on
+  the next run), then the thread attempted longest ago, ties going to the most
+  recent capture. A long watch list is therefore covered over several runs, and
+  a thread whose search keeps failing (or whose first page never holds a block
+  of its own) takes its turn like any other instead of holding a slot forever.
 - The search: one search per chosen thread,
   `(<followup_query>) subject:(<safe words>) after:<unix>`, each in its own
   bridge session with the whole argument set (query and size) pinned, like the
@@ -3615,15 +3617,16 @@ source:
   A word group matches more threads than a phrase would; the Thread ID filter
   below drops those, and the page-token `WARN` below covers a result too long
   for one page.
-- `checked_at` is stamped only when the thread's search gave a usable result
-  and no capture for it is still waiting (a reply still settling, deferred or
-  not yet ledgered keeps the old time). A failed, empty-handed or malformed
-  search, an outage, a pause or budget stop, or a failed capture therefore
-  leaves `checked_at` unchanged and the next run searches the same window
-  again, however much later it runs. If the result has a second page and none
-  of the first page belongs to the thread, it is not counted as checked
-  (a `WARN` names the thread id), so it is searched again; such a thread keeps
-  its place at the front of the rotation until it expires.
+- `checked_at` is where a thread's next search starts (minus `overlap`); it
+  is stamped only when the thread's search gave a usable result and no capture
+  for it is still waiting (a reply still settling, deferred or not yet ledgered
+  keeps the old time). A failed, empty-handed or malformed search, an outage, a
+  pause or budget stop, or a failed capture therefore leaves `checked_at`
+  unchanged and the next search of that thread covers the same window again,
+  however much later it runs. If the result has a second page and none of the
+  first page belongs to the thread, it is not counted as checked (a `WARN`
+  names the thread id). All stamps of a run are written to the ledger in one
+  write.
 - Thread-id filter: a subject can match other threads, so only result blocks
   whose `Thread ID` equals the watched thread's are kept; the rest are dropped.
   The kept hits are merged into the normal per-thread grouping, so the
@@ -3632,27 +3635,35 @@ source:
   memory source id has no version, so the memory is updated in place. There is
   no separate capture path. A follow-up capture is an update for `post_capture`:
   it is archived only with `post_capture_followups: true`.
-- Versions only move forward: with `followups` on, a thread group whose newest
-  message is already part of a captured version (the ids stored on the watch
-  records) is not captured again, so an older version can never overwrite a
-  memory already updated from a newer reply. The run log counts such groups as
-  `stale=N`.
+- Versions only move forward: with `followups` on, a thread group none of
+  whose messages is new (every id is already part of a captured version, see
+  the ids stored on the watch records) is not captured again, so an older
+  version can never overwrite a memory already updated from a newer reply. The
+  run log counts such groups as `stale=N`. A group with new messages takes the
+  newest of the new ones as its version, whatever its `Date` header says (ties
+  go by message id), so a reply whose header is older than a captured message,
+  or was clamped to the search start, is still captured as a version of its
+  own.
 - Subject safety: the subject is untrusted text that goes into a search query,
-  so it is normalized with an allowlist. Leading `Re:` / `Fwd:` / `Fw:`
-  prefixes are stripped (repeated, any case); every character that is not a
-  Unicode letter, mark or number (so every kind of quote, bracket, operator,
-  punctuation mark, symbol, emoji and control or format character) is replaced
-  with a space; whitespace is collapsed. Inside a word group Gmail reads the
-  uppercase words `OR`, `AND` and `AROUND` as operators, so those words are
-  dropped (lowercase `or` and `and` are plain words and stay), and so is any
-  token holding a colon (the allowlist already removes colons). The words are
-  kept while they fit in 120 characters, so the cut is always at a word
-  boundary. A subject with fewer than 2 words or fewer than 4 characters left
-  is not watched (too broad). The result is always plain words in one group,
-  so a subject such as `x") OR label:inbox (` becomes
-  `subject:(x label inbox)` and can add no operator. Hebrew and other scripts
-  stay; punctuation inside a word turns into a space (`don't` searches as
-  `don t`). The stored subject is normalized again when read.
+  so it is normalized with an allowlist. Leading reply and forward prefixes are
+  stripped (repeated, any case: `Re`, `Fwd`, `Fw`, `AW`, `WG`, `SV`, `VS`,
+  `Antw`, `Rif`, `RE[n]`, each with its colon) together with leading bracket
+  tags such as `[EXT]` or `[External]`. Each whitespace-separated word then
+  loses the characters at its edges that are not Unicode letters, marks or
+  numbers (every kind of quote, bracket, operator, punctuation mark, symbol,
+  emoji and control or format character). A word that still holds such a
+  character inside (`v1.5`, `don't`, `1:1`, `a:b`) is dropped whole: how Gmail
+  splits it is not known, so its pieces are not guessed at. Inside a word group
+  Gmail reads the uppercase words `OR`, `AND` and `AROUND` as operators, so
+  those words are dropped (also in fullwidth form, after NFKC; lowercase `or`
+  and `and` are plain words and stay). The words are kept while they fit in 120
+  characters, so the cut is always at a word boundary. A subject with fewer
+  than 2 words or fewer than 4 characters left is not watched (too broad). The
+  result is always plain words in one group, so a hostile subject such as
+  `x") OR label:inbox ( budget plan` becomes `subject:(x budget plan)` and can
+  add no operator (the bare string `x") OR label:inbox (` leaves one word and
+  is not watched). Hebrew and other scripts stay. The stored subject is
+  normalized again when read.
 - Failures: a failed, missing or malformed follow-up search logs a `WARN` (thread
   id only) and never fails the run or holds the cursor; an outage or a guard
   stop ends the remaining follow-up searches for that run.
@@ -3660,7 +3671,7 @@ source:
   (plus `stale=N` when it applies): watched threads inside `followup_days`,
   threads whose search gave a usable result, and threads with a candidate not
   yet in the ledger. Subjects are never logged. `--count-only` includes the
-  follow-up searches in its session estimate.
+  follow-up searches in its session estimate, also when no thread is new.
 - `--dry-run` makes no bridge call and only logs how many follow-up searches
   it would run; `--count-only` runs the searches and, like every dry run,
   writes no ledger, cursor or watch.
@@ -3675,7 +3686,12 @@ source:
   has no watch: capture time is that entry's `processed_at`, the subject comes
   from the search block. It takes the run lock for a real run. `--dry-run`
   prints counts only (threads listed, already captured, already watched,
-  watches to record, not watchable), never subjects, and writes nothing.
+  watches to record, not watchable, `skipped_expired`), never subjects, and
+  writes nothing. An entry whose `processed_at` is older than `followup_days`
+  would never be searched, so it is counted as `skipped_expired` and not
+  recorded. The command takes the same guards as a run: `--ignore-pause`
+  lets its searches through `state/PAUSED`, and the spend is charged to the
+  routine and held by its daily cap and the global one.
 
 **Post-capture: archive and unstar (opt-in).** This grants the bridge
 **write** tools for the owner's mailbox. It is off unless `post_capture` is

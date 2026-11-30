@@ -34,7 +34,7 @@ from time import time as current_epoch
 
 import yaml
 
-from workspace_daemon import alerts, config, gmail_mcp, identity, llm, memory_sink, mila_source, preflight, runner, slack_watch, state, status, tui, watch_joins
+from workspace_daemon import alerts, claude_bridge, config, gmail_mcp, identity, llm, memory_sink, mila_source, preflight, runner, slack_watch, state, status, tui, watch_joins
 from workspace_daemon.actions import VALID_ACTIONS
 from workspace_daemon.shell import MissingBinary, log, set_log_file
 
@@ -283,6 +283,13 @@ def cmd_gmail_followups_backfill(args):
     verb = "would record" if args.dry_run else "recorded"
     try:
         with contextlib.ExitStack() as stack:
+            # Same guards as a routine run: --ignore-pause lets the bridge
+            # calls through the kill switch, and the spend is charged to the
+            # routine and held by its daily cap (and the global one).
+            stack.enter_context(
+                claude_bridge.pause_override(args.ignore_pause))
+            stack.enter_context(claude_bridge.usage_scope(
+                routine["id"], config.budget_cap(routine)))
             if not args.dry_run:
                 # The ledger is rewritten whole: not alongside a run.
                 stack.enter_context(
@@ -295,7 +302,8 @@ def cmd_gmail_followups_backfill(args):
                       f"{counts['captured']} already captured, "
                       f"{counts['watched']} already watched; {verb} "
                       f"{counts['recorded']} watch(es), "
-                      f"{counts['unwatchable']} not watchable")
+                      f"{counts['unwatchable']} not watchable, "
+                      f"{counts['skipped_expired']} skipped_expired")
     except state.AlreadyRunning as exc:
         print(f"{exc}; retry later", file=sys.stderr)
         return 1
