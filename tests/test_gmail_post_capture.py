@@ -383,6 +383,45 @@ class ConfirmedIdsTest(unittest.TestCase):
         self.check(f"Successfully archived 5 messages: {', '.join(ids)}",
                    set(ids), ids=ids)
 
+    def test_done_list_of_objects_confirms_nothing_and_never_raises(self):
+        for value in ([{"id": hexid(2)}, {"id": hexid(3)}],
+                      [hexid(2), {"id": hexid(3)}], [hexid(2), 3]):
+            with self.subTest(value=value):
+                self.check(json.dumps({"success": True, "archived": value}),
+                           set())
+
+    def test_done_list_of_objects_does_not_abort_the_run(self):
+        bridge = WriteBridge()
+        bridge.answer = lambda tool, args: json.dumps(
+            {"success": True,
+             "archived": [{"id": i} for i in args["message_ids"]]})
+        store = FakeStore()
+        cand = candidate()
+        store.entries[cand["id"]] = ledger_entry()
+        gmail_mcp.queue_post_capture(store, 0, post_source(), cand)
+        with mock.patch.object(claude_bridge, "call_tools", bridge), \
+                mock.patch.object(gmail_mcp, "_sleep", lambda s: None), \
+                mock.patch.object(gmail_mcp, "log", lambda line: None):
+            totals = gmail_mcp.run_post_capture(RID, [post_source()], store)
+        self.assertEqual((totals["archive"], totals["pending"]), (0, 1))
+        self.assertEqual(
+            store.get(cand["id"])["post_capture_pending"]["attempts"], 1)
+
+    def test_totals_and_deferral_words(self):
+        both = set(self.IDS)
+        self.check(json.dumps({"success": True, "data": {"total": 7}}), set())
+        self.check(json.dumps({"success": True, "messages_total": 1}), set())
+        self.check(json.dumps({"success": True, "total": 2}), both)
+        for text in (
+            "Successfully archived 2 messages. Retry later for the rest.",
+            "Successfully archived 2 messages (pending sync)",
+            "Successfully archived 2 messages, partially applied",
+            "Successfully archived 2 messages; queued",
+            "Successfully archived 2 messages, retrying",
+        ):
+            with self.subTest(text=text):
+                self.check(text, set())
+
     def test_real_connector_results(self):
         # Slot for real archive / remove-labels result strings once they are
         # observed (synthetic ids only: replace the real ones before adding).
@@ -679,6 +718,12 @@ class RunPostCaptureTest(unittest.TestCase):
         self.assertEqual(totals["failed"], 0)
         self.assertTrue(any("no write call was made" in line
                             for line in self.lines))
+
+    def test_denied_tools_is_per_instance(self):
+        first, second = claude_bridge.ToolResults(), claude_bridge.ToolResults()
+        first.denied_tools["x"] = 1
+        self.assertEqual(second.denied_tools, {})
+        self.assertEqual(claude_bridge.ToolResults([1]), [1])
 
     def test_a_refused_write_call_is_an_attempt(self):
         store = self.store_with(candidate())

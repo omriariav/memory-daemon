@@ -77,7 +77,10 @@ class ToolResults(list):
     refusals per tool name."""
     partial = False
     denials = 0
-    denied_tools = {}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.denied_tools = {}  # per instance, never a shared mutable default
 
 
 class BridgeError(RuntimeError):

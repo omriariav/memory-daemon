@@ -1822,7 +1822,8 @@ _WRITE_FAILURE = re.compile(
     r"\b(?:fail\w*|error\w*|not|no|none|nothing|zero|of|denied|unable|"
     r"could not|couldn't|cannot|can't|invalid|unauthori[sz]ed|forbidden|"
     r"permission|insufficient|partial\w*|skipped|quota|limit\w*|remain\w*|"
-    r"still|ignored|missing|already|without|but|only|some|except)\b", re.I)
+    r"still|ignored|missing|already|without|but|only|some|except|retry\w*|"
+    r"later|rest|pending|partially|queued)\b", re.I)
 _WRITE_SUCCESS = re.compile(
     r"\b(?:success\w*|archived|removed|modified|updated)\b", re.I)
 _NUMBER = re.compile(r"(?<![0-9A-Za-z])\d+(?![0-9A-Za-z])")
@@ -1866,7 +1867,8 @@ def _json_doubts(value, wanted):
             if "fail" in name or "error" in name:
                 if inner and inner != 0:
                     return True
-            elif name == "count" or name.endswith("_count"):
+            elif name in ("count", "total") or name.endswith(
+                    ("_count", "_total")):
                 if (not isinstance(inner, int) or isinstance(inner, bool)
                         or inner != len(wanted)):
                     return True
@@ -1912,6 +1914,10 @@ def confirmed_ids(text, ids):
         for key in _DONE_KEYS:
             value = doc.get(key)
             if isinstance(value, list):
+                # Only plain id strings count; any other member (an object,
+                # a number) makes the list unreadable, so nothing is done.
+                if not all(isinstance(v, str) for v in value):
+                    return set()
                 return {v for v in value if v in wanted}
         if doc.get("success") is True or doc.get("ok") is True or (
                 isinstance(doc.get("status"), str)
