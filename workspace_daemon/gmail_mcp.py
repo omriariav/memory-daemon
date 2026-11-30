@@ -1827,6 +1827,10 @@ _WRITE_FAILURE = re.compile(
 _WRITE_SUCCESS = re.compile(
     r"\b(?:success\w*|archived|removed|modified|updated)\b", re.I)
 _NUMBER = re.compile(r"(?<![0-9A-Za-z])\d+(?![0-9A-Za-z])")
+# The real remove_labels reply: the whole text, nothing else.
+_REMOVE_LABELS_REPLY = re.compile(
+    r"Successfully removed (\d+) label\(s\) from (\d+) message\(s\)\.?",
+    re.I)
 _ID_IN_TEXT = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{16}(?![0-9A-Za-z])", re.I)
 _ERROR_KEYS = {"error", "errors", "iserror", "is_error"}
 # Result-specific done lists; never `message_ids`/`ids`, which an echo of the
@@ -1900,6 +1904,13 @@ def confirmed_ids(text, ids):
     - Plain text: it must read as a success, carry no failure or negation
       word, state exactly one number, equal to len(ids), and name either no
       message id or exactly the requested ones.
+    - The one two-number exception is the real remove_labels reply: the whole
+      text (stripped, optional trailing period) is exactly `Successfully
+      removed <L> label(s) from <M> message(s)`, case-insensitive, with L == 1
+      (the single STARRED label the daemon removes) and M == len(set(ids)).
+      The failure-word check still applies; the label count L is the only
+      number exempt from the len(ids) rule. Any other two-number text is
+      rejected.
     """
     if not isinstance(text, str) or not text.strip():
         return set()
@@ -1926,6 +1937,13 @@ def confirmed_ids(text, ids):
         return set()
     if doc is not None:
         return set()
+    reply = _REMOVE_LABELS_REPLY.fullmatch(text.strip())
+    if reply:
+        labels, messages = int(reply.group(1)), int(reply.group(2))
+        if (_WRITE_FAILURE.search(text) or labels != 1
+                or messages != len(wanted)):
+            return set()
+        return wanted
     if not _WRITE_SUCCESS.search(text) or _text_doubts(text, wanted):
         return set()
     numbers = [n for n in _NUMBER.findall(text) if not _GMAIL_ID.match(n)]
