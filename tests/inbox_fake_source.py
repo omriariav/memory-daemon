@@ -19,7 +19,8 @@ applied). A failure is never stored, so a retry of the same op_id can succeed.
 Task items (0.12.0): when `<state-dir>/items.json` holds the item with the
 request's id, a fresh ok answer also changes that list the way a task source
 would: `close` and `drop` take the item out (kept in `closed.json`), `reopen`
-puts it back, `due` sets `meta.due` to `args.date`, so `list` shows the effect.
+puts it back, `due` sets `meta.due` to `args.date`, `tag` adds `args.add` to
+`meta.tags` and removes `args.remove`, so `list` shows the effect.
 """
 import json
 import os
@@ -36,7 +37,7 @@ def _load(path, default):
 
 
 def _apply_task(root, request):
-    """Change `items.json` for a close, drop, reopen or due (only for an id
+    """Change `items.json` for a close, drop, reopen, due or tag (only for an id
     that is in it, or in `closed.json` for a reopen)."""
     items_path = os.path.join(root, "items.json")
     closed_path = os.path.join(root, "closed.json")
@@ -54,6 +55,14 @@ def _apply_task(root, request):
         for i in items:
             if i["id"] == item_id:
                 i["meta"]["due"] = (request.get("args") or {}).get("date")
+    elif action == "tag":
+        args = request.get("args") or {}
+        for i in items:
+            if i["id"] == item_id:
+                kept = [t for t in i["meta"].get("tags") or []
+                        if t not in args.get("remove", [])]
+                i["meta"]["tags"] = kept + [t for t in args.get("add", [])
+                                            if t not in kept]
     else:
         return
     with open(items_path, "w") as handle:

@@ -18,9 +18,10 @@ URGENCY_LEVELS = ("urgent", "digest")
 ACTIONS = ("reply", "ack", "done", "snooze", "nudge", "open")
 # The acts of 0.10.0 (docs/inbox.md, "Acts"): what `<argv> act` may be asked.
 # `reopen` and `unmute` are the inverses of `close` and `mute`; 0.12.0 adds
-# `drop` and `due` (tasks; `drop` is undone by `reopen`, `due` by `due`).
+# `drop` and `due` (tasks; `drop` is undone by `reopen`, `due` by `due`);
+# 0.13.7 adds `tag` (no inverse).
 ACT_NAMES = ("close", "snooze", "mute", "waits_on", "relay", "reopen",
-             "unmute", "drop", "due")
+             "unmute", "drop", "due", "tag")
 
 GIST_MAX = 120
 ID_MAX = 200

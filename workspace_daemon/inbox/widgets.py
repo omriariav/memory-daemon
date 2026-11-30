@@ -49,6 +49,7 @@ class WordTextArea(TextArea):
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SAVED_GLYPH = "◆"  # an item in memory (saved here with m, or by the daemon)
 THREAD_GLYPH = "◇"  # only the item's Slack thread is in memory
+PEOPLE_MIN = 8     # cells of people a task row keeps before its tag chips take the rest
 ITEM_PREFIX = "i:"  # Option id of an item row; item ids are arbitrary text
 
 
@@ -306,8 +307,18 @@ class Queue(OptionList):
         people = tasksmod.people_compact(tasksmod.people_of(it))
         badge = task_badge(it)
         room = width - 4 - (cell_len(badge[0]) + 2 if badge else 0)
-        t.append("   " + (vis(fit(people, max(0, room)), visual) or "-"),
-                 Style(color=pal["muted"]))
+        tags = tasksmod.tags_of(it)
+        # The chips are measured first, with the people kept to PEOPLE_MIN
+        # cells (or less when they are shorter); the people get the rest.
+        chips = tasksmod.tags_compact(
+            tags, room - 2 - min(cell_len(people) or 1, PEOPLE_MIN),
+            cell_len) if tags else ""
+        people_room = room - cell_len(chips) - 2 if chips else room
+        shown = vis(fit(people, max(0, people_room)), visual) or "-"
+        t.append("   " + shown, Style(color=pal["muted"]))
+        if chips:      # tags the source has not taken yet are italic
+            t.append("  " + vis(chips, visual), Style(
+                color=pal["accent"], italic=it.tags_syncing))
         if badge:
             t.append("  " + badge[0], Style(color=pal[badge[1]]))
         return t
@@ -549,6 +560,11 @@ def task_detail(item, pal, width, visual, today):
     field("Created", f"{created.isoformat()} ({tasksmod.age_label(created, today)} ago)"
           if created else "-")
     field("People", ", ".join(tasksmod.people_of(item)) or "-")
+    tags = tasksmod.tags_of(item)
+    if tags or item.local_tags is not None:    # no line for a task with none
+        field("Tags", " ".join("#" + t for t in tags) or "-")
+        if item.tags_syncing:
+            out.append(f"{'':<10}(syncing)\n", muted)
     evidence = tasksmod.evidence_of(item)
     out.append(f"{'Evidence':<10}", muted)
     if evidence:

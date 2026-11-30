@@ -28,8 +28,10 @@ from .. import state as daemon_state
 # What `acts:` may list on a command source. `reopen` and `unmute` are not
 # listed on their own: they are sent as the inverse of `close`, `drop` and
 # `mute`. 0.12.0 (tasks) adds `drop` and `due`; the inverse of `due` is `due`
-# with the date it had before (`inverse_args`).
-ACT_SETTINGS = ("close", "snooze", "mute", "waits_on", "relay", "drop", "due")
+# with the date it had before (`inverse_args`). 0.13.7 adds `tag` (add and
+# remove a task's tags); it has no inverse: tag again to undo it.
+ACT_SETTINGS = ("close", "snooze", "mute", "waits_on", "relay", "drop", "due",
+                "tag")
 INVERSE = {"close": "reopen", "mute": "unmute", "drop": "reopen", "due": "due"}
 # The act that undoes a local mark of each kind, for the audit screen.
 OPS_LOG_NAME = "inbox-ops-log.jsonl"
@@ -53,8 +55,10 @@ OK, SHADOW, CONFLICT, PENDING = "ok", "shadow", "conflict", "pending"
 # never be retried.
 LOST = "lost"
 # Acts that are one-off events, not a state: a newer op for the same item does
-# not replace a pending one of these.
-EVENT_ACTS = ("relay",)
+# not replace a pending one of these. A `tag` op is a change (add these, remove
+# those), not a state, so a newer op must not drop an older one that is still
+# waiting for a retry.
+EVENT_ACTS = ("relay", "tag")
 
 
 def new_op_id():
@@ -265,10 +269,37 @@ class PendingOps(_Jsonl):
         with self._locked():
             rows = [r for r in self._read()
                     if r.get("op_id") != entry["op_id"]
-                    and not self._supersedes(entry, r)] + [entry]
+                    and not self._supersedes(entry, r)]
+            if entry.get("action") == "tag":
+                rows = self._net_tags(rows, entry)
+            rows.append(entry)
             kept, expired, over = self._fresh(rows, now)
             self._write(kept)
         return expired, over
+
+    @staticmethod
+    def _net_tags(rows, entry):
+        """A newer `tag` op wins over an older pending one for the same item
+        on the tags they share: a late retry of `+foo` must not bring back a
+        `foo` that a newer `-foo` removed (and the mirror). The older entry
+        loses those tags from its own add / remove lists; one left with
+        neither is dropped. Its op_id is unchanged (the source replays by it)."""
+        args = (entry.get("request") or {}).get("args") or {}
+        new_add, new_remove = set(args.get("add") or ()), set(args.get("remove") or ())
+        out = []
+        for row in rows:
+            old = (row.get("request") or {}).get("args")
+            if (row.get("action") != "tag" or row.get("id") != entry.get("id")
+                    or not isinstance(old, dict)):
+                out.append(row)
+                continue
+            add = [t for t in old.get("add") or () if t not in new_remove]
+            remove = [t for t in old.get("remove") or () if t not in new_add]
+            if not add and not remove:
+                continue
+            row["request"]["args"] = dict(old, add=add, remove=remove)
+            out.append(row)
+        return out
 
     def prune(self, now=None):
         """Drop entries older than a week (and any past the cap). Returns the

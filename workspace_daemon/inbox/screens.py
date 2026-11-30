@@ -923,9 +923,10 @@ HELP = [
         ("D", "todo: asks for the outcome, then closes it"),
         ("s", "due date: tomorrow, next Sunday, +1 week, a date (YYYY-MM-DD) or none"),
         ("x", "drop it, with an optional reason (enter alone drops with none)"),
+        ("#", "tags: type +foo to add, -bar to remove (a bare foo adds), enter sends; the row shows #tag chips and the Detail pane lists them (needs acts: tag)"),
         ("m", "remind me: fills the Detail pane with the source, date, people, original words, last activity and related items (read-only; m or esc closes)"),
         ("tab", "the Detail card (j / k scroll it, esc back)"),
-        ("", "needs acts: [close, drop, due] on the source; without it the keys only say so")]),
+        ("", "needs acts: [close, drop, due, tag] on the source; without it the keys only say so")]),
     ("Start a task (t; task_launcher: in inbox.yaml)", [
         ("t", "modal: name, role 1-9, model m, effort e, goal g, acceptance a; a draft fills only what you have not touched; enter queues it (5 s undo), esc cancels"),
         ("", "the row shows ▶ name · role · state; > goes to its task, and o opens the report when it is done (< the row's own link)"),
@@ -1062,6 +1063,30 @@ class NoteScreen(ModalScreen):
 
     def on_input_submitted(self, e):
         self.dismiss(" ".join(e.value.split()))
+
+
+class TagScreen(NoteScreen):
+    """The tags of a task, asked on `#` (0.13.7): `+foo -bar` (a bare `foo`
+    adds). `check(text)` is `tasks.parse_tag_input`: enter on text that is not
+    a tag change stays open and says why; esc cancels. The hint line shows the
+    tags the task has now. Dismisses with the text, or None."""
+
+    def __init__(self, title, who, shown, check):
+        super().__init__(
+            title, who, 300,
+            placeholder="+foo -bar  (add / remove, enter to send)",
+            hint=f"now: {shown or 'no tags'}  ·  enter send  ·  esc cancel")
+        self.check = check
+
+    def on_input_submitted(self, e):
+        e.prevent_default()           # NoteScreen's handler would dismiss
+        text = " ".join(e.value.split())
+        problem = self.check(text)[2]
+        if problem:
+            self.query_one("#note-hint", Static).update(
+                Text(problem, Style(bold=True)))
+            return
+        self.dismiss(text)
 
 
 class OutcomeScreen(NoteScreen):

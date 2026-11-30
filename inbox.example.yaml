@@ -271,13 +271,14 @@ sources:
   # meta.kind: "task" (plus task_type todo|decision, due, date, people,
   # evidence, source_ids) fills the Tasks view and the Inbox's DUE TODAY
   # section. d closes (a decision asks for its text), D closes with an
-  # outcome, s sets the due date, x drops. Without `acts:` it is read-only.
+  # outcome, s sets the due date, x drops, # adds or removes tags (0.13.7;
+  # the source may send meta.tags: [..]). Without `acts:` it is read-only.
   # See "Tasks" in docs/inbox.md.
   # - name: tasks
   #   type: command
   #   argv: ["python3", "~/bin/my-task-source.py"]
   #   timeout_s: 20
-  #   acts: [close, drop, due]
+  #   acts: [close, drop, due, tag]
 
 # The Feed (view 4) lists every FYI row by routine. Rows older than window_h
 # age out of it (the A key shows them again). Rules are tried in order, the

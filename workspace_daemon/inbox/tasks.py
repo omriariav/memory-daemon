@@ -9,6 +9,7 @@ that holds the title) whose `meta` says what it is:
     due         "YYYY-MM-DD" | null
     date        "YYYY-MM-DD", when the task was created
     people      [names]
+    tags        [str]      (0.13.7; missing or not a list reads as no tags)
     evidence    str | null
     source_ids  [str]
     last_activity  str | null       (0.12.3, read by "Remind me": one line)
@@ -36,6 +37,10 @@ NAME_MAX = 60
 SOURCE_IDS_MAX = 20
 SOURCE_ID_MAX = 120
 EVIDENCE_MAX = 2000
+TAGS_MAX = 20           # tags read from `meta.tags`
+TAG_MAX = 64            # characters of one tag (the source refuses longer)
+TAG_SHOW = 16           # characters of one tag chip on a row
+TAG_OP_MAX = 10         # tags to add, and tags to remove, in one op
 
 # The Tasks view's sections, in order: (key, title).
 OVERDUE, TODAY, WEEK, LATER, DECIDE, NODATE = (
@@ -99,6 +104,95 @@ def people_of(item):
             if name:
                 out.append(name)
     return out
+
+
+def tags_of(item):
+    """The task's tags: `[str]`, at most TAGS_MAX, one clean line each, no
+    duplicates, no leading `#`. Tags set here and not yet in a list refresh
+    (`Item.local_tags`) win over the ones the source sent. Missing, or not a
+    list, is no tags: an old source never has an error here."""
+    local = getattr(item, "local_tags", None)
+    raw = local if local is not None else (
+        item.meta.get("tags") if isinstance(item.meta, dict) else None)
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out = []
+    for tag in raw:
+        if not isinstance(tag, str):
+            continue
+        tag = itm.truncate(itm.clean_line(tag).lstrip("#"), TAG_MAX)
+        if tag and tag not in out:
+            out.append(tag)
+            if len(out) == TAGS_MAX:
+                break
+    return out
+
+
+def tags_compact(tags, room, width=len):
+    """The row's tag chips as one line that fits `room` cells (`width` measures
+    a string): `#foo #bar +2`. A chip is cut to TAG_SHOW characters with a
+    `…`. Chips that do not fit are counted in a `+n`; when not even the first
+    chip fits, just `+n` (all of them) if that fits, else ""."""
+    chips = ["#" + itm.truncate(t, TAG_SHOW) for t in tags]
+    if not chips or room <= 0:
+        return ""
+    shown = []
+    for n, chip in enumerate(chips):
+        more = len(chips) - n - 1
+        tail = f" +{more}" if more else ""
+        if width(" ".join(shown + [chip]) + tail) > room:
+            break
+        shown.append(chip)
+    if not shown:
+        count = f"+{len(chips)}"
+        return count if width(count) <= room else ""
+    rest = len(chips) - len(shown)
+    return " ".join(shown) + (f" +{rest}" if rest else "")
+
+
+# --- a typed tag change (the `#` key) ----------------------------------------
+TAG_FORMS = ("+foo adds, -bar removes, a bare foo adds; lower-case letters, "
+             "digits and -")
+_TAG = re.compile(r"[a-z0-9][a-z0-9-]*\Z")      # the memory CLI's tag rule
+
+
+def parse_tag_input(text):
+    """A typed tag change: `(add, remove, None)`, or `(None, None, reason)`.
+    Words split on spaces; `+foo` (or a bare `foo`, or `#foo`) adds, `-bar`
+    removes; the case is folded. A tag is lower-kebab (`[a-z0-9][a-z0-9-]*`,
+    the memory CLI's rule), at most TAG_MAX characters; at most TAG_OP_MAX to
+    add and TAG_OP_MAX to remove; none in both lists. A repeat counts once."""
+    words = (text if isinstance(text, str) else "").split()
+    if not words:
+        return None, None, f"Nothing to change. Use {TAG_FORMS}"
+    add, remove = [], []
+    for word in words:
+        target = remove if word.startswith("-") else add
+        tag = (word[1:] if word[0] in "+-" else word).lstrip("#").lower()
+        if not tag:
+            return None, None, f"'{itm.truncate(word, 20)}' has no tag in it"
+        if len(tag) > TAG_MAX:
+            return None, None, (f"'{itm.truncate(tag, 20)}' is longer than "
+                                f"{TAG_MAX} characters")
+        if not _TAG.match(tag):
+            return None, None, (f"'{itm.truncate(tag, 20)}' is not a tag. "
+                                f"Use {TAG_FORMS}")
+        if tag not in target:
+            target.append(tag)
+    both = [t for t in add if t in remove]
+    if both:
+        return None, None, f"'{both[0]}' is in both the add and remove lists"
+    if len(add) > TAG_OP_MAX or len(remove) > TAG_OP_MAX:
+        return None, None, (f"At most {TAG_OP_MAX} tags to add and "
+                            f"{TAG_OP_MAX} to remove")
+    return add, remove, None
+
+
+def apply_tags(current, add, remove):
+    """The tags after an op, as the source computes them: the current ones
+    without `remove`, then the new ones of `add` at the end."""
+    kept = [t for t in current if t not in remove]
+    return kept + [t for t in add if t not in kept]
 
 
 def evidence_of(item):

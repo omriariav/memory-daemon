@@ -14,7 +14,9 @@ from . import items as itm_items
 from . import tasks as tasksmod
 from . import views
 
-FOOTER_MAX = 7          # a send, d, s, t, o, enter and ? on a row that has all of them
+# a send, d, s, #, t, o, enter and ?: eight hints, but no row has all of them
+# (`a` is never on a task, `#` only on a task)
+FOOTER_MAX = 7
 
 # The menu's groups, in the order they are listed.
 G_ACT, G_SOURCE, G_FEED, G_OPEN, G_MEMORY, G_CUSTOM = (
@@ -228,10 +230,10 @@ def _closable(app, it):
 
 def verb_hints(app, it):
     """The footer of a selected row: at most FOOTER_MAX hints, in this order:
-    a <label>, d done, s later, t task, o open, enter more, ? help. A task
-    shows `d` and `s` only when its source lists the act (the keys only say so
-    otherwise); `t` shows with a configured task launcher on a row that can
-    start one."""
+    a <label>, d done, s later, # tags, t task, o open, enter more, ? help. A
+    task shows `d`, `s` and `#` only when its source lists the act (the keys
+    only say so otherwise; `#` is a task's only); `t` shows with a configured
+    task launcher on a row that can start one."""
     hints = []
     label = approve_label(app, it)
     if label:
@@ -241,6 +243,8 @@ def verb_hints(app, it):
         hints.append(("d", "done"))
     if not tasksmod.is_task(it) or app._acts_on(it, "due"):
         hints.append(("s", "later"))
+    if tasksmod.is_task(it) and app._acts_on(it, "tag"):
+        hints.append(("#", "tags"))
     if task_ok(app, it):
         hints.append(("t", "task"))
     if can_open(app, it):
@@ -370,6 +374,9 @@ def _task_entries(app, it, add):
                 detail="asks for the outcome, then closes it")
     if acts(it, "due"):
         add(G_ACT, "s", "Due date…", app.action_snooze)
+    if acts(it, "tag"):
+        add(G_ACT, "#", "Tags…", app.action_tag,
+            detail="add or remove: +foo -bar", titles=("Edit tags…",))
     if acts(it, "drop"):
         add(G_ACT, "x", "Drop…", app.action_mute,
             detail="with an optional reason")
