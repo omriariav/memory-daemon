@@ -269,10 +269,37 @@ class PendingOps(_Jsonl):
         with self._locked():
             rows = [r for r in self._read()
                     if r.get("op_id") != entry["op_id"]
-                    and not self._supersedes(entry, r)] + [entry]
+                    and not self._supersedes(entry, r)]
+            if entry.get("action") == "tag":
+                rows = self._net_tags(rows, entry)
+            rows.append(entry)
             kept, expired, over = self._fresh(rows, now)
             self._write(kept)
         return expired, over
+
+    @staticmethod
+    def _net_tags(rows, entry):
+        """A newer `tag` op wins over an older pending one for the same item
+        on the tags they share: a late retry of `+foo` must not bring back a
+        `foo` that a newer `-foo` removed (and the mirror). The older entry
+        loses those tags from its own add / remove lists; one left with
+        neither is dropped. Its op_id is unchanged (the source replays by it)."""
+        args = (entry.get("request") or {}).get("args") or {}
+        new_add, new_remove = set(args.get("add") or ()), set(args.get("remove") or ())
+        out = []
+        for row in rows:
+            old = (row.get("request") or {}).get("args")
+            if (row.get("action") != "tag" or row.get("id") != entry.get("id")
+                    or not isinstance(old, dict)):
+                out.append(row)
+                continue
+            add = [t for t in old.get("add") or () if t not in new_remove]
+            remove = [t for t in old.get("remove") or () if t not in new_add]
+            if not add and not remove:
+                continue
+            row["request"]["args"] = dict(old, add=add, remove=remove)
+            out.append(row)
+        return out
 
     def prune(self, now=None):
         """Drop entries older than a week (and any past the cap). Returns the

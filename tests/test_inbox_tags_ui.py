@@ -27,7 +27,7 @@ HAVE_TEXTUAL = importlib.util.find_spec("textual") is not None
 
 if HAVE_TEXTUAL:
     from workspace_daemon.inbox import sources
-    from workspace_daemon.inbox.actions import LocalActions
+    from workspace_daemon.inbox.actions import ActOutcome, LocalActions
     from workspace_daemon.inbox.app import (ACTS_OFF, TAG_TASK_ONLY,
                                             TASK_CONFLICT_TOAST,
                                             TASK_KEYS_TOAST, InboxApp)
@@ -75,7 +75,9 @@ class ParseTest(unittest.TestCase):
                          "#alpha #beta #gamma #delta")
         self.assertEqual(tasks.tags_compact(tags, 17), "#alpha #beta +2")
         self.assertEqual(tasks.tags_compact(tags, 10), "#alpha +3")
-        self.assertEqual(tasks.tags_compact(tags, 4), "")
+        self.assertEqual(tasks.tags_compact(tags, 4), "+4")   # no chip fits: the count
+        self.assertEqual(tasks.tags_compact(tags, 2), "+4")
+        self.assertEqual(tasks.tags_compact(tags, 1), "")
         self.assertEqual(tasks.tags_compact([], 40), "")
         self.assertEqual(tasks.tags_compact(tags, 0), "")
         cut = tasks.tags_compact(["x" * 40], 40)
@@ -124,6 +126,48 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(problems, [])
         settings._check_acts(["tags"], "acts", problems)
         self.assertIn("unknown act", problems[0])
+
+    def pending_tag(self, pending, op_id, add=(), remove=(), item="task:1",
+                    action="tag"):
+        entry = {"op_id": op_id, "id": item, "action": action,
+                 "queued_at": time.time(),
+                 "request": {"op_id": op_id, "action": action, "id": item,
+                             "args": {"add": list(add),
+                                      "remove": list(remove)}}}
+        pending.add(entry)
+
+    def lists(self, pending):
+        return {r["op_id"]: (r["request"]["args"]["add"],
+                             r["request"]["args"]["remove"])
+                for r in pending.all() if r["action"] == "tag"}
+
+    def test_a_newer_tag_op_trims_an_older_pending_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pending = acts.PendingOps(tmp)
+            self.pending_tag(pending, "o1", add=["foo", "keep"], remove=["old"])
+            self.pending_tag(pending, "o2", add=["old"], remove=["foo"])
+            self.assertEqual(self.lists(pending), {
+                "o1": (["keep"], []), "o2": (["old"], ["foo"])})
+            self.pending_tag(pending, "o3", remove=["keep"])
+            self.assertEqual(set(self.lists(pending)), {"o2", "o3"})  # o1 empty
+            self.assertEqual(pending.all()[0]["op_id"], "o2")         # same ids
+
+    def test_trimming_leaves_other_tasks_and_other_acts_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pending = acts.PendingOps(tmp)
+            self.pending_tag(pending, "o1", add=["foo"], item="task:2")
+            self.pending_tag(pending, "o2", add=["foo"], item="task:3")
+            self.pending_tag(pending, "o3", remove=["foo"], item="task:1")
+            self.assertEqual(set(self.lists(pending)), {"o1", "o2", "o3"})
+            self.assertEqual(self.lists(pending)["o1"], (["foo"], []))
+            row = {"op_id": "o4", "id": "task:1", "action": "due",
+                   "queued_at": time.time(), "request": {"args": {"date": None}}}
+            pending.add(row)
+            self.pending_tag(pending, "o5", add=["foo"], item="task:1")
+            self.assertNotIn("o3", self.lists(pending))   # trimmed to nothing
+            self.assertEqual(self.lists(pending)["o5"], (["foo"], []))
+            self.assertEqual(self.lists(pending)["o1"], (["foo"], []))
+            self.assertIn("o4", {r["op_id"] for r in pending.all()})   # the due
 
     def test_a_pending_tag_op_is_never_replaced_by_a_newer_op(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -403,20 +447,24 @@ class SendTest(Base):
             row = next(i for i in app.all_rows if i.key == "task:1")
             self.assertEqual(row.local_tags, ("q1-plan", "new"))
             today = dt.date(2030, 1, 10)
-            self.assertIn("(not synced yet)",
+            self.assertTrue(row.tags_syncing)
+            self.assertIn("(syncing)",
                           task_detail(row, app.pal, 60, False, today).plain)
             app.poll(manual=True)                # the old list arrives first
             self.assertTrue(await wait_for(pilot, lambda: not app.polling))
             self.assertIn("#new", row_text(app, "task:1"))
             self.assertTrue(await wait_for(pilot, lambda: not app.running))
+            row = next(i for i in app.all_rows if i.key == "task:1")
+            self.assertFalse(row.tags_syncing)   # taken: the note is gone
+            self.assertNotIn("(syncing)", task_detail(
+                row, app.pal, 60, False, today).plain)
             app.poll(manual=True)                # a list after the ok
             self.assertTrue(await wait_for(
                 pilot, lambda: not app.polling and app._tag_marks == {}))
             self.assertIn("#q1-plan #new", row_text(app, "task:1"))
             row = next(i for i in app.all_rows if i.key == "task:1")
             self.assertIsNone(row.local_tags)
-            self.assertNotIn("not synced", task_detail(
-                row, app.pal, 60, False, today).plain)
+            self.assertFalse(row.tags_syncing)
 
     async def test_removing_every_tag_shows_none(self):
         app = self.app()
@@ -542,6 +590,67 @@ class SendTest(Base):
                     pilot, lambda: app.act_pending == 0 and not app.polling
                     and app._tag_marks == {}))
             self.assertEqual(self.tags_of_source(), ["ops", "q1-plan", "foo"])
+
+    async def test_a_late_retry_cannot_bring_back_a_tag_a_newer_op_removed(self):
+        self.src.configure("fail")
+        app = self.app()
+        async with self.session(app) as pilot:
+            await settle(pilot, app)
+            await self.tag(pilot, app, "+foo")                # op1: kept
+            self.assertTrue(await wait_for(pilot, lambda: app.act_pending == 1))
+            self.src.configure("ok")
+            await go(pilot, app, "task:1")
+            await self.tag(pilot, app, "-foo")                # op2: ok
+            self.assertTrue(await wait_for(pilot, lambda: any(
+                r["action"] == "tag" and r["args"]["remove"] == ["foo"]
+                for r in self.src.requests())))
+            self.assertTrue(await wait_for(pilot, lambda: not app.running))
+            sent = len(self.src.requests())
+            with mock.patch.object(acts, "RETRY_EVERY_S", 0):
+                app.poll(manual=True)
+                self.assertTrue(await wait_for(
+                    pilot, lambda: app.act_pending == 0 and not app.polling))
+            self.assertEqual(len(self.src.requests()), sent)   # op1 is gone
+            self.assertEqual(self.tags_of_source(), ["ops", "q1-plan"])
+
+    async def test_the_mirror_case_a_late_remove_cannot_drop_a_tag_added_since(self):
+        self.src.configure("fail")
+        app = self.app()
+        async with self.session(app) as pilot:
+            await settle(pilot, app)
+            await self.tag(pilot, app, "-ops")                # op1: kept
+            self.assertTrue(await wait_for(pilot, lambda: app.act_pending == 1))
+            self.src.configure("ok")
+            await go(pilot, app, "task:1")
+            await self.tag(pilot, app, "+ops +new")           # op2: ok
+            self.assertTrue(await wait_for(pilot, lambda: not app.running
+                                           and len(self.src.requests()) == 2))
+            with mock.patch.object(acts, "RETRY_EVERY_S", 0):
+                app.poll(manual=True)
+                self.assertTrue(await wait_for(
+                    pilot, lambda: app.act_pending == 0 and not app.polling))
+            self.assertEqual(len(self.src.requests()), 2)
+            self.assertEqual(self.tags_of_source(), ["ops", "q1-plan", "new"])
+
+    async def test_a_retry_of_an_older_op_does_not_settle_a_newer_mark(self):
+        app = self.app()
+        async with self.session(app) as pilot:
+            await settle(pilot, app)
+            row = next(i for i in app.all_rows if i.key == "task:1")
+            newer = object()
+            app._set_tag_mark(row, ["x"], newer)
+            app._tag_marks["task:1"]["op_id"] = "B"
+            ok = ActOutcome(acts.OK, "ok", "A", 0, False)
+            conflict = ActOutcome(acts.CONFLICT, "no", "A", 0, False)
+            older = {"id": "task:1", "action": "tag", "op_id": "A"}
+            app._tag_retried(older, ok)
+            app._tag_retried(older, conflict)
+            mark = app._tag_marks["task:1"]
+            self.assertIsNone(mark["settled_at"])             # still waiting
+            app._tag_retried({**older, "op_id": "B"}, ok)
+            self.assertIsNotNone(app._tag_marks["task:1"]["settled_at"])
+            app._tag_retried({**older, "op_id": "B"}, conflict)
+            self.assertEqual(app._tag_marks, {})
 
     async def test_a_pending_tag_survives_a_later_due_move(self):
         self.src.configure("fail")

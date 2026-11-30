@@ -14,7 +14,9 @@ from . import items as itm_items
 from . import tasks as tasksmod
 from . import views
 
-FOOTER_MAX = 7          # a send, d, s, t, o, enter and ? on a row that has all of them
+# a send, d, s, #, t, o, enter and ?: eight hints, but no row has all of them
+# (`a` is never on a task, `#` only on a task)
+FOOTER_MAX = 7
 
 # The menu's groups, in the order they are listed.
 G_ACT, G_SOURCE, G_FEED, G_OPEN, G_MEMORY, G_CUSTOM = (

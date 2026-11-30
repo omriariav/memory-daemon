@@ -32,8 +32,9 @@ list `tag` behaves exactly as before.
   input stays open and says why on anything else. It sends `tag` with
   `{"add": [...], "remove": [...]}` after the 5 s undo window, like `due`.
 - **A local pending mark.** The row shows the new tags at once, in italics, and
-  the Detail pane says `(not synced yet)`, until the source's list was fetched
-  after it took the op. A conflict or a failure takes them back; an op kept
+  the Detail pane says `(syncing)` under them, until the source took the op
+  (the italics and the note go then; the tags stay until a list fetched after
+  it replaces them). A conflict or a lost op takes them back; a failure kept
   for a retry keeps them until it settles.
 
 ### Changed

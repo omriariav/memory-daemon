@@ -131,8 +131,8 @@ def tags_of(item):
 def tags_compact(tags, room, width=len):
     """The row's tag chips as one line that fits `room` cells (`width` measures
     a string): `#foo #bar +2`. A chip is cut to TAG_SHOW characters with a
-    `…`. Chips that do not fit are counted in a `+n`; "" when not even the
-    first chip fits."""
+    `…`. Chips that do not fit are counted in a `+n`; when not even the first
+    chip fits, just `+n` (all of them) if that fits, else ""."""
     chips = ["#" + itm.truncate(t, TAG_SHOW) for t in tags]
     if not chips or room <= 0:
         return ""
@@ -144,7 +144,8 @@ def tags_compact(tags, room, width=len):
             break
         shown.append(chip)
     if not shown:
-        return ""
+        count = f"+{len(chips)}"
+        return count if width(count) <= room else ""
     rest = len(chips) - len(shown)
     return " ".join(shown) + (f" +{rest}" if rest else "")
 

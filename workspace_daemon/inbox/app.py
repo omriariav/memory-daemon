@@ -723,7 +723,9 @@ class InboxApp(App):
             i.task = self.task_cards.get(i.key)
             i.away = away_text(i.meta, today)
             i.local_due = self._due_marks.get(i.key, {}).get("due")
-            i.local_tags = self._tag_marks.get(i.key, {}).get("tags")
+            mark = self._tag_marks.get(i.key, {})
+            i.local_tags = mark.get("tags")
+            i.tags_syncing = bool(mark) and mark.get("settled_at") is None
             # One mark for "this is in memory": saved here with `m`, or
             # saved by the daemon (meta.memory_id).
             i.saved = self.store.is_saved(i.key) or bool(i.memory_id)
@@ -1921,22 +1923,31 @@ class InboxApp(App):
         entry = self._tag_marks.get(p.item.key)
         if entry is None or entry.get("op") is not p:
             return
+        entry["op_id"] = res.op_id or None   # a retry says which op it is
         if (not res.ok or res.sync in (actsmod.CONFLICT, actsmod.LOST)):
             self._clear_tag_mark(p.item.key, redraw=False)
         elif res.sync != actsmod.PENDING:
             entry["settled_at"] = time.time()
+            self.refilter(redraw=False)       # the "(syncing)" note goes
+            self.redraw(keep=self.current_key)
 
     def _tag_retried(self, entry, out):
         """A pending tag op was retried: an ok stamps its mark, a conflict
-        takes the shown tags back."""
+        takes the shown tags back. Only the mark of that very op: a retry of
+        an older op says nothing about the tags a newer op put on the row."""
         key = entry.get("id")
         mark = self._tag_marks.get(key)
         if mark is None or entry.get("action") != "tag":
+            return
+        if (mark.get("op") is not None
+                and mark.get("op_id") != entry.get("op_id")):
             return
         if out.status == actsmod.CONFLICT:
             self._tag_marks.pop(key, None)
         elif out.status in (actsmod.OK, actsmod.SHADOW):
             mark["settled_at"] = time.time()
+            self.refilter(redraw=False)
+            self.redraw(keep=self.current_key)
 
     def _list_fresh(self, mark, since):
         """True when the list the mark's source answers with was fetched after

@@ -49,7 +49,7 @@ class WordTextArea(TextArea):
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SAVED_GLYPH = "◆"  # an item in memory (saved here with m, or by the daemon)
 THREAD_GLYPH = "◇"  # only the item's Slack thread is in memory
-TAGS_ROOM = 20     # cells a task row keeps for its tag chips (second line)
+PEOPLE_MIN = 8     # cells of people a task row keeps before its tag chips take the rest
 ITEM_PREFIX = "i:"  # Option id of an item row; item ids are arbitrary text
 
 
@@ -308,16 +308,17 @@ class Queue(OptionList):
         badge = task_badge(it)
         room = width - 4 - (cell_len(badge[0]) + 2 if badge else 0)
         tags = tasksmod.tags_of(it)
-        # With tags the people keep at most what is left after TAGS_ROOM
-        # cells (their first names rarely need more), so the chips show.
-        people_room = max(8, room - TAGS_ROOM) if tags else room
+        # The chips are measured first, with the people kept to PEOPLE_MIN
+        # cells (or less when they are shorter); the people get the rest.
+        chips = tasksmod.tags_compact(
+            tags, room - 2 - min(cell_len(people) or 1, PEOPLE_MIN),
+            cell_len) if tags else ""
+        people_room = room - cell_len(chips) - 2 if chips else room
         shown = vis(fit(people, max(0, people_room)), visual) or "-"
         t.append("   " + shown, Style(color=pal["muted"]))
-        chips = tasksmod.tags_compact(
-            tags, room - cell_len(shown) - 2, cell_len) if tags else ""
-        if chips:      # a tag set here and not yet synced is italic
+        if chips:      # tags the source has not taken yet are italic
             t.append("  " + vis(chips, visual), Style(
-                color=pal["accent"], italic=it.local_tags is not None))
+                color=pal["accent"], italic=it.tags_syncing))
         if badge:
             t.append("  " + badge[0], Style(color=pal[badge[1]]))
         return t
@@ -562,8 +563,8 @@ def task_detail(item, pal, width, visual, today):
     tags = tasksmod.tags_of(item)
     if tags or item.local_tags is not None:    # no line for a task with none
         field("Tags", " ".join("#" + t for t in tags) or "-")
-        if item.local_tags is not None:
-            out.append(f"{'':<10}(not synced yet)\n", muted)
+        if item.tags_syncing:
+            out.append(f"{'':<10}(syncing)\n", muted)
     evidence = tasksmod.evidence_of(item)
     out.append(f"{'Evidence':<10}", muted)
     if evidence:

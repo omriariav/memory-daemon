@@ -1951,13 +1951,19 @@ before today.
 letters, digits and `-`, starting with a letter or digit (the memory store's
 tag rule), at most 64 characters; at most 10 to add and 10 to remove in one
 change, and no tag in both lists. A repeated word counts once. The row shows
-the new tags at once, in italics, and the detail pane adds `(not synced yet)` under them;
-both stay until the source's list was fetched after it took the op (like a due
-date), and a conflict or a failure takes them back. The source applies the op
+the new tags at once, in italics, and the detail pane adds `(syncing)` under
+them until the source took the op; the tags stay until the source's list was
+fetched after it took the op (like a due date). A conflict or a lost op takes
+them back; a failure kept for a retry keeps them until it settles. The source
+applies the op
 as: the current tags without `remove`, then `add` at the end (a tag that is
 already there stays where it is; removing one that is not there is not an
 error). `tag` is a change, not a state, so a `tag` op that waits for a retry is
-never replaced by a newer op on the same task. It has no inverse in the ops log.
+never replaced by a newer op on the same task. It is trimmed instead: the
+tags a newer `tag` op on the same task adds or removes are taken out of the
+older pending op's lists (and the op is dropped when nothing is left), so a
+late retry cannot bring back a tag you removed since. It has no inverse in the
+ops log.
 The key is `#` because the letters are taken; the footer shows `# tags` and the
 row menu `Tags…` only on a task whose source lists `tag`.
 
