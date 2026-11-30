@@ -2179,6 +2179,71 @@ def _validate_gmail_mcp(prefix, source):
             problems.append(
                 f"{prefix}.{key} is not supported by gmail_mcp"
             )
+    problems.extend(_validate_gmail_mcp_post_capture(prefix, source))
+    return problems
+
+
+def _tool_server(value):
+    """`<server>` of `mcp__<server>__<tool>`, or None."""
+    match = _MCP_TOOL.match(value) if isinstance(value, str) else None
+    if not match:
+        return None
+    return value[len("mcp__"):-(len(match.group(1)) + 2)]
+
+
+def _validate_gmail_mcp_post_capture(prefix, source):
+    """`post_capture`: opt-in mailbox writes after a confirmed capture.
+
+    Each action needs its own write tool, named exactly, on the same connector
+    server as `fetch_tool`; a write tool key without its action is refused,
+    so no write tool can be configured that nothing asked for.
+    """
+    from . import gmail_mcp
+    problems = []
+    actions = []
+    if "post_capture" in source:
+        value = source["post_capture"]
+        if not isinstance(value, list) or not value:
+            problems.append(
+                f"{prefix}.post_capture must be a non-empty list of "
+                f"{', '.join(gmail_mcp.POST_CAPTURE_ACTIONS)}")
+        else:
+            seen = set()
+            for action in value:
+                if action not in gmail_mcp.POST_CAPTURE_ACTIONS:
+                    problems.append(
+                        f"{prefix}.post_capture: unknown action {action!r} "
+                        f"(valid: {', '.join(gmail_mcp.POST_CAPTURE_ACTIONS)})")
+                elif action in seen:
+                    problems.append(
+                        f"{prefix}.post_capture lists {action!r} twice")
+                else:
+                    seen.add(action)
+                    actions.append(action)
+    server = _tool_server(source.get("fetch_tool"))
+    for action, (key, name) in gmail_mcp.POST_CAPTURE_TOOLS.items():
+        if action in actions:
+            value = source.get(key)
+            match = _MCP_TOOL.match(value) if isinstance(value, str) else None
+            if not match or match.group(1) != name:
+                problems.append(
+                    f"{prefix}.post_capture {action} requires {key}: the "
+                    f"exact MCP tool mcp__<server>__{name}")
+            elif server is None or _tool_server(value) != server:
+                problems.append(
+                    f"{prefix}.{key} must be on the same connector server "
+                    "as fetch_tool")
+        elif key in source:
+            problems.append(
+                f"{prefix}.{key} is set but post_capture does not list "
+                f"{action}")
+    if "post_capture_followups" in source:
+        if not isinstance(source["post_capture_followups"], bool):
+            problems.append(
+                f"{prefix}.post_capture_followups must be true or false")
+        elif not actions:
+            problems.append(
+                f"{prefix}.post_capture_followups requires post_capture")
     return problems
 
 

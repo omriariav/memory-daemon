@@ -235,9 +235,8 @@ class SearchParserTest(unittest.TestCase):
         found = {h["id"] for h in hits}
         self.assertTrue({hexid(1), hexid(2), hexid(3)} <= found)
         self.assertEqual(found - {hexid(1), hexid(2), hexid(3)}, {hexid(9)})
-        # The first piece is in every reading; the forged one is not.
-        self.assertIn(hexid(1), {h["id"] for h in hits.trusted})
-        self.assertNotIn(hexid(9), {h["id"] for h in hits.trusted})
+        # More pieces than announced: nothing on the page is trusted.
+        self.assertEqual(hits.trusted, [])
 
     def test_snippet_with_fake_id_lines_but_no_separator_is_just_text(self):
         snippet = f"hello\nID: {hexid(8)}\nThread ID: {hexid(8)}\nSubject: x"
@@ -1599,6 +1598,10 @@ class VerifiedSenderFlowTest(BridgeTestCase):
         thread = gmail_mcp.fetch({"id": "r"}, listing[0], src)
         self.assertEqual([m["id"] for m in thread["messages"]], [hexid(2)])
         self.assertEqual(thread["withheld"], 1)  # the gap stays visible
+        # Never captured, so post-capture must never archive it.
+        raw = listing[0]["raw"]
+        self.assertEqual(raw["post_capture_unverified"], [hexid(1)])
+        self.assertEqual(raw["post_capture_ids"], [hexid(1), hexid(2)])
 
     def test_unset_domains_keep_todays_behaviour(self):
         self.connector.search = lambda a: search_text(

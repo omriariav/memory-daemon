@@ -3395,9 +3395,10 @@ source:
 Items have the shape of the `gmail` source (`source_kind: gmail`,
 `gmail_thread_id`, `email_*` frontmatter), so the memory id is
 `gmail:<thread id>` and routing, handlers and analysis work unchanged.
-Actions (`apply_label`, `archive`, `mark_read`) are not supported: validation
-rejects `actions` on a `gmail_mcp` source or routine. Labels are not exposed by
-the connector, so `gmail_labels` is empty.
+The routine `actions:` list (`apply_label`, `archive`, `mark_read`) is not
+supported: validation rejects `actions` on a `gmail_mcp` source or routine. The
+only mailbox writes are the opt-in `post_capture` step below. Labels are not
+exposed by the connector, so `gmail_labels` is empty.
 
 Optional keys (defaults): `model` (haiku), `max_threads_per_run` (15),
 `max_messages_per_thread` (8), `max_message_chars` (6000), `max_search_pages`
@@ -3552,14 +3553,100 @@ estimates the planned message-read sessions and cost like `slack_mcp`.
 
 Security: validation accepts only the exact read-only tools whose last segment
 is `search` / `fetch_message`, without send, draft, label, archive, mark,
-delete, trash, create, update or modify in them; each session allowlists a
-single read tool, so email text never shares a session with a write tool. Email
+delete, trash, create, update or modify in them; each read session allowlists a
+single read tool, so email text never shares a session with a write tool (the
+opt-in post-capture write session, below, carries no email text). Email
 text is untrusted data: prompts never contain it, Python accepts a result only
 when its tool input equals a planned call (unplanned calls are dropped, a
 missing one is re-issued once), and a snippet that imitates further result
 blocks cannot remove a real hit (every reading of the page is parsed and the
 hits unioned). Errors and logs carry counts only, never tool inputs or message
 text, and the runner's item titles are `Gmail thread <id>`.
+
+**Post-capture: archive and unstar (opt-in).** This grants the bridge
+**write** tools for the owner's mailbox. It is off unless `post_capture` is
+set; without it no write tool can be configured and no write session is ever
+started. It suits a `saved_request` query such as `label:save-to-memory`: once
+a labeled thread is in memory it leaves the inbox and loses its star, and it
+keeps the label.
+
+```yaml
+source:
+  kind: gmail_mcp
+  # ...
+  post_capture: [archive, unstar]                          # either or both
+  archive_tool: mcp__claude_ai_Example_Gmail__archive_messages  # for archive
+  label_tool: mcp__claude_ai_Example_Gmail__remove_labels       # for unstar
+  post_capture_followups: false     # default; see "Later replies" below
+```
+
+- Validation: `post_capture` is a non-empty list of `archive` and `unstar`, no
+  duplicates. `archive` needs `archive_tool` (exactly
+  `mcp__<server>__archive_messages`), `unstar` needs `label_tool` (exactly
+  `mcp__<server>__remove_labels`), both on the same server as `fetch_tool`. A
+  tool key whose action is not listed is rejected. `post_capture_followups`
+  is true or false and needs `post_capture`.
+- When: only for a thread whose memory outcome in this run is `created`,
+  `updated`, `unchanged` or `verified`. Never after a memory error or hold,
+  `duplicate_skipped`, `skipped_not_worthy`, `skipped_extract_failed`, a
+  trivial skip, an unreadable or unverified thread, or a dry run.
+- Later replies: by default only a thread's **first** capture is archived (the
+  memory was created, or no earlier version of the thread was captured). A
+  reply that arrives later in a thread that still carries the label is
+  captured as an update but **stays in the inbox**, so you see it.
+  `post_capture_followups: true` also archives and unstars after those later
+  captures; then new replies to a labeled thread can leave the inbox before
+  you read them.
+- Which messages: the message ids listed for the thread in this run (read or
+  not), taken only from search pages that hold exactly the announced number
+  of result blocks, each well formed. Ids never come from model output and
+  must be 16 hex characters. A snippet can imitate a search result (and a
+  second message can break a real block to hide that), so a thread with any
+  listed id from another kind of page, or a listed id that reads back from
+  another thread, is not written at all (a `WARN` names the thread); it is
+  still captured.
+  Messages rejected at fetch (unverified sender, unparseable) and messages
+  withheld at listing are not touched, and neither are older messages of the
+  thread outside the listing window; Gmail keeps a thread in the inbox while
+  any of its messages is still there.
+- How: the thread is first marked `post_capture_pending` in the ledger, with
+  the write tools it is meant for. At the end of the routine up to 4 separate
+  bridge sessions per source write the pending threads (this run's captures
+  and earlier failures), at most 50 message ids per call; a bigger thread gets
+  sessions of its own, and threads that do not fit wait for the next run. A
+  thread with more than 200 ids (more than one run can write) is given up at
+  once with a `WARN` (`too_large`): archive it by hand. A
+  session's allowlist is exactly the configured write tools, each pinned to
+  its full argument set (no other argument allowed), at most one call each,
+  never retried in the same run. Its fixed prompt holds only the tool names
+  and the ids, never mail text, so mail text and write tools never share a
+  session. `archive` calls the connector's archive tool; `unstar` removes the
+  `STARRED` label with its remove-labels tool. A pending entry whose recorded
+  tools no longer match the source's is left alone with a `WARN`.
+- Confirmation: an action counts as done only when the tool returns a
+  non-error result for the exact pinned call with an explicit positive signal:
+  a JSON object with `success`/`ok` true, a success `status` or a list of done
+  ids at the top, and nothing doubtful at any depth (an error key, a failure
+  or error key with a non-zero value, a `count`/`*_count` other than the
+  number of ids, a non-success `status`, a string with a failure word, another
+  number or an unrequested id); or text that reads as success, has no failure
+  or negation words, states exactly one number (the number of ids) and names
+  either no message id or exactly the requested ones. Anything unclear stays
+  pending.
+- Failures never fail the capture or the run. A failed call shared by several
+  threads charges none of them; each is retried alone on the next run. A
+  thread that fails alone 3 times is dropped with a `WARN`
+  (`post_capture_failed` in the ledger). A guard stop (pause, budget), a
+  machine sleep, or a session where no write tool answered or was refused
+  (other refused calls, such as a tool search, do not count) counts no
+  attempt. An entry still pending after 14 days expires with a
+  `WARN`. Archiving and unstarring are idempotent, so a repeat is harmless.
+- A thread captured before `post_capture` was turned on is not touched: archive
+  it by hand once.
+- `--dry-run` logs what would be archived and unstarred (thread ids and message
+  counts) and starts nothing. Each run logs one line,
+  `post_capture archive=N unstar=N pending=N failed=N` (threads); subjects and
+  bodies are never logged.
 
 ### Slack channel discovery
 
