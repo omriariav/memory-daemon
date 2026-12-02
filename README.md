@@ -2543,7 +2543,12 @@ re-capture of an entry does; earlier text is not kept. When the chain ends in
 an entry logged some other way (a hand-logged follower), the capture is created
 under the candidate's versioned id, following that leaf (or the deepest entry
 dated no later than the capture, since the store refuses a newer `--follows`
-target). The ledger row's `memory_thread_source_id` stays the chat-day id. If
+target). The walk is cheap: one store scan finds the anchored todos (the plain
+and the `:auto` id together), one finds their followers and each further level
+costs one more; an entry dated after the capture counts as a follower but is
+not walked past (and is never refreshed); and a chain deeper than 10 levels
+creates a versioned entry following the deepest entry seen, with a log line.
+The ledger row's `memory_thread_source_id` stays the chat-day id. If
 the store refuses the outcome add as well, the candidate is parked (see
 `memory.max_error_attempts`) instead of retrying forever.
 

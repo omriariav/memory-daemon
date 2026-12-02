@@ -499,48 +499,66 @@ def _head_and_tail(output, limit=300):
     return f"{text[:limit]} … {text[-limit:]}"
 
 
-def _store_entries(store, needles=()):
+def _store_entries(store, needles=(), cache=None):
     """Yield (frontmatter, body) for every entry file in the default store and
     every graph store. Files without a readable frontmatter mapping are skipped.
     With `needles`, a file whose raw text contains none of them is skipped
     before YAML parsing (callers match the exact value afterwards, so the
     result is the same, only cheaper).
+    With a `cache` dict (one per capture, before its own write), the file
+    list, each file's text and each parsed entry are read at most once across
+    the calls that share it.
     Raises OSError, UnicodeError or yaml.YAMLError on an unreadable file."""
-    root = Path(store)
-    entry_roots = [root / "memory" / "entries"]
-    graphs = root / "memory-graphs"
-    if graphs.is_dir():
-        entry_roots.extend(
-            path / "entries"
-            for path in graphs.iterdir()
-            if path.is_dir()
-        )
-    paths = [
-        path
-        for entry_root in entry_roots
-        if entry_root.is_dir()
-        for path in entry_root.rglob("*.md")
-        if path.is_file()
-    ]
+    paths = cache.get("paths") if cache is not None else None
+    if paths is None:
+        root = Path(store)
+        entry_roots = [root / "memory" / "entries"]
+        graphs = root / "memory-graphs"
+        if graphs.is_dir():
+            entry_roots.extend(
+                path / "entries"
+                for path in graphs.iterdir()
+                if path.is_dir()
+            )
+        paths = [
+            path
+            for entry_root in entry_roots
+            if entry_root.is_dir()
+            for path in entry_root.rglob("*.md")
+            if path.is_file()
+        ]
+        if cache is not None:
+            cache["paths"] = paths
+    texts = cache.setdefault("raw", {}) if cache is not None else {}
+    parsed = cache.setdefault("parsed", {}) if cache is not None else {}
     for path in paths:
         try:
-            raw = path.read_text(encoding="utf-8")
+            raw = texts.get(path)
+            if raw is None:
+                raw = path.read_text(encoding="utf-8")
+                if cache is not None:
+                    texts[path] = raw
             # Matches the raw text, so a source id that YAML writes escaped
             # would be missed; accepted for slack, gmail and gdrive ids.
             if needles and not any(needle in raw for needle in needles):
                 continue
-            if not raw.startswith("---"):
-                continue
-            parts = raw.split("---", 2)
-            if len(parts) != 3:
-                continue
-            frontmatter = yaml.safe_load(parts[1]) or {}
+            if path in parsed:
+                entry = parsed[path]
+            else:
+                entry = None
+                if raw.startswith("---"):
+                    parts = raw.split("---", 2)
+                    if len(parts) == 3:
+                        frontmatter = yaml.safe_load(parts[1]) or {}
+                        if isinstance(frontmatter, dict):
+                            entry = (frontmatter, parts[2])
+                if cache is not None:
+                    parsed[path] = entry
         except (OSError, UnicodeError, yaml.YAMLError) as exc:
             exc.store_path = str(path)  # for a diagnostic; same exception
             raise
-        if not isinstance(frontmatter, dict):
-            continue
-        yield frontmatter, parts[2]
+        if entry is not None:
+            yield entry
 
 
 def _carries_source_id(frontmatter, source_id):
@@ -575,7 +593,7 @@ def entries_with_source_ids(store, source_ids, prefix=False):
     return found
 
 
-def _followed_ids(store, entry_ids):
+def _followed_ids(store, entry_ids, cache=None):
     """The subset of `entry_ids` that some entry lists in its `follows`.
 
     The CLI's chain index calls an open todo / pending decision resolved once
@@ -584,7 +602,7 @@ def _followed_ids(store, entry_ids):
     """
     wanted = set(entry_ids)
     followed = set()
-    for frontmatter, _ in _store_entries(store, needles=wanted):
+    for frontmatter, _ in _store_entries(store, needles=wanted, cache=cache):
         follows = frontmatter.get("follows") or []
         if isinstance(follows, list):
             followed.update(wanted.intersection(
@@ -592,7 +610,7 @@ def _followed_ids(store, entry_ids):
     return followed
 
 
-def capture_guard(store, source_id, etype, rid=None):
+def capture_guard(store, source_id, etype, rid=None, cache=None):
     """Decide whether a capture of `etype` must use the derived `:auto` id.
 
     Returns (use_auto, hand_logged_ids). The guard keys on AUTO_TAG: daemon
@@ -624,7 +642,8 @@ def capture_guard(store, source_id, etype, rid=None):
     plain = []
     sticky = False
     try:
-        for frontmatter, _ in _store_entries(store, needles=(source_id,)):
+        for frontmatter, _ in _store_entries(
+                store, needles=(source_id,), cache=cache):
             tags = frontmatter.get("tags")
             tagged = isinstance(tags, list) and AUTO_TAG in tags
             if _carries_source_id(frontmatter, auto_id):
@@ -637,7 +656,8 @@ def capture_guard(store, source_id, etype, rid=None):
             entry_id for entry_id, kind, _ in plain
             if kind in OPEN_ITEM_TYPES
         ]
-        open_ids = (set(candidates) - _followed_ids(store, candidates)
+        open_ids = (set(candidates) - _followed_ids(
+                        store, candidates, cache=cache)
                     if candidates else set())
     except (OSError, UnicodeError, yaml.YAMLError, TypeError):
         log(f"routine={rid} memory WARN: could not read the store to check "
@@ -2429,7 +2449,11 @@ def capture(routine, item, summary, dry_run=False):
             "memory_duplicate_of": model_duplicate,
         }
 
-    use_auto, hand_logged = capture_guard(store, source_id, etype, rid)
+    # One cache for the store reads that precede this capture's own write: a
+    # file is read and parsed once however many of them look at it.
+    scan_cache = {}
+    use_auto, hand_logged = capture_guard(
+        store, source_id, etype, rid, cache=scan_cache)
     original_source_id = None
     if use_auto:
         # A hand-written entry the CLI would overwrite carries this source id
@@ -2458,7 +2482,8 @@ def capture(routine, item, summary, dry_run=False):
     routed = (
         None if active_chat_followup
         else _route_to_outcome(
-            store, item, original_source_id or source_id, rid))
+            store, item, original_source_id or source_id, rid,
+            cache=scan_cache))
     if routed:
         original_source_id = original_source_id or source_id
         source_id, routed_follow, creates = routed
@@ -2935,7 +2960,11 @@ def _outcome_entry_id(args, outcome_source_id):
     return "-".join(part for part in (date, slug, digest) if part)
 
 
-def _resolved_chat_day(store, source_id, rid=None):
+# The follows chain below a settled todo is walked at most this many levels.
+MAX_CHAIN_DEPTH = 10
+
+
+def _resolved_chat_day(store, source_id, rid=None, item_date="", cache=None):
     """The settled chain under a chat-day id, or None.
 
     A chat-day id (or its derived `:auto` id) can anchor a todo / pending
@@ -2953,73 +2982,123 @@ def _resolved_chat_day(store, source_id, rid=None):
     the own source id of the newest leaf that carries one (None when the
     chain ends in an entry logged some other way); `leaf` is the newest leaf.
     "Newest" is by `updated`, then `date`; the id only breaks a full tie.
+
+    Cost: ONE scan finds the anchored todos (the plain and the `:auto` id
+    together), one more finds their followers, and each further level of the
+    chain costs one scan. An entry dated after `item_date` is recorded as a
+    follower (so the entry it follows is not a leaf) but not walked past, and
+    is never a leaf itself: its own followers are unknown. A chain deeper than
+    MAX_CHAIN_DEPTH fails open: no leaf (`truncated`), so the caller creates a
+    versioned entry following the deepest entry seen.
     """
-    for anchor in (source_id, auto_source_id_for(source_id)):
-        derived = auto_source_id_for(anchor)
-        try:
-            todos = {}
-            for frontmatter, _ in _store_entries(store, needles=(anchor,)):
-                entry_id = frontmatter.get("id")
-                ids = frontmatter.get("source_ids") or []
-                if (frontmatter.get("type") in OPEN_ITEM_TYPES
-                        and isinstance(entry_id, str)
-                        and isinstance(ids, list) and anchor in ids):
-                    todos[entry_id] = frontmatter
-            resolved = _followed_ids(store, list(todos)) if todos else set()
-            if not resolved:
-                continue
-            todo = max(resolved, key=lambda value: _recency(todos[value]))
-            chain = {}
-            depth = {todo: 0}
-            frontier = [todo]
-            while frontier:  # breadth first, one store scan per level
-                reached = []
-                for frontmatter, _ in _store_entries(
-                        store, needles=tuple(frontier)):
-                    entry_id = frontmatter.get("id")
-                    follows = frontmatter.get("follows") or []
-                    if (isinstance(entry_id, str) and entry_id != todo
-                            and entry_id not in chain
-                            and isinstance(follows, list)
-                            and set(follows).intersection(frontier)):
-                        chain[entry_id] = frontmatter
-                        depth[entry_id] = depth[next(iter(
-                            set(follows).intersection(frontier)))] + 1
-                        reached.append(entry_id)
-                frontier = reached
-        except (OSError, UnicodeError, yaml.YAMLError, TypeError):
-            log(f"routine={rid} memory WARN: could not read the store to "
-                f"check whether {anchor} anchors a settled todo")
+    anchors = (source_id, auto_source_id_for(source_id))
+    item_date = str(item_date or "")[:10]
+
+    def after_item(frontmatter):
+        return bool(item_date) and str(
+            frontmatter.get("date") or "")[:10] > item_date
+
+    try:
+        todos = {anchor: {} for anchor in anchors}
+        for frontmatter, _ in _store_entries(
+                store, needles=anchors, cache=cache):
+            entry_id = frontmatter.get("id")
+            ids = frontmatter.get("source_ids") or []
+            if (frontmatter.get("type") in OPEN_ITEM_TYPES
+                    and isinstance(entry_id, str) and isinstance(ids, list)):
+                for anchor in anchors:
+                    if anchor in ids:
+                        todos[anchor][entry_id] = frontmatter
+        every_todo = {i for found in todos.values() for i in found}
+        if not every_todo:
             return None
-        ids_in_chain = set(chain) | {todo}
-        followed = set()
-        for frontmatter in chain.values():
-            followed.update(
-                value for value in frontmatter.get("follows") or []
-                if value in ids_in_chain)
+        followers = [  # level 1 of every anchored todo, in one scan
+            frontmatter for frontmatter, _ in _store_entries(
+                store, needles=tuple(every_todo), cache=cache)
+            if isinstance(frontmatter.get("follows"), list)
+            and every_todo.intersection(frontmatter["follows"])]
+        followed_todos = {
+            value for frontmatter in followers
+            for value in frontmatter["follows"] if value in every_todo}
+        anchor = next((a for a in anchors if followed_todos & set(todos[a])),
+                      None)
+        if anchor is None:
+            return None
+        derived = auto_source_id_for(anchor)
+        todos = todos[anchor]
+        todo = max(followed_todos & set(todos),
+                   key=lambda value: _recency(todos[value]))
+        chain = {}
+        depth = {todo: 0}
+        frontier = [todo]
+        level = 0
+        truncated = False
+        while frontier:  # breadth first
+            if level >= MAX_CHAIN_DEPTH:
+                # One look past the cap: a chain that ends exactly here is
+                # still whole; one that goes on is cut.
+                truncated = any(
+                    isinstance(f.get("follows"), list)
+                    and set(f["follows"]).intersection(frontier)
+                    for f, _ in _store_entries(
+                        store, needles=tuple(frontier), cache=cache))
+                if truncated:
+                    log(f"routine={rid} memory: the follows chain under "
+                        f"{todo} is deeper than {MAX_CHAIN_DEPTH} levels; "
+                        "not walking further")
+                break
+            level += 1
+            candidates = followers if level == 1 else [
+                frontmatter for frontmatter, _ in _store_entries(
+                    store, needles=tuple(frontier), cache=cache)]
+            reached = []
+            for frontmatter in candidates:
+                entry_id = frontmatter.get("id")
+                follows = frontmatter.get("follows") or []
+                if (isinstance(entry_id, str) and entry_id != todo
+                        and entry_id not in chain
+                        and isinstance(follows, list)
+                        and set(follows).intersection(frontier)):
+                    chain[entry_id] = frontmatter
+                    depth[entry_id] = level
+                    if not after_item(frontmatter):
+                        reached.append(entry_id)
+            frontier = reached
+    except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+        log(f"routine={rid} memory WARN: could not read the store to "
+            f"check whether {source_id} anchors a settled todo")
+        return None
+    ids_in_chain = set(chain) | {todo}
+    followed = set()
+    for frontmatter in chain.values():
+        followed.update(
+            value for value in frontmatter.get("follows") or []
+            if value in ids_in_chain)
 
-        def own_ids(frontmatter):
-            return [value for value in frontmatter.get("source_ids") or []
-                    if isinstance(value, str)
-                    and value.startswith(f"{anchor}:")
-                    and not (value == derived
-                             or value.startswith(f"{anchor}:auto"))]
+    def own_ids(frontmatter):
+        return [value for value in frontmatter.get("source_ids") or []
+                if isinstance(value, str)
+                and value.startswith(f"{anchor}:")
+                and not (value == derived
+                         or value.startswith(f"{anchor}:auto"))]
 
-        # (updated, date, id, depth below the todo, own source ids)
-        members = [_recency(todos[todo]) + (0, own_ids(todos[todo]))]
-        members += [_recency(f) + (depth[f["id"]], own_ids(f))
-                    for f in chain.values()]
-        leaves = [f for entry_id, f in chain.items() if entry_id not in followed]
-        own_leaves = [f for f in leaves if own_ids(f)]
-        newest_own = max(own_leaves, key=_recency, default=None)
-        newest = max(leaves, key=_recency, default=None)
-        return {
-            "anchor": anchor, "todo": todo, "members": members,
-            "leaves": [_recency(f) for f in leaves],
-            "leaf": newest["id"] if newest else None,
-            "leaf_sid": own_ids(newest_own)[0] if newest_own else None,
-        }
-    return None
+    # (updated, date, id, depth below the todo, own source ids)
+    members = [_recency(todos[todo]) + (0, own_ids(todos[todo]))]
+    members += [_recency(f) + (depth[f["id"]], own_ids(f))
+                for f in chain.values()]
+    leaves = [] if truncated else [
+        f for entry_id, f in chain.items()
+        if entry_id not in followed and not after_item(f)]
+    own_leaves = [f for f in leaves if own_ids(f)]
+    newest_own = max(own_leaves, key=_recency, default=None)
+    newest = max(leaves, key=_recency, default=None)
+    return {
+        "anchor": anchor, "todo": todo, "members": members,
+        "leaves": [_recency(f) for f in leaves],
+        "leaf": newest["id"] if newest else None,
+        "leaf_sid": own_ids(newest_own)[0] if newest_own else None,
+        "truncated": truncated,
+    }
 
 
 def _recency(frontmatter):
@@ -3030,7 +3109,7 @@ def _recency(frontmatter):
             str(frontmatter.get("id") or ""))
 
 
-def _route_to_outcome(store, item, source_id, rid=None):
+def _route_to_outcome(store, item, source_id, rid=None, cache=None):
     """(source id, follows target or None, creates) for a settled chat-day.
 
     Once an outcome entry follows the chat-day's open todo, the todo is
@@ -3055,7 +3134,8 @@ def _route_to_outcome(store, item, source_id, rid=None):
     source_id = str(source_id or "")
     if not source_id.startswith(("whatsapp:", "slack:")):
         return None
-    found = _resolved_chat_day(store, source_id, rid)
+    item_date = str(item.get("date") or "")[:10]
+    found = _resolved_chat_day(store, source_id, rid, item_date, cache)
     if not found:
         return None
     versioned = _outcome_source_id(item, found["anchor"])
@@ -3068,8 +3148,8 @@ def _route_to_outcome(store, item, source_id, rid=None):
     if not versioned:
         return None
     # The store refuses a `--follows` target dated after the entry, so follow
-    # the newest leaf that is not newer than the item (else any member).
-    item_date = str(item.get("date") or "")[:10]
+    # the newest leaf that is not newer than the item (else any member; with
+    # no leaf, as for a chain cut at MAX_CHAIN_DEPTH, the deepest one seen).
 
     def usable(rows):
         return [row for row in rows

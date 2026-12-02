@@ -589,6 +589,136 @@ class ChatDayRoutingTest(unittest.TestCase):
             found, (f"{self.SLACK}:3.5", "2026-07-20-open-todo", True))
 
 
+class ChainWalkCostTest(unittest.TestCase):
+    """The leaf walk is cheap: it stops at entries dated after the item, is
+    cut at MAX_CHAIN_DEPTH, and scans the store once for both anchors."""
+
+    ITEM = {"id": f"{ROOT}@{DIGEST}", "date": DAY}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = FakeStore(self.tmp.name)
+        self.store.seed(TODO, "todo", [ROOT], date="2026-07-20")
+
+    def chain(self, length, first="2026-07-28", own=False, step_days=1):
+        """`length` entries, each following the previous one (the first
+        follows the todo), dated `first` plus `step_days` each."""
+        day = datetime.date.fromisoformat(first)
+        previous = TODO
+        for number in range(length):
+            entry_id = f"entry-{number:03d}"
+            self.store.seed(
+                entry_id, "note",
+                [f"{ROOT}:{number:016x}"] if own else [f"manual:{number}"],
+                follows=[previous],
+                date=(day + datetime.timedelta(days=number * step_days))
+                .isoformat())
+            previous = entry_id
+
+    def scans(self, func, *args, **kwargs):
+        with mock.patch.object(memory_sink, "_store_entries",
+                               wraps=memory_sink._store_entries) as scan:
+            result = func(*args, **kwargs)
+        return result, scan
+
+    def test_a_chain_across_later_days_costs_two_scans(self):
+        self.chain(60)  # every entry is dated after the item
+        found, scan = self.scans(
+            memory_sink._resolved_chat_day, self.tmp.name, ROOT,
+            item_date=DAY)
+        self.assertLessEqual(scan.call_count, 2)
+        # Recorded as followers (the todo is resolved) but not walked past,
+        # and never a leaf: the capture follows the todo itself.
+        self.assertEqual(found["todo"], TODO)
+        self.assertIsNone(found["leaf"])
+        routed, scan = self.scans(
+            memory_sink._route_to_outcome, self.tmp.name, self.ITEM, ROOT)
+        self.assertLessEqual(scan.call_count, 2)
+        self.assertEqual(routed, (f"{ROOT}:{DIGEST}", TODO, True))
+
+    def test_an_entry_dated_after_the_item_still_settles_the_one_it_follows(
+            self):
+        self.store.seed("entry-a", "note", ["manual:a"], follows=[TODO],
+                        date=DAY)
+        self.store.seed("entry-b", "note", ["manual:b"], follows=["entry-a"],
+                        date="2026-07-30")
+        found = memory_sink._resolved_chat_day(
+            self.tmp.name, ROOT, item_date=DAY)
+        self.assertIsNone(found["leaf"])  # entry-a is followed
+        self.assertEqual(
+            memory_sink._route_to_outcome(self.tmp.name, self.ITEM, ROOT),
+            (f"{ROOT}:{DIGEST}", "entry-a", True))
+
+    def test_the_walk_is_cut_at_the_depth_cap(self):
+        depth = memory_sink.MAX_CHAIN_DEPTH
+        self.chain(depth + 2, first=DAY, own=True, step_days=0)
+        logged = []
+        with mock.patch.object(memory_sink, "log", side_effect=logged.append):
+            found, scan = self.scans(
+                memory_sink._resolved_chat_day, self.tmp.name, ROOT,
+                item_date=DAY)
+        self.assertTrue(found["truncated"])
+        self.assertLessEqual(scan.call_count, 2 + depth)
+        self.assertEqual(len(found["members"]), depth + 1)  # todo + 10 levels
+        self.assertIsNone(found["leaf"])
+        self.assertTrue(any("deeper than" in line for line in logged))
+        # Fail open: a versioned entry following the deepest entry seen,
+        # not a refresh of an own-id entry that is not the real leaf.
+        routed = memory_sink._route_to_outcome(
+            self.tmp.name, self.ITEM, ROOT)
+        self.assertEqual(
+            routed, (f"{ROOT}:{DIGEST}", f"entry-{depth - 1:03d}", True))
+
+    def test_a_chain_just_inside_the_cap_still_finds_its_leaf(self):
+        depth = memory_sink.MAX_CHAIN_DEPTH
+        self.chain(depth, first=DAY, own=True, step_days=0)
+        found = memory_sink._resolved_chat_day(
+            self.tmp.name, ROOT, item_date=DAY)
+        self.assertFalse(found["truncated"])
+        self.assertEqual(found["leaf"], f"entry-{depth - 1:03d}")
+
+    def test_one_scan_finds_both_anchors(self):
+        self.chain(1, first=DAY)
+        found, scan = self.scans(
+            memory_sink._resolved_chat_day, self.tmp.name, ROOT,
+            item_date=DAY)
+        first = scan.call_args_list[0]
+        self.assertEqual(set(first.kwargs["needles"]),
+                         {ROOT, f"{ROOT}:auto"})
+        self.assertEqual(found["anchor"], ROOT)
+
+    def test_the_auto_anchor_is_found_by_the_same_scan(self):
+        self.store.seed("auto-todo", "todo", [f"{ROOT}:auto"],
+                        date="2026-07-20")
+        self.store.seed("auto-outcome", "note", [f"{ROOT}:auto:{DIGEST}"],
+                        follows=["auto-todo"], date=DAY)
+        self.store.entries()  # the plain todo of setUp is unresolved
+        found = memory_sink._resolved_chat_day(
+            self.tmp.name, ROOT, item_date=DAY)
+        self.assertEqual(found["anchor"], f"{ROOT}:auto")
+        self.assertEqual(found["leaf_sid"], f"{ROOT}:auto:{DIGEST}")
+
+    def test_a_shared_cache_reads_each_file_once(self):
+        self.chain(5, first=DAY, own=True, step_days=0)
+        reads = {}
+        original = Path.read_text
+
+        def counting(path, *args, **kwargs):
+            reads[path] = reads.get(path, 0) + 1
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", counting):
+            memory_sink._resolved_chat_day(
+                self.tmp.name, ROOT, item_date=DAY, cache={})
+        self.assertEqual(set(reads.values()), {1})
+        reads.clear()
+        with mock.patch.object(Path, "read_text", counting):
+            memory_sink._resolved_chat_day(
+                self.tmp.name, ROOT, item_date=DAY)
+        self.assertGreater(max(reads.values()), 1)  # no cache: re-read
+
+
 class MaxAttemptsConfigTest(unittest.TestCase):
     def test_default_and_override(self):
         self.assertEqual(memory_sink.max_error_attempts({}), 5)
