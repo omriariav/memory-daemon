@@ -207,6 +207,27 @@ def read_row(path, key):
     return found
 
 
+def rows_with_prefix(path, prefix):
+    """Every row whose key is `prefix` or starts with `prefix` + ":" (the last
+    line of a key wins), ordered by key. Lock-free; a missing queue is [],
+    any other I/O trouble raises OSError."""
+    try:
+        lines = _read_lines(path)
+    except UnicodeError as exc:
+        raise OSError(f"queue is not readable: {type(exc).__name__}")
+    found = {}
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        key = row_key(row) if isinstance(row, dict) else None
+        if isinstance(key, str) and (key == prefix
+                                     or key.startswith(prefix + ":")):
+            found[key] = row
+    return [found[k] for k in sorted(found)]
+
+
 def _read_lines(path):
     try:
         with open(path, "r", encoding="utf-8", newline="") as fh:

@@ -541,7 +541,9 @@ def file_review(routine, *, base_dir, entry_id, meeting_source_id,
     The review reader skips a row it already relayed or resolved, so
     candidates appended to the first capture's row could never be shown. A
     merge therefore puts them in their OWN row, keyed `<entry id>:<src>`
-    (`:mi` / `:mila`), titled "<title> (also from MI)", with `parent_entry_id`
+    (`:mi` / `:mila`; later candidates of the same source go in a NEW row
+    `<entry id>:<src>:<n>`, n from 2, since that row may be relayed too),
+    titled "<title> (also from MI)", with `parent_entry_id`
     naming the meeting entry and the first capture's `review_todo_id`: the
     reader relays it as a separate short line. That row is used whenever the
     meeting already has a review: a queue row under the entry id, or a review
@@ -569,14 +571,16 @@ def file_review(routine, *, base_dir, entry_id, meeting_source_id,
         if personal.redact_enabled(cfg) else None
     try:
         first = action_review_queue.read_row(path, entry_id)
+        later = action_review_queue.rows_with_prefix(path, entry_id)
     except OSError as exc:
         log(f"routine={rid} owner-todos review WARN: queue read failed: "
             f"{type(exc).__name__}")
         return {"memory_owner_review_error": 1,
                 "memory_owner_review_queue": "error"}
+    # every row of the meeting (the first, and the rows of either source)
     known = list(exclude_titles) + [
-        c.get("text") for c in (first or {}).get("candidates") or []
-        if isinstance(c, dict)]
+        c.get("text") for row in ([first] if first else []) + later
+        for c in row.get("candidates") or [] if isinstance(c, dict)]
     kept = []
     for cand in candidates:
         text = cand.get("text")
@@ -619,28 +623,32 @@ def _file_second_row(routine, path, *, entry_id, source_id, src, title, date,
         log(f"routine={rid} owner-todos review: cap {limit}, dropped "
             f"{trimmed} flagged candidate(s) of the second row")
     rows = [owner_todos.candidate_row(c, owner_slug, redact) for c in kept]
-    key = f"{entry_id}:{src}"
+    base_key = f"{entry_id}:{src}"
     suffix = f" (also from {SOURCES[src]})"
     shown = redact(title) if redact else title
     row_title = " ".join(str(shown or "meeting").split())
     row_title = row_title[:max(1, 120 - len(suffix))].rstrip() + suffix
     try:
-        outcome, added = action_review_queue.merge_candidates(
-            path, key, rows, limit=limit, at=utc_now_iso())
-        if outcome == "missing":
-            row = action_review_queue.build_row(
-                meeting_entry_id=key, review_todo_id=todo_id,
-                source_id=source_id, source_kind=src,
-                recording_id=recording_id if src == "mila" else None,
-                title=row_title, date=date, at=utc_now_iso(),
-                candidates=rows)
-            row["parent_entry_id"] = entry_id
-            row["review_hint"] = (
-                f"Verify against the meeting entry {entry_id} "
-                "(parent_entry_id): this row holds only what the "
-                f"{SOURCES[src]} capture of the same meeting added; it "
-                "shares the first row's review todo.")
-            outcome, added = action_review_queue.upsert(path, row), len(rows)
+        # A row of this source that exists may already be relayed or
+        # resolved, and the review reader never shows it again: later
+        # candidates always get a NEW row, `<entry>:<src>:<n>` (n from 2).
+        numbers = []
+        for r in action_review_queue.rows_with_prefix(path, base_key):
+            tail = str(action_review_queue.row_key(r))[len(base_key) + 1:]
+            numbers.append(int(tail) if tail.isdigit() else 1)
+        key = base_key if not numbers else f"{base_key}:{max(numbers) + 1}"
+        row = action_review_queue.build_row(
+            meeting_entry_id=key, review_todo_id=todo_id,
+            source_id=source_id, source_kind=src,
+            recording_id=recording_id if src == "mila" else None,
+            title=row_title, date=date, at=utc_now_iso(), candidates=rows)
+        row["parent_entry_id"] = entry_id
+        row["review_hint"] = (
+            f"Verify against the meeting entry {entry_id} "
+            "(parent_entry_id): this row holds only what the "
+            f"{SOURCES[src]} capture of the same meeting added; it "
+            "shares the first row's review todo.")
+        outcome, added = action_review_queue.upsert(path, row), len(rows)
     except (OSError, ValueError) as exc:
         log(f"routine={rid} owner-todos review WARN: queue write failed: "
             f"{type(exc).__name__}")
@@ -789,7 +797,7 @@ def mark_hand_edited(base_dir, event_id, entry_id):
 # --- a correction appended to a hand-edited entry ---------------------------------------
 
 _CORRECTION = re.compile(
-    r"^## Mila correction \((?P<date>[^)\n]*)\)\n"
+    r"^## (?:MI|Mila) correction \((?P<date>[^)\n]*)\)\n"
     r"<!-- meeting-merge:begin correction (?P<ver>[^\n]*?) -->\n"
     r".*?^<!-- meeting-merge:end correction (?P=ver) -->[ \t]*$",
     re.S | re.M)
@@ -801,13 +809,15 @@ def has_correction(body, version):
                for m in _CORRECTION.finditer(body))
 
 
-def append_correction(body, version, day, corrected):
+def append_correction(body, version, day, corrected, src="mila"):
     """`body` with the corrected capture appended as its own marker section,
-    `## Mila correction (<day>)`. Nothing before it changes; the version (the
-    candidate id, which carries the recording's content hash) in the markers
-    makes a re-run append nothing."""
+    `## <source> correction (<day>)` (the capturing source's name: `Mila` or
+    `MI`). Nothing before it changes; the version (the candidate id, which
+    carries the recording's content hash) in the markers makes a re-run
+    append nothing."""
     ver = _clean(version)
-    lines = [f"## Mila correction ({_clean(day)})",
+    name = SOURCES.get(src) or str(src or "Mila").capitalize()
+    lines = [f"## {name} correction ({_clean(day)})",
              f"<!-- meeting-merge:begin correction {ver} -->",
              str(corrected).strip().replace("<!--", "").replace("-->", ""),
              f"<!-- meeting-merge:end correction {ver} -->"]
@@ -845,7 +855,15 @@ def add_pending(base_dir, routine, kw):
         data = load_state(base_dir)
         old = data["pending"].get(key)
         if isinstance(old, dict):
+            # a second failure for the same key: both candidate lists are
+            # kept (the earlier ones first), never overwritten
             record["attempts"] = int(old.get("attempts", 0))
+            have = list(old.get("candidates") or [])
+            for cand in record["candidates"] or []:
+                if not any(owner_todos.exact_action(
+                        cand.get("text"), c.get("text")) for c in have):
+                    have.append(cand)
+            record["candidates"] = have
         data["pending"][key] = record
         _save_state(base_dir, data)
     log(f"routine={rid} owner-todos review: {len(kw.get('candidates') or [])} "

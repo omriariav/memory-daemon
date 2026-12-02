@@ -1913,8 +1913,9 @@ def _keep_merged_sections(store, source_id, etype, item, body, rid):
             return body, ("done", entry_id)
         day = utc_now_iso()[:10]
         return (meeting_merge.append_correction(
-            existing.strip(), version, day, body),
-            ("append", entry_id, str(frontmatter.get("title") or "")))
+            existing.strip(), version, day, body, own),
+            ("append", entry_id, str(frontmatter.get("title") or ""),
+             str(frontmatter.get("type") or "")))
     return meeting_merge.carry_sections(existing, body, own), None
 
 
@@ -2490,7 +2491,7 @@ def capture(routine, item, summary, dry_run=False):
             # most MAX_ATTEMPTS times per recording, then it settles.
             _kind, hold_id, why = action
             count = meeting_merge.bump_attempts(
-                llm_base_dir(), f"hold:{source_id}")
+                llm_base_dir(), f"hold:{item.get('id') or source_id}")
             if count >= meeting_merge.MAX_ATTEMPTS:
                 log(f"routine={rid} memory: {source_id} not written, entry "
                     f"{hold_id} is a merged record ({why}); held "
@@ -2526,6 +2527,11 @@ def capture(routine, item, summary, dry_run=False):
             # now the old text plus that section).
             title = action[2] or title
             args[args.index("--title") + 1] = title
+            if action[3]:
+                # the entry keeps its own type (the capture may name another
+                # and the store would retype a lone note in place)
+                args[args.index("--type") + 1] = action[3]
+                etype = action[3]
             meeting_merge.mark_hand_edited(
                 llm_base_dir(), meta.get("calendar_event_id"), action[1])
             log(f"routine={rid} memory: {action[1]} was edited by hand; "

@@ -1990,14 +1990,18 @@ def _mi_captures(routine):
     return found
 
 
-def _folded_into(routine, source_id):
+def _folded_into(routine, source_id, event_id):
     """Entry id of the MI entry this recording was folded into (it carries the
-    recording's source id and the `merged-by-mila` tag), or None. One pass
-    over the store per run, cached in the run state; a read error is None
-    (the merge ledger and the capture guard still protect the entry)."""
+    recording's source id and the `merged-by-mila` tag), or None. The entry
+    must also carry the calendar event the recording matches now
+    (`mi-gcal:<event>` or `mila-gcal:<event>`): a corrected recording whose
+    match moved to another event is never folded into the old entry (logged;
+    the capture guard then holds it, see memory_sink). One pass over the
+    store per run, cached in the run state; a read error is None (the merge
+    ledger and the capture guard still protect the entry)."""
     from . import memory_sink  # late: keep imports acyclic
     store = memory_sink.memory_cfg(routine).get("store")
-    if not store or not source_id:
+    if not store or not source_id or not event_id:
         return None
     cache = _run_state().setdefault("folded", {})
     if store not in cache:
@@ -2010,14 +2014,27 @@ def _folded_into(routine, source_id):
                 if not (isinstance(tags, list) and "merged-by-mila" in tags
                         and isinstance(entry_id, str) and entry_id):
                     continue
-                for sid in frontmatter.get("source_ids") or []:
-                    if isinstance(sid, str) and sid.startswith("mila:") \
-                            and ":" not in sid[5:] and "#" not in sid:
-                        found.setdefault(sid, entry_id)
+                ids = [s for s in frontmatter.get("source_ids") or []
+                       if isinstance(s, str)]
+                events = {
+                    s.split(":", 1)[1] for s in ids
+                    if s.startswith((f"{CALENDAR_LINK_SCHEME}:",
+                                     "mi-gcal:"))}
+                for sid in ids:
+                    if sid.startswith("mila:") and ":" not in sid[5:] \
+                            and "#" not in sid:
+                        found.setdefault(sid, (entry_id, events))
         except (OSError, UnicodeError, yaml.YAMLError):
             found = {}
         cache[store] = found
-    return cache[store].get(source_id)
+    hit = cache[store].get(source_id)
+    if hit is None:
+        return None
+    if event_id not in hit[1]:
+        log(f"mila: {source_id} was folded into {hit[0]} but now matches "
+            "another calendar event; not folded again")
+        return None
+    return hit[0]
 
 
 def _captured_by_mi(routine, source, event_id):
@@ -2084,7 +2101,7 @@ def match_calendar(routine, source, item):
         # `mi-gcal` lookup above, or a recording is corrected): it folds again
         # instead of being captured as an entry of its own, before any
         # analysis call.
-        taken = _folded_into(routine, item.get("source_id"))
+        taken = _folded_into(routine, item.get("source_id"), event["id"])
     if taken:
         # MI captured this meeting alone while the recording was held; one
         # meeting entry (and one review todo) is enough. The runner calls

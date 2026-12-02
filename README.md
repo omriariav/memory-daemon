@@ -2090,14 +2090,19 @@ holds for the calendar event:
     the first row's `review_todo_id`: **both rows share ONE review todo**. They
     are not appended to the first row: the review reader skips a row it already
     relayed or resolved, so candidates added there later would never be shown.
-    (The key uses `:` because the reader's id pattern has no `#`.) The Mila
+    For the same reason a later batch from the same source (a re-run, a
+    drained pending record) is never appended to its earlier row either: it
+    goes in a NEW row `<meeting entry id>:mi:2`, `:3`, ... holding only the
+    candidates no row has yet (an exact repeat is dropped). The `:mila` rows
+    follow the same rule. (The key uses `:` because the reader's id pattern has no `#`.) The Mila
     review todo stays the pointer: the store never rewrites an open todo. Only
     when no capture filed a review for the meeting yet (no row and no review
     todo) is the first one filed (one todo, one row). A queue write that fails
     after the merge does not fail the session (the merge has written MI's ids,
     so the event counts as settled and the session is never offered again):
     the candidates are kept as a pending record in `state/meeting-merge.json`
-    (the entry id, the candidates, an attempt count) and queued, with the same
+    (the entry id, the candidates, an attempt count; a second failure for the
+    same key adds its candidates to the list, never overwrites it) and queued, with the same
     de-duplication, at the start of the next MI and Mila listings (not in a dry
     run), at most 3 attempts; then the record is dropped with a log line (ids
     and counts only) and the actions stay in the entry's section. With
@@ -2237,8 +2242,9 @@ retypes a lone note in place), so a changed entry type keeps the section too.
 When the merge ledger holds the entry and its body hash differs from the stored
 body (the owner edited it), the capture neither rewrites nor holds: the owner's
 text and title stay, and the corrected capture is appended as its own section,
-`## Mila correction (<date>)`, between markers that carry the recording
-version (the candidate id, which includes the content hash). The same version
+`## Mila correction (<date>)` (`## MI correction` for an MI capture), written
+with the entry's own type (the capture never retypes it), between markers that
+carry the recording version (the candidate id, which includes the content hash). The same version
 appends nothing again, a newer one appends another section, and the entry is
 marked hand-edited in the ledger for good (an append changes the body hash, but
 the owner's edits remain, so later corrections append too). Nothing is lost and
@@ -2247,12 +2253,16 @@ no analysis call repeats.
 The capture is HELD (outcome `held_merged_entry`, `memory_held`: not settled,
 nothing written) in two cases: the entry carries `merged-by-mila` (a recording
 folded into an MI entry never rewrites it), or the source id is also carried by
-a backfilled note tagged `merged`. A held recording is retried at most 3 times;
-the third time it settles as `skipped_merge_hold` with a log line. The common
-route to `merged-by-mila` is avoided up front: before any analysis call,
+a backfilled note tagged `merged`. A held recording version (counted per
+candidate id) is retried at most 3 times; the third time it settles as
+`skipped_merge_hold` with a log line, and a corrected version counts again. The
+common route to `merged-by-mila` is avoided up front: before any analysis call,
 `match_calendar` looks the recording up (one store pass per run) and, when it
-was already folded into an MI entry, takes the merge path even if the
-`mi-gcal` lookup failed open.
+was already folded into an MI entry that also carries the event it matches now
+(`mi-gcal:<event>` or `mila-gcal:<event>`), takes the merge path even if the
+`mi-gcal` lookup failed open. A corrected recording whose match moved to
+another event is never folded into the old entry (logged); the capture guard
+then holds it.
 
 **Fallback matches.** A title-and-date (fallback) match never merges: a wrong
 merge is worse than two records, so MI keeps writing the separate `MI check`

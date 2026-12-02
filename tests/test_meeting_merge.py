@@ -332,6 +332,85 @@ class MilaThenMiTest(MergeBase):
         self.assertEqual(by_text[ANN_MONDAY]["possible_duplicate"], ANN_SUNDAY)
         self.assertEqual(by_text[US_REGION]["possible_duplicate"], EU_REGION)
 
+    def review(self, *texts):
+        routine = self.routine(owner_todos=self.owner_block())
+        cands = owner_todos.classify_actions([{"text": t} for t in texts])
+        return meeting_merge.file_review(
+            routine, base_dir=str(self.base), entry_id=ENTRY,
+            meeting_source_id="mila:rec-1", source_kind="mila",
+            recording_id=None, title="Weekly planning (Mila)",
+            date="2026-07-01", candidates=cands, owner_slug="bob-example",
+            is_personal=False, src="mi", review_todo_id="2026-07-01-review")
+
+    def test_later_candidates_get_a_new_numbered_row_never_an_append(self):
+        # an earlier second row may already be relayed or resolved, and the
+        # review reader never shows it again: every later batch is a NEW row
+        self.seed_review(["File the expense report"])
+        main = action_review_queue.read_row(str(self.queue), ENTRY)
+        self.review("Alpha one", "Alpha two")
+        self.review("Beta one")
+        self.review("Alpha one", "Gamma one")          # Alpha one: a repeat
+        self.review("Alpha one", "Beta one")           # nothing new at all
+        rows = {r["meeting_entry_id"]: r for r in self.queue_rows()}
+        self.assertEqual(sorted(rows), [ENTRY, f"{ENTRY}:mi",
+                                        f"{ENTRY}:mi:2", f"{ENTRY}:mi:3"])
+        self.assertEqual(action_review_queue.read_row(str(self.queue), ENTRY),
+                         main)
+        texts = {k: [c["text"] for c in r["candidates"]]
+                 for k, r in rows.items() if k != ENTRY}
+        self.assertEqual(texts, {f"{ENTRY}:mi": ["Alpha one", "Alpha two"],
+                                 f"{ENTRY}:mi:2": ["Beta one"],
+                                 f"{ENTRY}:mi:3": ["Gamma one"]})
+        for key, row in rows.items():
+            if key != ENTRY:
+                self.assertEqual(row["parent_entry_id"], ENTRY)
+                self.assertEqual(row["review_todo_id"], "2026-07-01-review")
+                self.assertRegex(key, r"^[A-Za-z0-9][A-Za-z0-9._:@+=-]{0,199}$")
+        self.assertEqual([a for a in self.fake.writes() if "todo" in a], [])
+
+    def test_the_mi_and_mila_rows_count_separately(self):
+        self.seed_review([])
+        self.review("Alpha one")
+        routine = self.routine(owner_todos=self.owner_block())
+        cands = owner_todos.classify_actions([{"text": "Beta one"}])
+        meeting_merge.file_review(
+            routine, base_dir=str(self.base), entry_id=ENTRY,
+            meeting_source_id="mila:rec-1", source_kind="mila",
+            recording_id="rec-9", title="Weekly planning (Mila)",
+            date="2026-07-01", candidates=cands, owner_slug="bob-example",
+            is_personal=False, src="mila", review_todo_id="2026-07-01-review")
+        self.assertEqual(
+            sorted(r["meeting_entry_id"] for r in self.queue_rows()),
+            [ENTRY, f"{ENTRY}:mi", f"{ENTRY}:mila"])
+
+    def test_a_second_pending_failure_merges_the_candidate_lists(self):
+        routine = self.routine(owner_todos=self.owner_block())
+
+        def kw(*texts):
+            return dict(
+                base_dir=str(self.base), entry_id=ENTRY, src="mi",
+                meeting_source_id="mila:rec-1", source_kind="mila",
+                recording_id=None, title="t", date="2026-07-01",
+                candidates=[{"text": t, "status": "valid", "reason": None}
+                            for t in texts],
+                owner_slug="bob-example", is_personal=False,
+                review_todo_id="r1", exclude_titles=[])
+
+        meeting_merge.add_pending(str(self.base), routine, kw("One", "Two"))
+        pending = meeting_merge.load_state(str(self.base))["pending"]
+        pending[f"{ENTRY}:mi"]["attempts"] = 2
+        with meeting_merge._state_lock(str(self.base)):
+            data = meeting_merge.load_state(str(self.base))
+            data["pending"] = pending
+            meeting_merge._save_state(str(self.base), data)
+        meeting_merge.add_pending(str(self.base), routine,
+                                  kw("Two.", "Three"))
+        rec = meeting_merge.load_state(str(self.base))["pending"][
+            f"{ENTRY}:mi"]
+        self.assertEqual([c["text"] for c in rec["candidates"]],
+                         ["One", "Two", "Three"])
+        self.assertEqual(rec["attempts"], 2)  # not reset by the second failure
+
     def test_a_clearly_different_action_has_no_flag(self):
         self.seed_review([ANN_SUNDAY])
         self.answer = merge_json(actions=[
@@ -372,7 +451,7 @@ class MilaThenMiTest(MergeBase):
             decisions=["Launch moves to the 20th."],
             actions=[{"text": "Send the plan", "owner": "Bob",
                       "evidence_ts": "00:02:10"}])
-        with mock.patch.object(action_review_queue, "merge_candidates",
+        with mock.patch.object(action_review_queue, "upsert",
                                side_effect=OSError("disk full")):
             record = self.merge(owner=True)
         # the merge is done and the session settled: it does not fail (it
@@ -412,7 +491,7 @@ class MilaThenMiTest(MergeBase):
         self.answer = merge_json(actions=[
             {"text": "Send the plan", "owner": "Bob",
              "evidence_ts": "00:02:10"}])
-        with mock.patch.object(action_review_queue, "merge_candidates",
+        with mock.patch.object(action_review_queue, "upsert",
                                side_effect=OSError("disk full")):
             self.merge(owner=True)
             for attempt in (1, 2):
@@ -435,7 +514,7 @@ class MilaThenMiTest(MergeBase):
         self.answer = merge_json(actions=[
             {"text": "Send the plan", "owner": "Bob",
              "evidence_ts": "00:02:10"}])
-        with mock.patch.object(action_review_queue, "merge_candidates",
+        with mock.patch.object(action_review_queue, "upsert",
                                side_effect=OSError("disk full")):
             self.merge(owner=True)
         self.list_candidates(_dry_run=True)
@@ -1334,7 +1413,7 @@ class MilaAfterMiTest(unittest.TestCase):
         self.answer = mila_diff(actions=[
             {"text": "Send the notes", "owner": "Me Example",
              "evidence_ts": "00:00:40"}])
-        with mock.patch.object(action_review_queue, "merge_candidates",
+        with mock.patch.object(action_review_queue, "upsert",
                                side_effect=OSError("disk full")):
             out = self.fold(owner=True)
         # the fold is settled (ledger fields), the candidates are pending
@@ -1382,9 +1461,11 @@ class MilaAfterMiTest(unittest.TestCase):
         # the entry carries the recording and `merged-by-mila`; a read error
         # hid the `mi-gcal` lookup: the recording still folds (checked before
         # any analysis) instead of being captured as an entry of its own
-        self.fake.write(self.ENTRY, source_ids=["mi:m:s", "mila:R"],
-                        tags=["auto-captured", "merged-by-mila"],
-                        title="Alpha intro", body="MI body.", date="2026-12-03")
+        self.fake.write(
+            self.ENTRY, source_ids=["mi:m:s", "mila:R",
+                                    calendar_links.mi_gcal_id(self.EVENT)],
+            tags=["auto-captured", "merged-by-mila"],
+            title="Alpha intro", body="MI body.", date="2026-12-03")
         mila_source._reset_run()
         item = self.item()
         with mock.patch.object(mila_source, "_captured_by_mi",
@@ -1419,6 +1500,42 @@ class MilaAfterMiTest(unittest.TestCase):
             self.assertEqual(match["duplicate_of"], self.ENTRY, reason)
             self.assertEqual(match["reason"], "captured by mi")
             self.assertEqual("merge_into" in match, folds, reason)
+
+    def test_a_corrected_recording_that_matches_another_event_is_not_folded(self):
+        # folded into the entry of EVENT, but the corrected recording now
+        # matches evt-other: nothing may merge into the old entry
+        self.fake.write(
+            self.ENTRY, source_ids=["mi:m:s", "mila:R",
+                                    calendar_links.mi_gcal_id(self.EVENT)],
+            tags=["auto-captured", "merged-by-mila"],
+            title="Alpha intro", body="MI body.", date="2026-12-03")
+        before = self.fake.raw(self.ENTRY)
+        mila_source._reset_run()
+        item = match_item(events=[mila_event("evt-other",
+                                             "Alpha -- Beta - intro")])
+        item["frontmatter"]["mila_recording_id"] = "R"
+        with mock.patch.object(mila_source, "log") as logged:
+            accepted, match = mila_source.match_calendar(
+                self.routine(), self.source, item)
+        self.assertTrue(accepted)               # a capture of its own...
+        self.assertNotIn("merge_into", match)   # ...never a fold
+        self.assertNotIn("duplicate_of", match)
+        self.assertIn("now matches another calendar event",
+                      " ".join(str(c.args[0]) for c in logged.call_args_list))
+        self.assertEqual(self.fake.raw(self.ENTRY), before)
+        self.assertEqual(self.analyze_calls, [])
+        # and a `mila-gcal` link on the folded entry counts like `mi-gcal`
+        self.fake.write(
+            self.ENTRY, source_ids=["mi:m:s", "mila:R", "mi-gcal:x",
+                                    f"mila-gcal:{self.EVENT}"],
+            tags=["auto-captured", "merged-by-mila"],
+            title="Alpha intro", body="MI body.", date="2026-12-03")
+        mila_source._reset_run()
+        with mock.patch.object(mila_source, "_captured_by_mi",
+                               return_value=None):
+            accepted, match = mila_source.match_calendar(
+                self.routine(), self.source, self.item())
+        self.assertEqual(match.get("merge_into"), self.ENTRY)
 
     def test_a_model_match_never_folds(self):
         mila_source._reset_run()
@@ -1646,7 +1763,7 @@ class MilaPrimaryKeepsTheMiSectionTest(unittest.TestCase):
         existing = self.fake.read("e1")[1]
         body, action = memory_sink._keep_merged_sections(
             str(self.tmp.name), "mila:R", "meeting", item, "New.", "r")
-        self.assertEqual(action, ("append", "e1", "My own title"))
+        self.assertEqual(action, ("append", "e1", "My own title", "meeting"))
         self.assertTrue(body.startswith(existing))
         self.assertIn("My own note.", body)
         self.assertRegex(body, r"## Mila correction \(\d{4}-\d{2}-\d{2}\)\n"
@@ -1688,6 +1805,65 @@ class MilaPrimaryKeepsTheMiSectionTest(unittest.TestCase):
         self.assertIn("My own note.", body2)
         self.assertTrue(meeting_merge.event_record(
             str(self.base), "ev1")["hand_edited"])
+
+    def test_the_correction_heading_names_the_capturing_source(self):
+        for src, name in (("mila", "Mila"), ("mi", "MI")):
+            out = meeting_merge.append_correction(
+                "Body.", f"{src}:R@v1", "2026-12-03", "Fix.", src)
+            self.assertIn(f"## {name} correction (2026-12-03)\n", out)
+            self.assertTrue(meeting_merge.has_correction(out, f"{src}:R@v1"))
+            self.assertFalse(meeting_merge.has_correction(out, f"{src}:R@v2"))
+        # the default stays Mila's
+        self.assertIn("## Mila correction (", meeting_merge.append_correction(
+            "B.", "mila:R@v1", "2026-12-03", "Fix."))
+
+    def test_an_mi_capture_of_a_hand_edited_entry_says_mi(self):
+        self.hand_edited()
+        self.edit()
+        item = {"id": "mi:m:s", "source_kind": "mi", "frontmatter": {
+            "calendar_event_id": "ev1"}}
+        self.fake.write("e1", source_ids=["mi:m:s", "mila:R"],
+                        title="My own title",
+                        body=self.written + "\n\nMy own note.")
+        body, action = memory_sink._keep_merged_sections(
+            str(self.tmp.name), "mi:m:s", "meeting", item, "New.", "r")
+        self.assertEqual(action[0], "append")
+        self.assertIn("## MI correction (", body)
+        self.assertNotIn("Mila correction", body)
+
+    def test_the_append_keeps_the_entrys_own_type(self):
+        # a lone `note` that a capture would retype to `meeting`: appended
+        # with the entry's own type, never retyped
+        self.hand_edited()
+        self.fake.write("e1", etype="note", source_ids=["mila:R", "mi:a:b"],
+                        title="My own title",
+                        body=self.written + "\n\nMy own note.")
+        out = self.capture("Corrected summary.", version="mila:R@v1")
+        self.assertEqual(out["memory"], "updated")
+        args = self.fake.calls[-1][0]
+        self.assertEqual(args[args.index("--type") + 1], "note")
+        self.assertEqual(self.fake.read("e1")[0]["type"], "note")
+        self.assertIn("Corrected summary.", self.fake.read("e1")[1])
+
+    def test_the_hold_counter_is_per_recording_version(self):
+        base = Path(self.tmp.name) / "base"
+        base.mkdir()
+        self.fake.write("e1", source_ids=["mi:a:b", "mila:R"],
+                        tags=["auto-captured", "merged-by-mila"],
+                        body="MI body.")
+        with mock.patch.object(memory_sink, "llm_base_dir",
+                               return_value=str(base)):
+            for _ in range(2):
+                self.assertEqual(
+                    self.capture(version="mila:R@v1")["memory"],
+                    "held_merged_entry")
+            # a corrected recording is a new version: it starts counting again
+            self.assertEqual(self.capture(version="mila:R@v2")["memory"],
+                             "held_merged_entry")
+            self.assertEqual(self.capture(version="mila:R@v1")["memory"],
+                             "skipped_merge_hold")
+            self.assertEqual(
+                meeting_merge.attempts(str(base), "hold:mila:R@v2"), 1)
 
     def test_the_hold_is_capped_at_three_attempts_then_settles(self):
         base = Path(self.tmp.name) / "base"
