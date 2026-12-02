@@ -1925,6 +1925,8 @@ def confirm(item, record):
         return
     if record.get("memory_error") or record.get("memory_held"):
         return
+    if record.get("memory") == "memory_error_parked":
+        return  # parked, not captured: the meeting has no memory yet
     pending.remove(mine)
     state["captured"].setdefault(event_id, []).append(mine)
 

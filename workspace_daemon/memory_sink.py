@@ -396,6 +396,7 @@ def validate(routine):
         "extract_model", "owner_todos", "person_briefs",
         "person_resolver", "person_resolver_timeout", "internal_domains",
         "person_alias_lookup", "work_week", "due_dates",
+        "max_error_attempts",
     }
     if unknown:
         problems.append(
@@ -424,6 +425,15 @@ def validate(routine):
         problems.append(f"{rid}: memory.person_alias_lookup must be true or false")
     if "due_dates" in cfg and not isinstance(cfg["due_dates"], bool):
         problems.append(f"{rid}: memory.due_dates must be true or false")
+    attempts = cfg.get("max_error_attempts")
+    if "max_error_attempts" in cfg and (
+        not isinstance(attempts, int) or isinstance(attempts, bool)
+        or attempts < 1
+    ):
+        problems.append(
+            f"{rid}: memory.max_error_attempts must be a whole number "
+            "of at least 1"
+        )
     problems.extend(due_phrases.validate(cfg, rid))
     problems.extend(identity_providers.validate(cfg, rid))
     problems.extend(personal.validate(cfg, rid))
@@ -1558,6 +1568,32 @@ class ExtractionInvalid(ValueError):
     """Both extraction attempts answered, but with invalid output."""
 
 
+class MemoryRefused(RuntimeError):
+    """The store refused an add for a reason that retrying cannot change.
+
+    `kind` names the refusal: `follows_newer` (a `--follows` target dated
+    after the entry) or `outcome_refused` (the outcome re-add that follows an
+    open todo was refused too). The runner parks the candidate at once
+    instead of retrying it every run.
+    """
+
+    def __init__(self, message, kind):
+        super().__init__(message)
+        self.kind = kind
+
+
+# Failed memory adds of one candidate version before the runner parks it.
+DEFAULT_MAX_ERROR_ATTEMPTS = 5
+
+
+def max_error_attempts(routine):
+    """`memory.max_error_attempts` (a whole number of at least 1), else 5."""
+    value = memory_cfg(routine).get("max_error_attempts")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return DEFAULT_MAX_ERROR_ATTEMPTS
+
+
 def due_dates_enabled(routine):
     """`memory.due_dates: true` sends a todo / pending-decision's due date to
     the store with `add --due` (the store must support the flag)."""
@@ -2593,10 +2629,18 @@ def capture(routine, item, summary, dry_run=False):
                 f"source_id={source_id}"
             )
         elif r.returncode != 0:
-            raise RuntimeError(
+            message = (
                 f"memory add failed (exit {r.returncode}): "
                 f"{_head_and_tail(out)}"
             )
+            refusal = _deterministic_refusal(out, bool(retry))
+            if refusal:
+                log(
+                    f"routine={rid} memory: the store refused {source_id} "
+                    f"({refusal}); retrying cannot change that"
+                )
+                raise MemoryRefused(message, refusal)
+            raise RuntimeError(message)
         else:
             raise RuntimeError(
                 "memory add returned no entry id or recognized verdict: "
@@ -2754,28 +2798,71 @@ def _near_duplicate_match(out):
 
 _OPEN_ANCHOR_RE = re.compile(r"✗ (\S+) already anchors the open \S+ (\S+) —")
 _REPLY_TS_RE = re.compile(r"@(\d+\.\d+)")
+# The part of a WhatsApp candidate id after "@": a digest of the chat-day's
+# content (whatsapp_source._content_digest), the candidate's version.
+_CONTENT_DIGEST_RE = re.compile(r"[0-9a-f]{16}")
+_FOLLOWS_NEWER_RE = re.compile(
+    r"✗ --follows: target '[^']*' \([^)]*\) must not be newer than")
+_REFUSAL_RE = re.compile(r"^✗ ", re.M)
+
+
+def _outcome_source_id(item, source_id):
+    """Own source id for the outcome of a chat candidate, or None.
+
+    Slack: the thread root's id plus the reply's timestamp
+    (slack:<root>:<reply_ts>); None when the candidate has no reply distinct
+    from the root. WhatsApp: the chat-day's id plus the candidate's content
+    digest (whatsapp:<chat>:<date>:<digest>). A new capture of a day is a new
+    version, so the id differs from the chat-day's and is stable for that
+    version: a retry updates the same entry.
+    """
+    item_id = str(item.get("id", ""))
+    if source_id.startswith("slack:"):
+        reply = _REPLY_TS_RE.search(item_id)
+        if not reply or reply.group(1) == source_id.rsplit(":", 1)[-1]:
+            return None
+        return f"{source_id}:{reply.group(1)}"
+    if source_id.startswith("whatsapp:"):
+        digest = item_id.rpartition("@")[2] if "@" in item_id else ""
+        if not _CONTENT_DIGEST_RE.fullmatch(digest):
+            return None
+        return f"{source_id}:{digest}"
+    return None
+
+
+def _deterministic_refusal(out, retried):
+    """Kind of a store refusal that retrying can never change, or None.
+
+    `retried` is whether the failed add was already the outcome re-add. Any
+    other failure (a lock, a timeout, an unreadable store) may pass on its
+    own and stays an ordinary error.
+    """
+    if _FOLLOWS_NEWER_RE.search(out):
+        return "follows_newer"
+    if retried and _REFUSAL_RE.search(out):
+        return "outcome_refused"
+    return None
 
 
 def _open_todo_outcome_retry(args, result, item, source_id):
-    """Re-add args for a Slack reply the store refused to merge into an open todo.
+    """Re-add args for a chat candidate the store refused to merge into an open todo.
 
-    A thread root that anchors an open todo cannot be retyped in place: the
+    A source id that anchors an open todo cannot be retyped in place: the
     store asks for the outcome as a new entry that follows the todo, under
-    the reply's own id (slack:<root>:<reply_ts>). Returns (args, source_id,
-    todo_id), or None when the refusal is anything else or the candidate has
-    no reply distinct from the root.
+    the candidate's own id (see _outcome_source_id). Returns (args,
+    source_id, todo_id), or None when the refusal is anything else or the
+    candidate has no id of its own distinct from the anchor's.
     """
-    if result.returncode == 0 or not str(source_id or "").startswith("slack:"):
+    if result.returncode == 0 or not str(source_id or "").startswith(
+            ("slack:", "whatsapp:")):
         return None
     refusal = _OPEN_ANCHOR_RE.search((result.stdout or "") + (result.stderr or ""))
     if not refusal or refusal.group(1) != source_id:
         return None
     todo_id = refusal.group(2)
-    reply = _REPLY_TS_RE.search(str(item.get("id", "")))
-    if not SOURCE_FOLLOWS_RE.fullmatch(todo_id) or not reply \
-            or reply.group(1) == source_id.rsplit(":", 1)[-1]:
+    reply_source_id = _outcome_source_id(item, source_id)
+    if not SOURCE_FOLLOWS_RE.fullmatch(todo_id) or not reply_source_id:
         return None
-    reply_source_id = f"{source_id}:{reply.group(1)}"
     retry = list(args)
     retry[retry.index("--source-ids") + 1] = reply_source_id
     if "--follows" in retry:

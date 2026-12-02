@@ -3195,10 +3195,28 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
             memory_failed = True
             log(f"routine={rid} memory capture held: {exc}")
         except Exception as exc:
-            record["memory_error"] = str(exc)[:300]
+            attempts, park_reason = _memory_failure(
+                routine, processed, item["id"], exc)
+            if park_reason:
+                record.update({
+                    "memory": MEMORY_PARKED,
+                    "memory_attempts": attempts,
+                    "memory_parked_reason": park_reason,
+                    "memory_parked_error": str(exc)[:300],
+                })
+            else:
+                record["memory_error"] = str(exc)[:300]
+                if attempts:
+                    record["memory_attempts"] = attempts
             memory_failed = True
             totals["errors"] += 1
             log(f"routine={rid} memory ERROR: {exc}")
+            if park_reason:
+                log(
+                    f"routine={rid} memory PARKED id={item['id']} "
+                    f"({park_reason}, {attempts} attempt"
+                    f"{'' if attempts == 1 else 's'}); not retried"
+                )
             if action_list:
                 log(
                     f"routine={rid} id={item['id']} withholding Gmail actions "
@@ -3226,6 +3244,7 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
     if transcript_module is not None and base_dir is not None:
         receipt_status = (
             "failed" if record.get("memory_error") or record.get("memory_held")
+            or record.get("memory") == MEMORY_PARKED
             else "processed"
         )
         details = {
@@ -3237,6 +3256,11 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
             details.update({
                 "failure_kind": "memory-error",
                 "error": record["memory_error"],
+            })
+        elif record.get("memory") == MEMORY_PARKED:
+            details.update({
+                "failure_kind": "memory-parked",
+                "error": record.get("memory_parked_error"),
             })
         transcript_module.write_receipt(base_dir, receipt_status, item, details)
         processed.record_resolving(
@@ -3263,6 +3287,34 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
         if pending:
             totals["pending_actions"] += 1
     return record
+
+
+MEMORY_PARKED = "memory_error_parked"
+
+
+def _memory_failure(routine, processed, item_id, exc):
+    """(attempts so far, park reason or None) after a failed memory capture.
+
+    Attempts count per candidate id, which carries the version of sources
+    that version their candidates (a new version starts at 0) and resets on
+    success, because a success writes a fresh ledger record. A refusal the
+    store will repeat (memory_sink.MemoryRefused) parks at once; any other
+    failure parks on the routine's memory.max_error_attempts-th. A shared
+    dependency failure (network, rate limit, sign-in) is an outage, not the
+    candidate's fault: it neither counts nor parks.
+    """
+    previous = processed.get(item_id) if processed is not None else None
+    count = (previous or {}).get("memory_attempts")
+    count = count if isinstance(count, int) and count > 0 else 0
+    refused = isinstance(exc, memory_sink.MemoryRefused)
+    if _is_shared_dependency_failure(exc) and not refused:
+        return count, None
+    count += 1
+    if refused:
+        return count, exc.kind
+    if count >= memory_sink.max_error_attempts(routine):
+        return count, "attempts"
+    return count, None
 
 
 def _stream_for(routine, item):

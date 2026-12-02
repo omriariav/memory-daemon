@@ -2518,6 +2518,18 @@ finished transcript or a newly stored copy update the same entry. Earlier
 days of the same chat are offered to the model as related memories, like
 Google Chat.
 
+**Open todos.** When the first capture of a chat-day stored
+an open todo and later messages the same day settle it, the store refuses to
+retype that todo under the chat-day's id and asks for the outcome as a new
+entry that follows it. The sink then adds the outcome once more, as a new entry
+with `--follows <todo id>`, under `whatsapp:<archive chat
+id>:<YYYY-MM-DD>:<digest>`, where `<digest>` is the part of the candidate id
+after `@`. The id is distinct from the chat-day's and stable for that version of
+the day (a retry updates the same entry; a later version gets its own). Slack
+does the same for a reply (`slack:<root>:<reply ts>`). If the store refuses that
+re-add as well, the candidate is parked at once (see `memory.max_error_attempts`)
+instead of retrying forever.
+
 **Quiet period.** The forwarder writes every few minutes; a chat-day is
 analyzed once nothing in it changed for `quiet_minutes` (default 60) and no
 media text is still pending, or once its oldest change since the last
@@ -2761,7 +2773,7 @@ Every alert's `details` may also say why. All of these fields are optional:
 
 | field | meaning |
 |---|---|
-| `cause` | `connector_auth` (sign-in expired, or an auth error), `connector_down`, `tool_error`, `memory_duplicate`, `meeting_match`, `budget`, `run_state` (sleep or offline) or `unknown` |
+| `cause` | `connector_auth` (sign-in expired, or an auth error), `connector_down`, `tool_error`, `memory_duplicate`, `memory_parked` (a capture was parked after repeated or deterministic memory refusals, `status` shows `N memory parked`; see `memory.max_error_attempts`), `meeting_match`, `budget`, `run_state` (sleep or offline) or `unknown` |
 | `last_error` | the newest ERROR/FATAL `logs/run.log` line of the routine since its streak began, at most 160 characters, with digit runs, long id-like tokens, addresses and URLs replaced (only the last 256 KB of the log are read). A connector alert carries the newest failed call's outcome instead |
 | `since` | when the streak began (UTC); for a connector, its first failure since the last success |
 | `remedy` | one short generic sentence, such as `Sign in to the <server> connector again (in Claude Code: /mcp), then the routine retries on its next run` |
@@ -2924,6 +2936,27 @@ model. Three config-driven guards, all safe by default:
   valid date stays. It also puts the week convention in the date reference.
   Owner todos get `--due` too, with the code date only when `work_week` is
   set. Turn it on only when the store's `add` supports `--due`.
+- **`memory.max_error_attempts`** (default `5`, a whole number of at least 1).
+  A failed memory capture is retried on the next run, with a model call each
+  time. After this many failed attempts of the same candidate version the
+  candidate is **parked**: the ledger records `memory: memory_error_parked`
+  (with `memory_attempts`, `memory_parked_reason: attempts` and
+  `memory_parked_error`) in place of `memory_error`, so it is settled and
+  never retried, and `status` lists it as `N memory parked` for 24 hours,
+  which raises the `attention:<routine>` alert (cause `memory_parked`). The
+  log shows `memory PARKED id=... (attempts, N attempts); not retried`. The
+  count is kept per candidate id, so a source that puts a version in its
+  candidate ids (WhatsApp chat-days, Slack replies, Chat batches) starts again
+  at 0 for a new version, and a success clears it. Failures that name a
+  shared dependency (network, rate limit, sign-in; the same markers that open
+  the dependency circuit) are outages, not the candidate's fault: they do not
+  count and never park. Refusals the store will repeat park **at once**,
+  whatever the cap: a `--follows` target dated after the entry (`✗ --follows:
+  target ... must not be newer than ...`; reason `follows_newer`) and a
+  refused outcome re-add (reason `outcome_refused`, see "Open todos" under
+  the WhatsApp forwarder spool). A near-duplicate refusal is not an error at all (it is settled as
+  `duplicate_skipped`). To retry a parked candidate after fixing the cause,
+  delete its row from `state/processed.json`.
 - **Extraction retry and fallback.** A schema or JSON failure is retried once
   with `Your previous JSON failed: <error>. Return corrected JSON only.`
   appended. If both answers are invalid and the item is a borderline chat item
