@@ -375,7 +375,7 @@ class ApplyTest(BackfillBase):
         item = {"source_kind": "mi", "frontmatter": {}}
         body, hold = memory_sink._keep_merged_sections(
             store, "mi:m1:s1", "meeting", item, "New", "r")
-        self.assertEqual(hold[1], "shared_id")
+        self.assertEqual(hold[0::2], ("hold", "shared_id"))
 
     def test_the_output_never_carries_content(self):
         self.pair(1, "2026-12-03")

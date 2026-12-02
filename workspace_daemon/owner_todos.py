@@ -251,10 +251,19 @@ def action_key(text):
 SIMILAR_ACTION_MIN = 0.8
 
 
+def exact_action(a, b):
+    """Whether two action texts are the same once normalized (the
+    `action_key` hash): the only match that may drop a candidate."""
+    na = normalize(a)
+    return bool(na) and na == normalize(b)
+
+
 def similar_action(a, b, threshold=SIMILAR_ACTION_MIN):
-    """Whether two action texts are the same action: the same normalized text
-    (the `action_key` hash), or a token-set Jaccard of at least `threshold`
-    (a second source words one action a little differently)."""
+    """Whether two action texts are close: the same normalized text, or a
+    token-set Jaccard of at least `threshold`. Close is not the same: "ask
+    Ann ... by Sunday" and "ask Bob ... by Monday" can score high. A caller
+    drops only an `exact_action` match and flags a merely similar one
+    (`possible_duplicate`) for the human review."""
     na, nb = normalize(a), normalize(b)
     if not na or not nb:
         return False
@@ -645,6 +654,9 @@ def candidate_row(candidate, owner_slug, redact=None):
         row["line_at_ts"] = redact(candidate["line_at_ts"])
     if candidate.get("due"):
         row["due"] = candidate["due"]
+    if candidate.get("possible_duplicate"):
+        # a merge found a similar (not identical) action already queued
+        row["possible_duplicate"] = redact(candidate["possible_duplicate"])
     row.update(owner=owner_slug, status=candidate["status"],
                reason=candidate.get("reason"))
     return row

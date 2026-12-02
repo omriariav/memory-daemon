@@ -720,6 +720,15 @@ def candidates(source):
             f"{sum(r.get('status') in OPEN_STATUSES for r in sessions.values())} "
             "session(s) open; no bridge call made")
         return out
+    try:
+        # Owner candidates an earlier merge could not queue (see
+        # meeting_merge.queue_review): retried first, whatever else is open.
+        meeting_merge.drain_pending(_base_dir)
+    except claude_bridge.GUARD_STOPS:
+        raise
+    except Exception as exc:  # a queue problem never stops the listing
+        log(f"mi WARN pending owner candidates not drained "
+            f"({type(exc).__name__})")
     if not store:
         save_state(data)
         log("mi WARN no memory store configured; nothing can be compared")
@@ -1375,10 +1384,11 @@ def _merge_cross_check(routine, item, cfg, shadow, frontmatter, primary_body,
     the ledger fields, or None when the merge is refused (an id another entry
     carries, an open item): the caller then writes the separate note as before.
     Raises on a failed model call, an invalid diff, a store write that
-    cannot be verified, or an owner-action queue write that failed after the
-    merge (the session's attempt cap counts it; the retry finds the merge
-    done and only queues the candidates again, because the entry is compared
-    without MI's own section)."""
+    cannot be verified. An owner-action queue write that fails after the merge
+    does not fail the session (the event is settled and the session would
+    never be offered again): the candidates are kept as a pending record in
+    the merge ledger and queued by `meeting_merge.drain_pending`, called at
+    the start of every listing, at most 3 times."""
     rid = routine.get("id")
     meta = item["frontmatter"]
     store = memory_sink.memory_cfg(routine).get("store")
@@ -1440,8 +1450,11 @@ def _merge_cross_check(routine, item, cfg, shadow, frontmatter, primary_body,
               "merge_section": result["section"], **base}
     if review:
         # The existing review todo stays the pointer (the CLI never rewrites
-        # an open todo); the new candidates join the one queue row.
-        record.update(meeting_merge.file_review(
+        # an open todo); the new candidates go in their own queue row. A
+        # failed queue write is kept as a pending record in the merge ledger
+        # and queued at the start of a later run (`drain_pending`): the merge
+        # has settled the event, so this session is never offered again.
+        record.update(meeting_merge.queue_review(
             routine, base_dir=_base_dir, entry_id=primary_id,
             meeting_source_id=meta["mi_primary_source_id"],
             source_kind=meta["mi_primary_source_id"].split(":", 1)[0],
@@ -1451,12 +1464,9 @@ def _merge_cross_check(routine, item, cfg, shadow, frontmatter, primary_body,
             is_personal=_is_personal(routine, frontmatter),
             exclude_titles=action_titles, src="mi",
             review_todo_id=review_todo))
-        if record.get("memory_owner_review_error"):
-            # The entry is merged (ids carried), but the candidates are not
-            # queued: fail the session so the next run queues them. The retry
-            # finds the merge done and writes nothing to the entry.
-            raise RuntimeError(
-                "owner action candidates could not be queued after the merge")
+        if record.get("memory_owner_queue_pending"):
+            log(f"routine={rid} mi WARN: owner candidates for "
+                f"{item['source_id']} not queued yet; retried next run")
     return record
 
 

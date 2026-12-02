@@ -18,9 +18,12 @@ actions the first one lacked, they go in their OWN row, keyed
 `#`), titled "<title> (also from MI)", with `parent_entry_id` naming the
 meeting entry and the same `review_todo_id`: the review reader skips a row it
 already relayed or resolved, so candidates appended to that row later would
-never be shown. `merge_candidates` keeps that second row current on a re-run,
-de-duplicated by `owner_todos.similar_action`; the review todo itself is never
-rewritten and no second one is filed.
+never be shown. The first row and the second share ONE `review_todo_id`.
+The second row also carries `review_hint` (verify against `parent_entry_id`)
+and, for a Mila recording, `recording_id`. `merge_candidates` keeps that second
+row current on a re-run (an exact repeat is dropped, a merely similar action
+is kept with `possible_duplicate`); the review todo itself is never rewritten
+and no second one is filed.
 
 Candidate text lives only here and in the review todo, never in logs.
 
@@ -111,10 +114,13 @@ def merge_candidates(path, key, new_candidates, exclude_keys=(), limit=None,
     The second capture of one meeting (see meeting_merge) adds its owner
     actions to the row the first capture filed, so the queue keeps one line
     per meeting with the merged count. Under the same exclusive lock as
-    `upsert`: the row is found by `key`, a candidate that is the same action
-    as one already in the row (the normalized-text hash `owner_todos.
-    action_key`, or `owner_todos.similar_action`), is in `exclude_keys` or
-    repeats an earlier one of `new_candidates` is dropped, and with `limit`
+    `upsert`: the row is found by `key`. A candidate with exactly the same
+    normalized text as one already in the row (`owner_todos.exact_action`),
+    in `exclude_keys` or repeating an earlier one of `new_candidates` is
+    dropped. One that is merely similar (`owner_todos.similar_action`, a
+    token-set Jaccard of 0.8 or more) is KEPT and marked
+    `possible_duplicate: <the other text>`: "ask Ann ... by Sunday" and "ask
+    Bob ... by Monday" score high, so the human review decides. With `limit`
     the new ones
     fill only the slots the row leaves (valid ones are never dropped, as in
     `owner_todos.cap_candidates`). Every other field of the row stays.
@@ -152,9 +158,14 @@ def merge_candidates(path, key, new_candidates, exclude_keys=(), limit=None,
         for cand in new_candidates:
             text = cand.get("text")
             if (owner_todos.action_key(text) in excluded
-                    or any(owner_todos.similar_action(text, other)
+                    or any(owner_todos.exact_action(text, other)
                            for other in known)):
                 continue
+            near = next((other for other in known
+                         if owner_todos.similar_action(text, other)), None)
+            if near is not None and not cand.get("possible_duplicate"):
+                # similar, not identical: kept, for the human review to judge
+                cand = dict(cand, possible_duplicate=near)
             known.append(text)
             fresh.append(cand)
         if limit is not None:

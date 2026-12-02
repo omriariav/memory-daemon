@@ -47,7 +47,7 @@ import re
 import time
 from pathlib import Path
 
-from . import action_review_queue, owner_todos, personal, state
+from . import action_review_queue, claude_bridge, owner_todos, personal, state
 from .shell import log, utc_now_iso
 
 SOURCES = {"mi": "MI", "mila": "Mila"}
@@ -546,9 +546,12 @@ def file_review(routine, *, base_dir, entry_id, meeting_source_id,
     reader relays it as a separate short line. That row is used whenever the
     meeting already has a review: a queue row under the entry id, or a review
     todo found for it (`review_todo_id`, from `review_context_full`). A
-    candidate that is the same action as one in the first row, an action
-    todo title (`exclude_titles`) or this row (hash or `similar_action`) is
-    dropped. Only when no capture filed a review for the meeting yet is the
+    candidate with exactly the same normalized text as one in the first row,
+    an action todo title (`exclude_titles`) or this row is dropped; a merely
+    similar one (`similar_action`) is kept and marked `possible_duplicate`
+    for the human review. The row carries `review_hint`, shares the first
+    row's `review_todo_id`, and (for Mila) has the `recording_id`. Only when
+    no capture filed a review for the meeting yet is the
     first one filed here, through the usual review path. The CLI never
     rewrites an open todo, so the existing review todo stays the pointer.
     Never raises for queue or store trouble; returns ledger fields
@@ -574,10 +577,17 @@ def file_review(routine, *, base_dir, entry_id, meeting_source_id,
     known = list(exclude_titles) + [
         c.get("text") for c in (first or {}).get("candidates") or []
         if isinstance(c, dict)]
-    candidates = [
-        c for c in candidates
-        if not any(owner_todos.similar_action(c.get("text"), t)
-                   for t in known)]
+    kept = []
+    for cand in candidates:
+        text = cand.get("text")
+        if any(owner_todos.exact_action(text, t) for t in known):
+            continue  # the very same action: dropped
+        near = next((t for t in known
+                     if owner_todos.similar_action(text, t)), None)
+        # similar is not the same ("ask Ann ... Sunday" / "ask Bob ...
+        # Monday"): kept, flagged for the human review
+        kept.append(dict(cand, possible_duplicate=near) if near else cand)
+    candidates = kept
     if not candidates:
         return {"memory_owner_review_queue": "unchanged",
                 "merge_candidates_added": 0}
@@ -587,7 +597,8 @@ def file_review(routine, *, base_dir, entry_id, meeting_source_id,
             routine, path, entry_id=entry_id,
             source_id=(first or {}).get("source_id") or meeting_source_id,
             src=src, title=title, date=date, candidates=candidates,
-            owner_slug=owner_slug, todo_id=todo_id, redact=redact)
+            owner_slug=owner_slug, todo_id=todo_id, redact=redact,
+            recording_id=recording_id)
     out = memory_sink.file_action_review(
         routine, meeting_source_id=meeting_source_id,
         meeting_entry_id=entry_id, source_kind=source_kind,
@@ -599,7 +610,8 @@ def file_review(routine, *, base_dir, entry_id, meeting_source_id,
 
 
 def _file_second_row(routine, path, *, entry_id, source_id, src, title, date,
-                     candidates, owner_slug, todo_id, redact):
+                     candidates, owner_slug, todo_id, redact,
+                     recording_id=None):
     rid = routine.get("id")
     limit = owner_todos.max_per_item(routine)
     kept, trimmed = owner_todos.cap_candidates(candidates, limit)
@@ -618,10 +630,16 @@ def _file_second_row(routine, path, *, entry_id, source_id, src, title, date,
         if outcome == "missing":
             row = action_review_queue.build_row(
                 meeting_entry_id=key, review_todo_id=todo_id,
-                source_id=source_id, source_kind=src, recording_id=None,
+                source_id=source_id, source_kind=src,
+                recording_id=recording_id if src == "mila" else None,
                 title=row_title, date=date, at=utc_now_iso(),
                 candidates=rows)
             row["parent_entry_id"] = entry_id
+            row["review_hint"] = (
+                f"Verify against the meeting entry {entry_id} "
+                "(parent_entry_id): this row holds only what the "
+                f"{SOURCES[src]} capture of the same meeting added; it "
+                "shares the first row's review todo.")
             outcome, added = action_review_queue.upsert(path, row), len(rows)
     except (OSError, ValueError) as exc:
         log(f"routine={rid} owner-todos review WARN: queue write failed: "
@@ -675,7 +693,7 @@ def _state_path(base_dir):
 
 def load_state(base_dir):
     """{"events": {...}, "attempts": {...}} (empty when absent or unreadable)."""
-    empty = {"events": {}, "attempts": {}}
+    empty = {"events": {}, "attempts": {}, "pending": {}}
     if not base_dir:
         return empty
     try:
@@ -751,6 +769,133 @@ def note_body(base_dir, event_id, entry_id, body):
         if isinstance(row, dict) and row.get("entry_id") == entry_id:
             row.update(body_hash=body_hash(body), at=utc_now_iso())
             _save_state(base_dir, data)
+
+
+def mark_hand_edited(base_dir, event_id, entry_id):
+    """Remember that the entry of this event was edited by hand, for good: a
+    later capture appends to it instead of rewriting it, whatever the body
+    hash says (an append changes the hash, and the owner's edits remain)."""
+    if not base_dir or not event_id:
+        return
+    with _state_lock(base_dir):
+        data = load_state(base_dir)
+        row = data["events"].get(event_id)
+        if isinstance(row, dict) and row.get("entry_id") == entry_id \
+                and not row.get("hand_edited"):
+            row["hand_edited"] = True
+            _save_state(base_dir, data)
+
+
+# --- a correction appended to a hand-edited entry ---------------------------------------
+
+_CORRECTION = re.compile(
+    r"^## Mila correction \((?P<date>[^)\n]*)\)\n"
+    r"<!-- meeting-merge:begin correction (?P<ver>[^\n]*?) -->\n"
+    r".*?^<!-- meeting-merge:end correction (?P=ver) -->[ \t]*$",
+    re.S | re.M)
+
+
+def has_correction(body, version):
+    """Whether `body` already holds the correction of this recording version."""
+    return any(m.group("ver") == _clean(version)
+               for m in _CORRECTION.finditer(body))
+
+
+def append_correction(body, version, day, corrected):
+    """`body` with the corrected capture appended as its own marker section,
+    `## Mila correction (<day>)`. Nothing before it changes; the version (the
+    candidate id, which carries the recording's content hash) in the markers
+    makes a re-run append nothing."""
+    ver = _clean(version)
+    lines = [f"## Mila correction ({_clean(day)})",
+             f"<!-- meeting-merge:begin correction {ver} -->",
+             str(corrected).strip().replace("<!--", "").replace("-->", ""),
+             f"<!-- meeting-merge:end correction {ver} -->"]
+    return append_section(body, "\n".join(lines))
+
+
+# --- owner candidates that could not be queued: retried on the next run -------------
+
+PENDING_FIELDS = ("entry_id", "meeting_source_id", "source_kind",
+                  "recording_id", "title", "date", "candidates", "owner_slug",
+                  "is_personal", "src", "review_todo_id", "exclude_titles")
+
+
+def queue_review(routine, **kw):
+    """`file_review`, with a pending record when the queue write fails: the
+    event is settled once the merge has written its source ids, so the
+    session is never offered again; the candidates are kept in the merge
+    ledger and `drain_pending` queues them at the start of a later run."""
+    out = file_review(routine, **kw)
+    if out.get("memory_owner_review_error"):
+        add_pending(kw.get("base_dir"), routine, kw)
+        out["memory_owner_queue_pending"] = 1
+    return out
+
+
+def add_pending(base_dir, routine, kw):
+    if not base_dir:
+        return
+    rid = routine.get("id")
+    key = f"{kw['entry_id']}:{kw['src']}"
+    record = {k: kw.get(k) for k in PENDING_FIELDS}
+    record.update(routine={"id": rid, "memory": routine.get("memory")},
+                  attempts=0, at=utc_now_iso())
+    with _state_lock(base_dir):
+        data = load_state(base_dir)
+        old = data["pending"].get(key)
+        if isinstance(old, dict):
+            record["attempts"] = int(old.get("attempts", 0))
+        data["pending"][key] = record
+        _save_state(base_dir, data)
+    log(f"routine={rid} owner-todos review: {len(kw.get('candidates') or [])} "
+        f"candidate(s) of {kw['entry_id']} ({kw['src']}) not queued; kept "
+        "for the next run")
+
+
+def drain_pending(base_dir):
+    """Queue the candidates of earlier failed queue writes (the start of a
+    run). Each record is tried with the same de-duplication as the first
+    time and dropped once it is queued, or after MAX_ATTEMPTS failures
+    (logged, ids and counts only). Returns how many were queued. Never
+    raises for queue trouble."""
+    if not base_dir:
+        return 0
+    pending = load_state(base_dir)["pending"]
+    queued = 0
+    for key in sorted(pending):
+        rec = pending[key]
+        if not isinstance(rec, dict) or not isinstance(rec.get("routine"), dict):
+            outcome = "drop"
+        else:
+            snap = rec["routine"]
+            routine = {"id": snap.get("id"), "memory": snap.get("memory")}
+            kw = {k: rec.get(k) for k in PENDING_FIELDS}
+            try:
+                out = file_review(routine, base_dir=base_dir, **kw)
+            except Exception as exc:
+                if isinstance(exc, claude_bridge.GUARD_STOPS):
+                    raise
+                out = {"memory_owner_review_error": 1}
+            outcome = "retry" if out.get("memory_owner_review_error") else "ok"
+        with _state_lock(base_dir):
+            data = load_state(base_dir)
+            row = data["pending"].get(key)
+            if not isinstance(row, dict):
+                continue
+            if outcome == "ok":
+                data["pending"].pop(key)
+                queued += 1
+                log(f"merge: queued the pending owner candidates of {key}")
+            else:
+                row["attempts"] = int(row.get("attempts", 0)) + 1
+                if outcome == "drop" or row["attempts"] >= MAX_ATTEMPTS:
+                    data["pending"].pop(key)
+                    log(f"merge WARN: owner candidates of {key} could not be "
+                        f"queued after {row['attempts']} attempt(s); "
+                        "dropped (they stay in the entry's section)")
+            _save_state(base_dir, data)
+    return queued
 
 
 def attempts(base_dir, key):

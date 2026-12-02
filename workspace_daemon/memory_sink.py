@@ -1841,8 +1841,11 @@ def _meeting_write_lock(item, meta):
 
 
 def _keep_merged_sections(store, source_id, etype, item, body, rid):
-    """(body to write, hold) for a meeting capture; `hold` is None or
-    `(entry id, reason)`: the capture must not write.
+    """(body to write, action) for a meeting capture; `action` is None or
+    `("hold", entry id, reason)`: the capture must not write (and is retried,
+    at most 3 times per recording); `("append", entry id, title)`: `body` is
+    the entry's own text plus the corrected capture as its own section, and
+    the title stays; `("done", entry id)`: that correction is already there.
 
     Finds the entry the CLI would write to: among the entries that carry
     `source_id`, the earliest `(date, id)` one of the same type, else, when
@@ -1855,12 +1858,14 @@ def _keep_merged_sections(store, source_id, etype, item, body, rid):
     - `merged-by-<this source>` tags the entry: this source was itself folded
       into an entry another capture owns (`folded`);
     - the id is also carried by an old note tagged `merged` (a backfilled
-      MI check note): the store would have two targets (`shared_id`);
-    - the merge ledger holds the entry and its body hash differs from the
-      stored body: a hand edit, which a rewrite would destroy
-      (`hand_edited`).
-    A held capture is retried on the next run. An unreadable store changes
-    nothing (the CLI stays the authority, as in `capture_guard`)."""
+      MI check note): the store would have two targets (`shared_id`).
+    When the merge ledger holds the entry and its body hash differs from the
+    stored body (or the entry was marked hand-edited before), the owner's
+    edits must survive and the correction must not be lost: nothing is
+    rewritten and nothing is held; the corrected capture is appended as
+    `## Mila correction (<date>)`, once per recording version. An unreadable
+    store changes nothing (the CLI stays the authority, as in
+    `capture_guard`)."""
     if not (source_id and owner_todos.is_meeting_item(item)):
         return body, None
     own = item.get("source_kind") or ""
@@ -1881,7 +1886,7 @@ def _keep_merged_sections(store, source_id, etype, item, body, rid):
     superseded = [r for r in rows if isinstance(r[2].get("tags"), list)
                   and meeting_merge.SUPERSEDED_TAG in r[2]["tags"]]
     if len(rows) >= 2 and superseded:
-        return body, ((superseded[0][1], "shared_id"))
+        return body, ("hold", superseded[0][1], "shared_id")
     same = [r for r in rows if r[2].get("type") == etype]
     if same:
         target = same[0]
@@ -1892,13 +1897,24 @@ def _keep_merged_sections(store, source_id, etype, item, body, rid):
     _date, entry_id, frontmatter, existing = target
     tags = frontmatter.get("tags")
     if isinstance(tags, list) and meeting_merge.MERGED_TAG.format(own) in tags:
-        return body, (entry_id, "folded")
+        return body, ("hold", entry_id, "folded")
     event_id = (item.get("frontmatter") or {}).get("calendar_event_id")
     last = meeting_merge.event_record(llm_base_dir(), event_id) \
         if isinstance(event_id, str) and event_id else {}
-    if (last.get("entry_id") == entry_id and last.get("body_hash")
-            and last["body_hash"] != meeting_merge.body_hash(existing)):
-        return body, (entry_id, "hand_edited")
+    if last.get("entry_id") == entry_id and (
+            last.get("hand_edited")
+            or (last.get("body_hash")
+                and last["body_hash"] != meeting_merge.body_hash(existing))):
+        # Edited by hand since the daemon's last write: not rewritten, not
+        # held. The corrected capture is appended as its own marker section
+        # (once per recording version).
+        version = str(item.get("id") or source_id)
+        if meeting_merge.has_correction(existing, version):
+            return body, ("done", entry_id)
+        day = utc_now_iso()[:10]
+        return (meeting_merge.append_correction(
+            existing.strip(), version, day, body),
+            ("append", entry_id, str(frontmatter.get("title") or "")))
     return meeting_merge.carry_sections(existing, body, own), None
 
 
@@ -2466,20 +2482,54 @@ def capture(routine, item, summary, dry_run=False):
         # A meeting entry may carry a section the other recording source
         # folded in (see meeting_merge): rewriting the entry keeps it, and a
         # source that was itself folded into the entry never rewrites it.
-        body, hold = _keep_merged_sections(
+        body, action = _keep_merged_sections(
             store, source_id, etype, item, body, rid)
-        if hold:
+        if action and action[0] == "hold":
             # Held, not settled: the next run decides again (a Mila capture
-            # then takes the merge path), so the correction is not lost.
+            # then takes the merge path), so the correction is not lost. At
+            # most MAX_ATTEMPTS times per recording, then it settles.
+            _kind, hold_id, why = action
+            count = meeting_merge.bump_attempts(
+                llm_base_dir(), f"hold:{source_id}")
+            if count >= meeting_merge.MAX_ATTEMPTS:
+                log(f"routine={rid} memory: {source_id} not written, entry "
+                    f"{hold_id} is a merged record ({why}); held "
+                    f"{count} times, settled as skipped_merge_hold")
+                return {
+                    "memory": "skipped_merge_hold",
+                    "memory_entry_id": hold_id,
+                    "memory_source_id": source_id,
+                    "memory_merge_hold": why,
+                }
             log(f"routine={rid} memory: {source_id} not written, entry "
-                f"{hold[0]} is a merged record ({hold[1]}); held")
+                f"{hold_id} is a merged record ({why}); held "
+                f"(attempt {count} of {meeting_merge.MAX_ATTEMPTS})")
             return {
                 "memory": "held_merged_entry",
                 "memory_held": True,
-                "memory_entry_id": hold[0],
+                "memory_entry_id": hold_id,
                 "memory_source_id": source_id,
-                "memory_merge_hold": hold[1],
+                "memory_merge_hold": why,
             }
+        if action and action[0] == "done":
+            log(f"routine={rid} memory: {source_id} was already appended to "
+                f"the hand-edited entry {action[1]}; nothing to write")
+            return {
+                "memory": "unchanged",
+                "memory_entry_id": action[1],
+                "memory_source_id": source_id,
+                "memory_merge_correction": "present",
+            }
+        if action and action[0] == "append":
+            # The owner edited this merged entry: its title and text stay; the
+            # corrected capture rides along as its own section (`body` is
+            # now the old text plus that section).
+            title = action[2] or title
+            args[args.index("--title") + 1] = title
+            meeting_merge.mark_hand_edited(
+                llm_base_dir(), meta.get("calendar_event_id"), action[1])
+            log(f"routine={rid} memory: {action[1]} was edited by hand; "
+                "appending the corrected capture as its own section")
         r = _cli(store, args, stdin_text=body, timeout=300)
         # Failures of this thread are recorded under the id the item derives,
         # so the runner clears them by that id once the derived capture

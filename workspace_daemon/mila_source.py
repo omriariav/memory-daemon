@@ -750,6 +750,17 @@ def has_pending(source, ledger):
 
 def candidates(source):
     """List manual recordings first, then completed indexed Mila recordings."""
+    try:
+        # Owner candidates an earlier merge could not queue (see
+        # meeting_merge.queue_review): retried first (never in a dry run or a
+        # count) and never stopping the listing.
+        if not (source.get("_dry_run") or source.get("_count_only")):
+            meeting_merge.drain_pending(llm.base_dir())
+    except claude_bridge.GUARD_STOPS:
+        raise
+    except Exception as exc:
+        log(f"mila WARN pending owner candidates not drained "
+            f"({type(exc).__name__})")
     found = {}
     zone = ZoneInfo(source.get("calendar_timezone", "UTC"))
     app = app_summary_settings(source)
@@ -1979,6 +1990,36 @@ def _mi_captures(routine):
     return found
 
 
+def _folded_into(routine, source_id):
+    """Entry id of the MI entry this recording was folded into (it carries the
+    recording's source id and the `merged-by-mila` tag), or None. One pass
+    over the store per run, cached in the run state; a read error is None
+    (the merge ledger and the capture guard still protect the entry)."""
+    from . import memory_sink  # late: keep imports acyclic
+    store = memory_sink.memory_cfg(routine).get("store")
+    if not store or not source_id:
+        return None
+    cache = _run_state().setdefault("folded", {})
+    if store not in cache:
+        found = {}
+        try:
+            for frontmatter, _body in memory_sink._store_entries(
+                    store, needles=("merged-by-mila",)):
+                tags = frontmatter.get("tags")
+                entry_id = frontmatter.get("id")
+                if not (isinstance(tags, list) and "merged-by-mila" in tags
+                        and isinstance(entry_id, str) and entry_id):
+                    continue
+                for sid in frontmatter.get("source_ids") or []:
+                    if isinstance(sid, str) and sid.startswith("mila:") \
+                            and ":" not in sid[5:] and "#" not in sid:
+                        found.setdefault(sid, entry_id)
+        except (OSError, UnicodeError, yaml.YAMLError):
+            found = {}
+        cache[store] = found
+    return cache[store].get(source_id)
+
+
 def _captured_by_mi(routine, source, event_id):
     """Entry id of an MI-only capture of this calendar event, or None. Only
     looked up when an MI routine exists (the runner sets `_mi_enabled`)."""
@@ -2038,6 +2079,12 @@ def match_calendar(routine, source, item):
             reason="waiting for primary capture",
         )
     taken = _captured_by_mi(routine, source, event["id"])
+    if not taken and source.get("_mi_enabled"):
+        # A recording already folded into an MI entry (a read error hid the
+        # `mi-gcal` lookup above, or a recording is corrected): it folds again
+        # instead of being captured as an entry of its own, before any
+        # analysis call.
+        taken = _folded_into(routine, item.get("source_id"))
     if taken:
         # MI captured this meeting alone while the recording was held; one
         # meeting entry (and one review todo) is enough. The runner calls
@@ -2180,21 +2227,17 @@ def _merge_into_primary(routine, source, item, entry_id, event_id, base_dir,
            "merge_counts": counts}
     review = meeting_merge.review_candidates(routine, item, diff, "mila")
     if review:
-        out.update(meeting_merge.file_review(
+        # A failed queue write is kept as a pending record in the merge
+        # ledger and queued at the start of a later run (`drain_pending`):
+        # the ledger row below settles this recording.
+        out.update(meeting_merge.queue_review(
             routine, base_dir=base_dir, entry_id=entry_id,
             meeting_source_id=primary_sid or entry_id, source_kind="mi",
-            recording_id=None, title=title,
+            recording_id=meta.get("mila_recording_id"), title=title,
             date=str(frontmatter.get("date") or item.get("date") or ""),
             candidates=review[0], owner_slug=review[1],
             is_personal=meeting_merge.is_personal(routine, frontmatter),
             exclude_titles=titles, src="mila", review_todo_id=review_todo))
-        if out.get("memory_owner_review_error"):
-            # The entry is merged (ids carried) but the candidates are not
-            # queued: fail so the next run queues them (counted; after 3
-            # failures the old outcome is kept). The retry finds the merge
-            # done and writes nothing to the entry.
-            raise RuntimeError(
-                "owner action candidates could not be queued after the merge")
     return out
 
 

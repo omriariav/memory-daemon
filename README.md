@@ -2079,19 +2079,28 @@ holds for the calendar event:
     added (ledger `merge_section: none`).
   - No second review todo. The owner's new action items (as above: owner
     names, `max_per_item`, grounded in the MI transcript) are de-duplicated
-    against the first row's candidates and the Mila action todos (the same
-    normalized text, or a token-set Jaccard of 0.8 or more), then go into
-    their OWN queue row, keyed `<meeting entry id>:mi`, titled
-    `<title> (also from MI)`, with `parent_entry_id` and the first row's
-    `review_todo_id`. They are not appended to the first row: the review
-    reader skips a row it already relayed or resolved, so candidates added
-    there later would never be shown. (The key uses `:` because the reader's
-    id pattern has no `#`.) The Mila review todo stays the pointer: the store
-    never rewrites an open todo. Only when no capture filed a review for the
-    meeting yet (no row and no review todo) is the first one filed (one todo,
-    one row). A queue write that fails after the merge fails the session: the
-    retry finds the merge done, writes nothing to the entry and queues the
-    candidates (it compares the entry without MI's own section). With
+    against the first row's candidates and the Mila action todos: only a
+    candidate with exactly the same normalized text is dropped. One that is
+    merely similar (a token-set Jaccard of 0.8 or more: "ask Ann ... by
+    Sunday" and "ask Bob ... by Monday" score high) is kept and marked
+    `possible_duplicate: <the other action's text>` in the row, so the human
+    review decides. The kept candidates go into their OWN queue row, keyed
+    `<meeting entry id>:mi`, titled `<title> (also from MI)`, with
+    `parent_entry_id`, a `review_hint` (verify against `parent_entry_id`) and
+    the first row's `review_todo_id`: **both rows share ONE review todo**. They
+    are not appended to the first row: the review reader skips a row it already
+    relayed or resolved, so candidates added there later would never be shown.
+    (The key uses `:` because the reader's id pattern has no `#`.) The Mila
+    review todo stays the pointer: the store never rewrites an open todo. Only
+    when no capture filed a review for the meeting yet (no row and no review
+    todo) is the first one filed (one todo, one row). A queue write that fails
+    after the merge does not fail the session (the merge has written MI's ids,
+    so the event counts as settled and the session is never offered again):
+    the candidates are kept as a pending record in `state/meeting-merge.json`
+    (the entry id, the candidates, an attempt count) and queued, with the same
+    de-duplication, at the start of the next MI and Mila listings (not in a dry
+    run), at most 3 attempts; then the record is dropped with a log line (ids
+    and counts only) and the actions stay in the entry's section. With
     `owner_todos` in `mode: file`, the new actions stay in the section only,
     and a log line says so.
   - The diff prompt asks for every item in the language of the entry being
@@ -2106,8 +2115,8 @@ holds for the calendar event:
     the entry, the merged sources and the body hash of the daemon's last
     write. A merge only ever appends, so it never destroys a hand edit; a body
     that no longer matches is logged. A Mila capture that would REWRITE such
-    an entry is held instead (see "A Mila re-correction of an entry Mila
-    owns"). `state/meeting-merge-locks/` holds the per-event lock files; a lock
+    an entry appends its correction instead (see "A Mila re-correction of an
+    entry Mila owns"). `state/meeting-merge-locks/` holds the per-event lock files; a lock
     held longer than 90 s is retried on the next run and does not count as an
     attempt.
   - `shadow: true` logs the would-be merge (`would_write.merge_into`) and
@@ -2206,8 +2215,9 @@ ONE `## Also captured by Mila` section is appended: decisions, actions and
 facts MI lacks with the speaker names Mila keeps (`- (Jane Doe) ...`), and a
 `### Differs` list (`Mila: ... / MI: ...`). New owner actions (the Mila
 routine's `owner_todos` block, `mode: review`) go into their own row
-`<MI entry id>:mila` (titled `<title> (also from Mila)`), never a second
-review todo, as above. A re-corrected transcript replaces this
+`<MI entry id>:mila` (titled `<title> (also from Mila)`, with the Mila
+`recording_id`, `parent_entry_id` and `review_hint`, sharing the MI review
+todo's id), never a second review todo, as above. A re-corrected transcript replaces this
 section only (compared against the entry without its own old section); the MI
 body and anything written after the section stay. The ledger row keeps
 `duplicate_of` and adds `meeting_merged`, `merge_section` and `merge_counts`.
@@ -2224,14 +2234,25 @@ to the new body (read under the same per-event lock). The entry it rewrites is
 the one the store would write to: the earliest same-type entry carrying the
 source id, or, when every carrier is a note, the earliest one (the store
 retypes a lone note in place), so a changed entry type keeps the section too.
+When the merge ledger holds the entry and its body hash differs from the stored
+body (the owner edited it), the capture neither rewrites nor holds: the owner's
+text and title stay, and the corrected capture is appended as its own section,
+`## Mila correction (<date>)`, between markers that carry the recording
+version (the candidate id, which includes the content hash). The same version
+appends nothing again, a newer one appends another section, and the entry is
+marked hand-edited in the ledger for good (an append changes the body hash, but
+the owner's edits remain, so later corrections append too). Nothing is lost and
+no analysis call repeats.
+
 The capture is HELD (outcome `held_merged_entry`, `memory_held`: not settled,
-retried next run, nothing written) in three cases: the entry carries
-`merged-by-mila` (a recording folded into an MI entry never rewrites it; the
-next run takes the merge path, so the correction is not lost); the source id
-is also carried by a backfilled note tagged `merged`; or the merge ledger holds
-the entry and its body hash differs from the stored body (a hand edit, which a
-rewrite would destroy). To let the daemon rewrite a hand-edited entry again,
-remove that event's row from `state/meeting-merge.json`.
+nothing written) in two cases: the entry carries `merged-by-mila` (a recording
+folded into an MI entry never rewrites it), or the source id is also carried by
+a backfilled note tagged `merged`. A held recording is retried at most 3 times;
+the third time it settles as `skipped_merge_hold` with a log line. The common
+route to `merged-by-mila` is avoided up front: before any analysis call,
+`match_calendar` looks the recording up (one store pass per run) and, when it
+was already folded into an MI entry, takes the merge path even if the
+`mi-gcal` lookup failed open.
 
 **Fallback matches.** A title-and-date (fallback) match never merges: a wrong
 merge is worse than two records, so MI keeps writing the separate `MI check`
