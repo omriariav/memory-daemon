@@ -2996,10 +2996,14 @@ model. Three config-driven guards, all safe by default:
     error (entry ids, paths, source ids, dates and numbers stripped) on two or
     more candidates in one run (a store-wide outage). Whether a failure parks
     is decided at the end of the run, once that is known. Each such run counts
-    as an **exempt run** of that candidate (`memory_outage_runs`): after
-    `max_error_attempts` of them within 24 hours the candidate is parked with
-    the reason `repeated outage`, so an error that merely looks like an outage
-    cannot burn model calls forever. A `FileNotFoundError` that names any
+    as an **exempt run** of that candidate (`memory_outage_runs`). A candidate
+    is parked with the reason `repeated outage` only when it has had at least
+    `max_error_attempts` exempt runs **and** its first exempt run is 24 hours
+    or more old, so an afternoon off the network parks nothing, while an error
+    that merely looks like an outage cannot burn model calls forever. While
+    exempt runs pile up, `status` lists the candidate as a `memory sink` issue
+    and, from 3 exempt runs, as `N memory outage retries`, so the routine's
+    `attention:` alert stays visible. A `FileNotFoundError` that names any
     other file is the candidate's own error and counts normally. A single
     candidate's failures still need the 30-minute span described above.
   - A near-duplicate refusal is not an error at all (it is settled as

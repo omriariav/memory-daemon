@@ -3308,6 +3308,9 @@ MEMORY_PARKED = "memory_error_parked"
 # A parked capture needs this many seconds between its first and its last
 # counted attempt: a few quick failures in a row are an outage, not a verdict.
 PARK_MIN_SPAN_SECONDS = 30 * 60
+# An outage-exempt candidate parks (as "repeated outage") only once its first
+# exempt run is this old, and it has had memory.max_error_attempts of them.
+OUTAGE_PARK_AFTER_SECONDS = 24 * 3600
 # Store trouble that says nothing about the candidate (the CLI cannot run, or
 # produced nothing, or the disk is full): it neither counts nor parks.
 _STORE_OUTAGE_MARKERS = (
@@ -3422,17 +3425,23 @@ def _exempt_run(prior, now, routine):
     """The prior dict after one more outage-exempt run, and whether the
     candidate has now had too many.
 
-    An outage neither counts toward the cap nor parks, but it is bounded:
-    memory.max_error_attempts exempt runs within 24 hours of the first park
-    the candidate with the reason "repeated outage", so a candidate whose
-    error merely looks like an outage cannot burn model calls forever.
+    An outage neither counts toward the cap nor parks, but it is bounded: a
+    candidate with at least memory.max_error_attempts exempt runs whose FIRST
+    exempt run is 24 hours or more old is parked with the reason "repeated
+    outage". So an afternoon off the network parks nothing (many runs, but
+    not a day), while an error that merely looks like an outage cannot burn
+    model calls forever. The count lives until a success or a new version.
     """
     prior = dict(prior)
-    age = _seconds_between(prior["outage_first"], now)
-    if prior["outage_first"] is None or age is None or age > 24 * 3600:
+    if prior["outage_first"] is None:
         prior["outage"], prior["outage_first"] = 0, now
     prior["outage"] += 1
-    return prior, prior["outage"] >= memory_sink.max_error_attempts(routine)
+    age = _seconds_between(prior["outage_first"], now)
+    exhausted = (
+        prior["outage"] >= memory_sink.max_error_attempts(routine)
+        and age is not None and age >= OUTAGE_PARK_AFTER_SECONDS
+    )
+    return prior, exhausted
 
 
 def _memory_failure(routine, processed, item_id, exc):
@@ -3447,7 +3456,8 @@ def _memory_failure(routine, processed, item_id, exc):
       refusal) parks at once.
     - A shared dependency failure (network, rate limit, sign-in) or store
       trouble (_is_store_outage) is an outage: it neither counts nor parks,
-      up to memory.max_error_attempts such runs within 24 hours (_exempt_run).
+      until it has had memory.max_error_attempts such runs over at least 24
+      hours (_exempt_run).
     - Any other failure counts. At memory.max_error_attempts counted attempts,
       spread over at least PARK_MIN_SPAN_SECONDS, the candidate is eligible to
       park; run() decides that at its end (_settle_memory_failures), when it

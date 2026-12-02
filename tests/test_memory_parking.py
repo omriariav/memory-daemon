@@ -877,10 +877,15 @@ class ParkingRunnerTest(unittest.TestCase):
             raise RuntimeError("tool call failed: connection refused")
 
         routine = self.routine(attempts=3)
-        for _ in range(2):
+        # An afternoon off the network: many exempt runs, well under a day.
+        for _ in range(12):  # 12 runs, 31 minutes apart: 5.7 hours
             self.run_once(routine, capture)
-        self.assertNotIn("memory", self.record())
-        self.run_once(routine, capture)
+        record = self.record()
+        self.assertNotIn("memory", record)
+        self.assertEqual(record["memory_outage_runs"], 12)
+        self.assertIn("memory_error", record)
+        # The first exempt run is now 24 hours old: parked.
+        self.run_once(routine, capture, step=19 * 60)
         parked = self.record()
         self.assertEqual(parked["memory"], "memory_error_parked")
         self.assertEqual(parked["memory_parked_reason"], "repeated outage")
@@ -888,16 +893,40 @@ class ParkingRunnerTest(unittest.TestCase):
         self.run_once(routine, capture)
         self.assertEqual(self.record()["memory"], "memory_error_parked")
 
-    def test_the_outage_allowance_restarts_after_a_day(self):
+    def test_a_day_old_outage_with_too_few_runs_does_not_park(self):
         def capture(routine, item, summary, dry_run=False):
             raise RuntimeError("tool call failed: connection refused")
 
-        routine = self.routine(attempts=2)
-        for _ in range(4):  # one exempt run a day: never two inside 24 hours
+        routine = self.routine(attempts=5)
+        for _ in range(3):  # a run a day: old enough, but only 3 of 5 runs
             self.run_once(routine, capture, step=25 * 60)
         record = self.record()
         self.assertNotIn("memory", record)
-        self.assertEqual(record["memory_outage_runs"], 1)
+        self.assertEqual(record["memory_outage_runs"], 3)
+
+    def test_exempt_runs_pile_up_as_a_visible_status_issue(self):
+        def capture(routine, item, summary, dry_run=False):
+            raise RuntimeError("tool call failed: connection refused")
+
+        routine = self.routine(attempts=9)
+
+        def issues():
+            stamp = state.load(self.base)[self.candidate_id()]["processed_at"]
+            now = datetime.datetime.strptime(
+                stamp, "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=datetime.timezone.utc).timestamp() + 60
+            [row] = status.routine_rows(
+                self.base, [routine], status.read_tick_history(
+                    self.base / "logs" / "run.log"), now=now)
+            return row["issues"]
+
+        for _ in range(2):
+            self.run_once(routine, capture)
+        self.assertNotIn("outage retries", issues())
+        self.assertIn("1 memory sink", issues())
+        self.run_once(routine, capture)
+        self.assertIn("1 memory outage retries", issues())
+        self.assertIn("1 memory sink", issues())
 
     def test_the_same_error_on_two_candidates_is_a_store_outage(self):
         self.versions[self.OTHER_ID] = "2026-07-28T09:00:00Z"
@@ -923,8 +952,11 @@ class ParkingRunnerTest(unittest.TestCase):
             return self.same_error(item)
 
         routine = self.routine(attempts=3)
-        for _ in range(3):
+        for _ in range(4):  # over three hours: nothing parks
             self.run_once(routine, capture)
+        for sid in (self.SOURCE_ID, self.OTHER_ID):
+            self.assertNotIn("memory", self.record(sid))
+        self.run_once(routine, capture, step=24 * 60)  # a day after the first
         for sid in (self.SOURCE_ID, self.OTHER_ID):
             parked = self.record(sid)
             self.assertEqual(parked["memory"], "memory_error_parked")

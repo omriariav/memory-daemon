@@ -370,6 +370,15 @@ class ReviewItemTest(CauseBase):
         self.assertEqual(event["title"],
                          "slack-direct needs attention: 1 memory parked")
 
+    def test_piled_up_outage_retries_keep_the_alert_visible(self):
+        state.save(self.base, {"a": {
+            "rule_id": "slack-direct", "processed_at": stamp(START),
+            "memory_error": "memory add failed (exit 1): no output",
+            "memory_outage_runs": 3}})
+        self.assertEqual(self.run_check(), ["attention:slack-direct"])
+        [event] = self.emitted()
+        self.assertIn("1 memory outage retries", event["details"]["issues"])
+
     def test_parked_alert_names_the_newest_parked_error(self):
         state.save(self.base, {
             "newer": {"rule_id": "slack-direct", "processed_at": stamp(START + 5),
