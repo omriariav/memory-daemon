@@ -6,22 +6,37 @@
 #   * the primary entry exists (it carries mila-gcal:<event id>, i.e.
 #     <primary_sources scheme>-gcal:<event id>, or the Mila receipts name it):
 #     one no-tools model call lists only what MI has and
-#     the Mila entry lacks or states differently, and a non-empty result is
-#     written as ONE note "MI check: <title>" that carries only its own id
-#     mi:<meetingId>:<sessionId> plus a note-only mi-check:<event id> link, and
-#     names the Mila entry in its body (never --follows).
-#     Nothing differs: nothing is written.
-#     The owner's own missed action items (owner_todos enabled, mode: review,
-#     owner_slug and owner_name set, below) also go to ONE review todo, "Review
-#     action items: MI check: <title>", filed like a Mila review todo (source
-#     id mi:<meetingId>:<sessionId>:review, so a re-run updates it in place);
-#     the owner closes or drops it in the inbox Tasks view. Interim, until the
-#     inbox has an accept / dismiss row for these items. Other people's items
-#     stay in the note only. Without that owner_todos setup, only the note.
+#     the Mila entry lacks or states differently.
+#     * Strong match (the session started within match_window_minutes of the
+#       event start): ONE record per meeting. The Mila entry is updated in
+#       place: MI's ids (mi:<meetingId>:<sessionId>, mi-check:<event id>) are
+#       added and ONE section "## Also captured by MI" is appended (new
+#       decisions, actions, facts, and a "Differs" list "Mila: ... / MI: ...");
+#       the existing body, date, title and type never change. Nothing new:
+#       only the ids are added. No second review todo: the owner's new action
+#       items (owner_todos enabled, mode: review, owner_slug and owner_name
+#       set, below) go into their own queue row "<entry id>:mi" (titled
+#       "<title> (also from MI)"; de-duplicated against the first row), so a
+#       row already relayed is not appended to.
+#       Mila's own later capture of an MI-only meeting is folded in the same way.
+#     * Fallback match (same title, same day, start outside the window): two
+#       records, as before. A non-empty result is written as ONE note "MI
+#       check: <title>" that carries only its own id
+#       mi:<meetingId>:<sessionId> plus a note-only mi-check:<event id> link,
+#       and names the Mila entry in its body (never --follows). Nothing
+#       differs: nothing is written. The owner's own missed action items go to
+#       ONE review todo, "Review action items: MI check: <title>", filed like a
+#       Mila review todo (source id mi:<meetingId>:<sessionId>:review, so a
+#       re-run updates it in place); the owner closes or drops it in the inbox
+#       Tasks view. Interim, until the inbox has an accept / dismiss row for
+#       these items. Other people's items stay in the note only. Without that
+#       owner_todos setup, only the note.
 #   * no primary entry within grace_minutes after the meeting ended: MI is the
 #     only record, so it is captured like any meeting (source id
 #     mi:<meetingId>:<sessionId>, linked as mi-gcal:<event id>) with the usual
-#     owner action-item review.
+#     owner action-item review. A Mila recording that arrives later is folded
+#     into that entry ("## Also captured by Mila", with speaker names), not
+#     dropped (the Mila routine's own analyze provider makes the one call).
 # A Mila-only meeting is untouched. Only one session per calendar event is
 # handled (a drop-and-rejoin makes two); a session that fails 3 times is
 # settled as failed.

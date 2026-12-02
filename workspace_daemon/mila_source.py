@@ -29,7 +29,8 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from . import calendar_cache, claude_bridge, llm, local_llm, transcripts
+from . import calendar_cache, claude_bridge, llm, local_llm, meeting_merge
+from . import transcripts
 from . import events as event_log
 from . import state as state_mod
 from .chat_text import redact_secrets
@@ -222,6 +223,9 @@ APP_SUMMARY_MODES = ("off", "hints")
 # Scheme of the second source id an accepted calendar match adds to the
 # meeting entry (`mila-gcal:<event id>`). Nothing else anchors on it.
 CALENDAR_LINK_SCHEME = "mila-gcal"
+# Rule-match reasons that count as a strong match for folding a recording into
+# an MI entry (see match_calendar / merge_into_primary).
+STRONG_MATCH_REASONS = ("title and time match",)
 APP_SUMMARY_KEYS = {
     "mode", "wait_minutes", "min_chars", "min_overlap", "item_min_overlap",
 }
@@ -746,6 +750,17 @@ def has_pending(source, ledger):
 
 def candidates(source):
     """List manual recordings first, then completed indexed Mila recordings."""
+    try:
+        # Owner candidates an earlier merge could not queue (see
+        # meeting_merge.queue_review): retried first (never in a dry run or a
+        # count) and never stopping the listing.
+        if not (source.get("_dry_run") or source.get("_count_only")):
+            meeting_merge.drain_pending(llm.base_dir())
+    except claude_bridge.GUARD_STOPS:
+        raise
+    except Exception as exc:
+        log(f"mila WARN pending owner candidates not drained "
+            f"({type(exc).__name__})")
     found = {}
     zone = ZoneInfo(source.get("calendar_timezone", "UTC"))
     app = app_summary_settings(source)
@@ -1975,6 +1990,53 @@ def _mi_captures(routine):
     return found
 
 
+def _folded_into(routine, source_id, event_id):
+    """Entry id of the MI entry this recording was folded into (it carries the
+    recording's source id and the `merged-by-mila` tag), or None. The entry
+    must also carry the calendar event the recording matches now
+    (`mi-gcal:<event>` or `mila-gcal:<event>`): a corrected recording whose
+    match moved to another event is never folded into the old entry (logged;
+    the capture guard then holds it, see memory_sink). One pass over the
+    store per run, cached in the run state; a read error is None (the merge
+    ledger and the capture guard still protect the entry)."""
+    from . import memory_sink  # late: keep imports acyclic
+    store = memory_sink.memory_cfg(routine).get("store")
+    if not store or not source_id or not event_id:
+        return None
+    cache = _run_state().setdefault("folded", {})
+    if store not in cache:
+        found = {}
+        try:
+            for frontmatter, _body in memory_sink._store_entries(
+                    store, needles=("merged-by-mila",)):
+                tags = frontmatter.get("tags")
+                entry_id = frontmatter.get("id")
+                if not (isinstance(tags, list) and "merged-by-mila" in tags
+                        and isinstance(entry_id, str) and entry_id):
+                    continue
+                ids = [s for s in frontmatter.get("source_ids") or []
+                       if isinstance(s, str)]
+                events = {
+                    s.split(":", 1)[1] for s in ids
+                    if s.startswith((f"{CALENDAR_LINK_SCHEME}:",
+                                     "mi-gcal:"))}
+                for sid in ids:
+                    if sid.startswith("mila:") and ":" not in sid[5:] \
+                            and "#" not in sid:
+                        found.setdefault(sid, (entry_id, events))
+        except (OSError, UnicodeError, yaml.YAMLError):
+            found = {}
+        cache[store] = found
+    hit = cache[store].get(source_id)
+    if hit is None:
+        return None
+    if event_id not in hit[1]:
+        log(f"mila: {source_id} was folded into {hit[0]} but now matches "
+            "another calendar event; not folded again")
+        return None
+    return hit[0]
+
+
 def _captured_by_mi(routine, source, event_id):
     """Entry id of an MI-only capture of this calendar event, or None. Only
     looked up when an MI routine exists (the runner sets `_mi_enabled`)."""
@@ -2007,12 +2069,14 @@ def match_calendar(routine, source, item):
         _rule_match(item, events, _slot_zone(source), owner)
         if source.get("match") else None
     )
+    strong = False
     if ruled is not None:
         event, reason = ruled
         match = {
             "matched": True, "event_id": event["id"],
             "confidence": "high", "reason": reason,
         }
+        strong = reason in STRONG_MATCH_REASONS
     else:
         accepted, match = _model_match(routine, source, item, events)
         if not accepted:
@@ -2032,10 +2096,22 @@ def match_calendar(routine, source, item):
             reason="waiting for primary capture",
         )
     taken = _captured_by_mi(routine, source, event["id"])
+    if not taken and source.get("_mi_enabled"):
+        # A recording already folded into an MI entry (a read error hid the
+        # `mi-gcal` lookup above, or a recording is corrected): it folds again
+        # instead of being captured as an entry of its own, before any
+        # analysis call.
+        taken = _folded_into(routine, item.get("source_id"), event["id"])
     if taken:
         # MI captured this meeting alone while the recording was held; one
-        # meeting entry (and one review todo) is enough.
-        return False, dict(match, duplicate_of=taken, reason="captured by mi")
+        # meeting entry (and one review todo) is enough. The runner calls
+        # `merge_into_primary` for `merge_into`: this recording is folded into
+        # that entry instead of being dropped. Only Mila's own strong match
+        # (a deterministic title-and-time match) folds; any other match keeps
+        # the old outcome (ledgered as captured by mi, nothing written).
+        extra = {"merge_into": taken} if strong else {}
+        return False, dict(match, duplicate_of=taken,
+                           reason="captured by mi", **extra)
     transcripts.accept_event(
         item, event, match["confidence"], match["reason"]
     )
@@ -2051,6 +2127,135 @@ def match_calendar(routine, source, item):
     entries[:] = [p for p in entries if p["source_id"] != item.get("source_id")]
     entries.append(dict(_item_trait(item), source_id=item.get("source_id")))
     return True, match
+
+
+def _primary_mi_source_id(frontmatter):
+    """The MI meeting source id of an entry (`mi:<meeting>:<session>`, never a
+    derived review / action id or a link), or None."""
+    for sid in frontmatter.get("source_ids") or []:
+        if (isinstance(sid, str) and sid.startswith("mi:")
+                and "#action-" not in sid and not sid.endswith(":review")
+                and not sid.endswith(":review:auto")):
+            return sid
+    return None
+
+
+def _transcript_only(body):
+    """The item body without the appended recording-app hints block."""
+    return body.split(f"\n\n--- {HINTS_HEADING} ---", 1)[0]
+
+
+def merge_into_primary(routine, source, item, match, base_dir):
+    """Fold this recording into the MI entry that already records its meeting.
+
+    Called by the runner for a match that carries `merge_into` (the entry id
+    of an MI-only capture of the same calendar event; see `match_calendar`).
+    One no-tools model call, through the routine's own `analyze` provider,
+    lists what the entry lacks or states differently, with the speaker names
+    Mila keeps; the entry is then updated in place (meeting_merge): this
+    recording's source ids (`mila:<uuid>`, `mila-gcal:<event id>` unless
+    `link_calendar_event` is false) are added and ONE `## Also captured by
+    Mila` section is appended. A re-corrected transcript replaces that
+    section and nothing else. The owner's new action items go into their
+    own queue row (`<entry id>:mila`); no second review todo.
+
+    Returns the ledger fields to add to the "captured by mi" record
+    (`meeting_merged`, `merge_section`, `merge_counts`, review fields), or
+    None to keep the old outcome (ledgered, nothing written): the merge was
+    refused (a source id another entry carries) or failed 3 times. Raises on
+    a failed call, an invalid diff or an unverifiable write (retried on the
+    next run, counted), and MergeLockBusy / budget stops (not counted)."""
+    from . import memory_sink  # late: keep imports acyclic
+    rid = routine.get("id")
+    key = item["source_id"]
+    entry_id, event_id = match["merge_into"], match["event_id"]
+    if meeting_merge.attempts(base_dir, key) >= meeting_merge.MAX_ATTEMPTS:
+        log(f"routine={rid} mila WARN: folding {key} into {entry_id} failed "
+            f"{meeting_merge.MAX_ATTEMPTS} times; ledgered as captured by "
+            "mi, nothing written")
+        return None
+    try:
+        out = _merge_into_primary(
+            routine, source, item, entry_id, event_id, base_dir, memory_sink)
+    except (meeting_merge.MergeLockBusy,) + claude_bridge.GUARD_STOPS:
+        raise
+    except Exception as exc:
+        count = meeting_merge.bump_attempts(base_dir, key)
+        log(f"routine={rid} mila: folding {key} into {entry_id} failed "
+            f"({type(exc).__name__}); attempt {count} of "
+            f"{meeting_merge.MAX_ATTEMPTS}")
+        raise
+    meeting_merge.clear_attempts(base_dir, key)
+    return out
+
+
+def _merge_into_primary(routine, source, item, entry_id, event_id, base_dir,
+                        memory_sink):
+    rid = routine.get("id")
+    meta = item.get("frontmatter") or {}
+    store = memory_sink.memory_cfg(routine).get("store")
+    got = memory_sink.read_entry(store, entry_id) if store else None
+    if got is None:
+        raise RuntimeError(f"MI entry {entry_id} cannot be read from the store")
+    frontmatter, body = got
+    primary_sid = _primary_mi_source_id(frontmatter)
+    review_body, titles, review_todo = (
+        meeting_merge.review_context_full(store, primary_sid)
+        if primary_sid else ("", [], None))
+    # A re-corrected transcript is compared with the entry without its own
+    # earlier section, or its own old points would count as already known.
+    view = meeting_merge.replace_section(body, "mila", None)
+    title = str(frontmatter.get("title") or item.get("title") or "")
+    transcript = _transcript_only(item["body"])
+    redact = meeting_merge.redactor(routine)
+    prompt = meeting_merge.build_prompt(
+        "mila", transcript, title, view, review_body, titles,
+        memory_sink.owner_todos.owner_names(routine))
+    answer = llm.analyze(routine, prompt)
+    try:
+        diff = meeting_merge.parse_diff(answer, "mila")
+    except meeting_merge.DiffInvalid as exc:
+        raise RuntimeError(f"Mila diff invalid: {exc}") from None
+    diff = meeting_merge.dedupe(
+        meeting_merge.map_text(diff, redact),
+        meeting_merge.known_lines(view, review_body, "\n".join(titles)))
+    counts = meeting_merge.counts_of(diff)
+    has_diff = any(counts.values())
+    links = ([f"{CALENDAR_LINK_SCHEME}:{event_id}"]
+             if source.get("link_calendar_event", True) else [])
+    known = meeting_merge.known_slugs(store)
+    owner_slug = memory_sink.owner_todos.cfg(routine).get("owner_slug")
+    people = meeting_merge.people_from_names(
+        list(meta.get("mila_speaker_names") or [])
+        + meeting_merge.speaker_names(transcript), known,
+        exclude={owner_slug} if owner_slug else ())
+    result = meeting_merge.merge_into_entry(
+        routine, base_dir=base_dir, event_id=event_id, entry_id=entry_id,
+        src="mila", source_id=item["source_id"], link_ids=links,
+        diff=diff if has_diff else None, people_new=people, replace=True)
+    if result["result"] == "refused":
+        log(f"routine={rid} mila: merge into {entry_id} refused "
+            f"({result.get('why')}); ledgered as captured by mi")
+        return None
+    summary = ", ".join(f"{k}={v}" for k, v in counts.items())
+    log(f"routine={rid} mila: {result['result']} into {entry_id} "
+        f"({summary}), section {result['section']}")
+    out = {"meeting_merged": entry_id, "merge_section": result["section"],
+           "merge_counts": counts}
+    review = meeting_merge.review_candidates(routine, item, diff, "mila")
+    if review:
+        # A failed queue write is kept as a pending record in the merge
+        # ledger and queued at the start of a later run (`drain_pending`):
+        # the ledger row below settles this recording.
+        out.update(meeting_merge.queue_review(
+            routine, base_dir=base_dir, entry_id=entry_id,
+            meeting_source_id=primary_sid or entry_id, source_kind="mi",
+            recording_id=meta.get("mila_recording_id"), title=title,
+            date=str(frontmatter.get("date") or item.get("date") or ""),
+            candidates=review[0], owner_slug=review[1],
+            is_personal=meeting_merge.is_personal(routine, frontmatter),
+            exclude_titles=titles, src="mila", review_todo_id=review_todo))
+    return out
 
 
 def dry_run_description(item):

@@ -1093,7 +1093,10 @@ class MilaYieldsToMiTest(unittest.TestCase):
         totals = {"errors": 0, "skipped": 0, "processed": 0, "matched": 0}
         routine = dict(self.routine, analyze={"provider": "claude",
                                               "model": "sonnet"})
+        # The merge hook declines (refused or out of attempts): the old outcome.
         with mock.patch.object(runner.llm, "analyze") as analyze, \
+                mock.patch.object(mila_source, "merge_into_primary",
+                                  return_value=None), \
                 mock.patch.object(mila_source, "write_receipt"):
             record = runner._process(
                 routine, self.source, {"id": item["id"], "title": "t"},
@@ -1455,6 +1458,9 @@ class CrossCheckTest(MiBase):
             p.start()
         candidate = self.list_candidates()[0]
         self.item = self.fetch(candidate)
+        # These tests cover the separate-note path, which a fallback (title
+        # and date) match keeps; a strong match merges (test_meeting_merge).
+        self.item["frontmatter"]["mi_match"] = "date"
 
     def tearDown(self):
         for p in self.patches2:
@@ -1808,6 +1814,8 @@ class OwnerReviewTest(MiBase):
         for p in self.patches2:
             p.start()
         self.item = self.fetch(self.list_candidates()[0])
+        # The separate-note path (a fallback match keeps it); see CrossCheckTest.
+        self.item["frontmatter"]["mi_match"] = "date"
 
     def tearDown(self):
         for p in self.patches2:

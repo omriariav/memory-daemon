@@ -2960,6 +2960,15 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
         if not accepted and calendar_match.get("duplicate_of"):
             # Another overlapping recording already supplies this meeting's
             # memory; ledger this one as a duplicate without any analysis.
+            # An MI-only entry of the same event (`merge_into`) gets this
+            # recording folded into it instead (one model call, see
+            # mila_source.merge_into_primary); the ledger row also marks the
+            # event merged. A failure raises: the recording is retried.
+            merged = {}
+            merge_hook = getattr(transcript_module, "merge_into_primary", None)
+            if calendar_match.get("merge_into") and merge_hook is not None:
+                merged = merge_hook(
+                    routine, source, item, calendar_match, base_dir) or {}
             record = {
                 "rule_id": rid,
                 "source_kind": source["kind"],
@@ -2967,6 +2976,7 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
                 "processed_at": utc_now_iso(),
                 "duplicate_of": calendar_match["duplicate_of"],
                 "calendar_event_id": calendar_match["event_id"],
+                **merged,
             }
             if handler_id:
                 record["handler_id"] = handler_id
@@ -2976,15 +2986,24 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
                     {
                         "duplicate_of": calendar_match["duplicate_of"],
                         "calendar_event_id": calendar_match["event_id"],
+                        **({"meeting_merged": merged["meeting_merged"]}
+                           if merged.get("meeting_merged") else {}),
                     },
                 )
             processed.record_resolving(
                 item["id"], record, item["source_id"]
             )
-            log(
-                f"routine={rid} id={item['id']} duplicate of "
-                f"{calendar_match['duplicate_of']}; not analyzed"
-            )
+            if merged.get("meeting_merged"):
+                log(
+                    f"routine={rid} id={item['id']} folded into "
+                    f"{merged['meeting_merged']} "
+                    f"(section {merged.get('merge_section')})"
+                )
+            else:
+                log(
+                    f"routine={rid} id={item['id']} duplicate of "
+                    f"{calendar_match['duplicate_of']}; not analyzed"
+                )
             return record
         if not accepted and calendar_match.get("held"):
             # The primary capture of this meeting is still in flight; save

@@ -26,6 +26,7 @@ Validation discipline (nothing model-invented reaches the store unchecked):
   government-ID-like numbers are replaced by `[ID]` before any model call and
   before saving (`memory.redact_ids`); see personal.py
 """
+import contextlib
 import datetime
 import json
 import re
@@ -38,6 +39,7 @@ from . import action_review_queue
 from . import claude_bridge
 from . import due_phrases
 from . import identity as identity_providers
+from . import meeting_merge
 from . import owner_todos
 from . import person_resolver
 from . import personal
@@ -1812,6 +1814,111 @@ def _owner_domains(cfg, own_email):
     return set() if domain in PUBLIC_MAIL_DOMAINS or not domain else {domain}
 
 
+def _shared_with_superseded(store, source_id):
+    """Whether two or more entries carry `source_id` and one of them is an old
+    MI check note tagged `merged` (see tools/backfill_meeting_merge.py: the
+    note keeps the ids the entry also received). An unreadable store is False
+    (the CLI stays the authority)."""
+    try:
+        rows = [f for f, _ in _store_entries(store, needles=(source_id,))
+                if _carries_source_id(f, source_id)]
+    except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+        return False
+    return len(rows) >= 2 and any(
+        isinstance(f.get("tags"), list)
+        and meeting_merge.SUPERSEDED_TAG in f["tags"] for f in rows)
+
+
+def _meeting_write_lock(item, meta):
+    """The per-event merge lock for a meeting capture that knows its calendar
+    event (shared with the merge paths, so a capture and a merge of one entry
+    never run together); a no-op for everything else."""
+    event_id = meta.get("calendar_event_id")
+    if owner_todos.is_meeting_item(item) and isinstance(event_id, str) \
+            and event_id:
+        return meeting_merge.event_lock(llm_base_dir(), event_id)
+    return contextlib.nullcontext()
+
+
+def _keep_merged_sections(store, source_id, etype, item, body, rid):
+    """(body to write, action) for a meeting capture; `action` is None or
+    `("hold", entry id, reason)`: the capture must not write (and is retried,
+    at most 3 times per recording); `("append", entry id, title)`: `body` is
+    the entry's own text plus the corrected capture as its own section, and
+    the title stays; `("done", entry id)`: that correction is already there.
+
+    Finds the entry the CLI would write to: among the entries that carry
+    `source_id`, the earliest `(date, id)` one of the same type, else, when
+    every carrier is a note, the earliest (the CLI retypes a lone note in
+    place, as `_simulated_target` does). When that entry holds merge sections
+    of the other recording source, they are appended to the new body, so a
+    re-corrected transcript keeps what the other source added, also when the
+    capture changes the entry's type. The capture is held (nothing written)
+    when
+    - `merged-by-<this source>` tags the entry: this source was itself folded
+      into an entry another capture owns (`folded`);
+    - the id is also carried by an old note tagged `merged` (a backfilled
+      MI check note): the store would have two targets (`shared_id`).
+    When the merge ledger holds the entry and its body hash differs from the
+    stored body (or the entry was marked hand-edited before), the owner's
+    edits must survive and the correction must not be lost: nothing is
+    rewritten and nothing is held; the corrected capture is appended as
+    `## Mila correction (<date>)`, once per recording version. An unreadable
+    store changes nothing (the CLI stays the authority, as in
+    `capture_guard`)."""
+    if not (source_id and owner_todos.is_meeting_item(item)):
+        return body, None
+    own = item.get("source_kind") or ""
+    rows = []
+    try:
+        for frontmatter, existing in _store_entries(
+                store, needles=(source_id,)):
+            entry_id = frontmatter.get("id")
+            if (_carries_source_id(frontmatter, source_id)
+                    and isinstance(entry_id, str)):
+                rows.append((str(frontmatter.get("date") or ""), entry_id,
+                             frontmatter, existing))
+    except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+        log(f"routine={rid} memory WARN: could not read the store to check "
+            f"for merged sections on source_id={source_id}")
+        return body, None
+    rows.sort(key=lambda row: (row[0], row[1]))
+    superseded = [r for r in rows if isinstance(r[2].get("tags"), list)
+                  and meeting_merge.SUPERSEDED_TAG in r[2]["tags"]]
+    if len(rows) >= 2 and superseded:
+        return body, ("hold", superseded[0][1], "shared_id")
+    same = [r for r in rows if r[2].get("type") == etype]
+    if same:
+        target = same[0]
+    elif rows and all(r[2].get("type") == "note" for r in rows):
+        target = rows[0]
+    else:
+        return body, None
+    _date, entry_id, frontmatter, existing = target
+    tags = frontmatter.get("tags")
+    if isinstance(tags, list) and meeting_merge.MERGED_TAG.format(own) in tags:
+        return body, ("hold", entry_id, "folded")
+    event_id = (item.get("frontmatter") or {}).get("calendar_event_id")
+    last = meeting_merge.event_record(llm_base_dir(), event_id) \
+        if isinstance(event_id, str) and event_id else {}
+    if last.get("entry_id") == entry_id and (
+            last.get("hand_edited")
+            or (last.get("body_hash")
+                and last["body_hash"] != meeting_merge.body_hash(existing))):
+        # Edited by hand since the daemon's last write: not rewritten, not
+        # held. The corrected capture is appended as its own marker section
+        # (once per recording version).
+        version = str(item.get("id") or source_id)
+        if meeting_merge.has_correction(existing, version):
+            return body, ("done", entry_id)
+        day = utc_now_iso()[:10]
+        return (meeting_merge.append_correction(
+            existing.strip(), version, day, body, own),
+            ("append", entry_id, str(frontmatter.get("title") or ""),
+             str(frontmatter.get("type") or "")))
+    return meeting_merge.carry_sections(existing, body, own), None
+
+
 def capture(routine, item, summary, dry_run=False):
     """Distill `summary` into one memory entry and store it via the CLI.
 
@@ -2372,20 +2479,79 @@ def capture(routine, item, summary, dry_run=False):
             + (f" extra_source_ids={linked_extras}" if linked_extras else ""))
         return {"memory": "dry_run"}
 
-    r = _cli(store, args, stdin_text=body, timeout=300)
-    # Failures of this thread are recorded under the id the item derives, so
-    # the runner clears them by that id once the derived capture succeeds.
-    thread_source_id = original_source_id
-    retry = _open_todo_outcome_retry(args, r, item, source_id)
-    if retry:
-        thread_source_id = original_source_id or source_id
-        args, source_id, todo_id = retry
-        linked_extras = []  # the retry replaces the whole --source-ids value
-        log(
-            f"routine={rid} memory: {todo_id} is an open todo anchored on "
-            f"this thread; logging the reply as a new entry {source_id}"
-        )
+    with _meeting_write_lock(item, meta):
+        # A meeting entry may carry a section the other recording source
+        # folded in (see meeting_merge): rewriting the entry keeps it, and a
+        # source that was itself folded into the entry never rewrites it.
+        body, action = _keep_merged_sections(
+            store, source_id, etype, item, body, rid)
+        if action and action[0] == "hold":
+            # Held, not settled: the next run decides again (a Mila capture
+            # then takes the merge path), so the correction is not lost. At
+            # most MAX_ATTEMPTS times per recording, then it settles.
+            _kind, hold_id, why = action
+            count = meeting_merge.bump_attempts(
+                llm_base_dir(), f"hold:{item.get('id') or source_id}")
+            if count >= meeting_merge.MAX_ATTEMPTS:
+                log(f"routine={rid} memory: {source_id} not written, entry "
+                    f"{hold_id} is a merged record ({why}); held "
+                    f"{count} times, settled as skipped_merge_hold")
+                return {
+                    "memory": "skipped_merge_hold",
+                    "memory_entry_id": hold_id,
+                    "memory_source_id": source_id,
+                    "memory_merge_hold": why,
+                }
+            log(f"routine={rid} memory: {source_id} not written, entry "
+                f"{hold_id} is a merged record ({why}); held "
+                f"(attempt {count} of {meeting_merge.MAX_ATTEMPTS})")
+            return {
+                "memory": "held_merged_entry",
+                "memory_held": True,
+                "memory_entry_id": hold_id,
+                "memory_source_id": source_id,
+                "memory_merge_hold": why,
+            }
+        if action and action[0] == "done":
+            log(f"routine={rid} memory: {source_id} was already appended to "
+                f"the hand-edited entry {action[1]}; nothing to write")
+            return {
+                "memory": "unchanged",
+                "memory_entry_id": action[1],
+                "memory_source_id": source_id,
+                "memory_merge_correction": "present",
+            }
+        if action and action[0] == "append":
+            # The owner edited this merged entry: its title and text stay; the
+            # corrected capture rides along as its own section (`body` is
+            # now the old text plus that section).
+            title = action[2] or title
+            args[args.index("--title") + 1] = title
+            if action[3]:
+                # the entry keeps its own type (the capture may name another
+                # and the store would retype a lone note in place)
+                args[args.index("--type") + 1] = action[3]
+                etype = action[3]
+            meeting_merge.mark_hand_edited(
+                llm_base_dir(), meta.get("calendar_event_id"), action[1])
+            log(f"routine={rid} memory: {action[1]} was edited by hand; "
+                "appending the corrected capture as its own section")
         r = _cli(store, args, stdin_text=body, timeout=300)
+        # Failures of this thread are recorded under the id the item derives,
+        # so the runner clears them by that id once the derived capture
+        # succeeds.
+        thread_source_id = original_source_id
+        retry = _open_todo_outcome_retry(args, r, item, source_id)
+        if retry:
+            thread_source_id = original_source_id or source_id
+            args, source_id, todo_id = retry
+            linked_extras = []  # the retry replaces the whole --source-ids
+            log(
+                f"routine={rid} memory: {todo_id} is an open todo anchored "
+                f"on this thread; logging the reply as a new entry "
+                f"{source_id}"
+            )
+            r = _cli(store, args, stdin_text=body, timeout=300)
     out = (r.stdout or "") + (r.stderr or "")
     # Some store failures happen after the entry file was written. Preserve
     # any such write before deciding whether the result is an error.
@@ -2454,6 +2620,16 @@ def capture(routine, item, summary, dry_run=False):
             rid, "duplicate", duplicate_of, source_id, title, people,
             details=details,
         )
+    if verdict in ("created", "updated", "verified") and entry_id \
+            and meta.get("calendar_event_id"):
+        # Keep the merge ledger's body hash current (no-op for an event that
+        # was never merged), so a later merge can tell a hand edit.
+        try:
+            meeting_merge.note_body(
+                llm_base_dir(), meta["calendar_event_id"], entry_id, body)
+        except OSError as exc:
+            log(f"routine={rid} memory WARN: merge ledger not updated "
+                f"({type(exc).__name__})")
     if verdict in ("created", "updated", "verified"):
         _emit_capture_event(
             rid, "new" if verdict == "created" else "update",
@@ -2986,6 +3162,12 @@ def add_linked_note(routine, source_id, extra_ids, etype, title, date, people,
     rid = routine.get("id")
     use_auto, _hand = capture_guard(store, source_id, etype, rid)
     sid = auto_source_id_for(source_id) if use_auto else source_id
+    if _shared_with_superseded(store, sid):
+        # A backfilled MI check note (tagged `merged`) and the entry it was
+        # folded into carry the same id: the store would have two targets.
+        log(f"routine={rid} linked-note: {sid} is carried by a merged note "
+            "and another entry; not written")
+        return "duplicate_skipped", None
     extra = []
     if extra_ids:
         extra = list(linkable_extra_source_ids(
