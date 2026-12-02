@@ -22,6 +22,7 @@ import yaml
 from workspace_daemon import (
     claude_bridge, config, llm, memory_sink, mi_source, runner, state, status,
 )
+from workspace_daemon.shell import MissingBinary
 
 CHAT = "wac1-example"
 DAY = "2026-07-27"
@@ -37,6 +38,7 @@ NEWER = ("✗ --follows: target '2026-07-27-outcome' (2026-07-27) must not be "
 SELF = "✗ --follows: '2026-07-27-outcome' cannot follow itself\n"
 LOOP = ("✗ --follows: linking '2026-07-27-outcome' → '2026-07-20-open-todo' "
         "would create a cycle\n")
+MISSING = "✗ --follows: no entry with id '2026-07-01-gone'\n"
 # The store CLI prints `✗ <message>` for every error. None of these says the
 # candidate can never be stored, so none parks at once.
 TRANSIENT = (
@@ -163,7 +165,8 @@ class OutcomeRetryTest(unittest.TestCase):
 
     def test_named_refusals_are_deterministic(self):
         for text, kind in ((NEWER, "follows_newer"), (SELF, "follows_self"),
-                           (LOOP, "follows_loop")):
+                           (LOOP, "follows_loop"),
+                           (MISSING, "follows_missing")):
             # on the first add, with no re-add
             out, calls = self.capture([refusal(text)])
             self.assertEqual(len(calls), 1, kind)
@@ -269,12 +272,13 @@ class FakeStore:
         return found
 
     def seed(self, entry_id, etype, source_ids, follows=(), date=DAY,
-             title=None, tags=("auto-captured",)):
+             title=None, tags=("auto-captured",), updated=None):
         self.write({
             "id": entry_id, "date": date, "type": etype,
             "title": title or entry_id, "people": [], "teams": [],
             "tags": list(tags), "source_ids": list(source_ids),
-            **({"follows": list(follows)} if follows else {})}, "body")
+            **({"follows": list(follows)} if follows else {}),
+            **({"updated": updated} if updated else {})}, "body")
 
     def write(self, front, body):
         front = {k: v for k, v in front.items() if not k.startswith("_")}
@@ -454,10 +458,58 @@ class ChatDayRoutingTest(unittest.TestCase):
         self.assertEqual(out["memory"], "created")
         self.assertEqual(out["memory_source_id"], f"{ROOT}:{DIGEST}")
         created = self.entry(out["memory_entry_id"])
-        self.assertEqual(created["follows"], ["2026-07-20-open-todo"])
+        # It follows the chain's leaf (the hand-logged note), not the todo.
+        self.assertEqual(created["follows"], ["2026-07-21-hand-note"])
         self.assertEqual(created["id"], f"{DAY}-invoice-paid-{DIGEST}")
         self.assertEqual(self.entry("2026-07-20-open-todo")["_path"]
                          .read_text(), before)
+        # The next version refreshes that entry: it is the leaf now.
+        again = self.capture(LATER, "note", "Invoice paid, receipt sent")
+        self.assertEqual(again["memory_entry_id"], created["id"])
+        self.assertEqual(len(self.ids()), 3)
+
+    def test_a_hand_logged_note_after_the_outcome_makes_it_the_leaf(self):
+        todo, outcome = self.settle_with_outcome()
+        self.store.seed("2026-07-27-hand-note", "note", ["manual:x"],
+                        follows=[outcome], date=DAY, tags=["manual"])
+        found = memory_sink._resolved_chat_day(self.tmp.name, ROOT)
+        self.assertEqual(found["leaf"], "2026-07-27-hand-note")
+        self.assertIsNone(found["leaf_sid"])  # logged some other way
+        out = self.capture("c" * 16, "note", "Invoice paid, receipt sent")
+        self.assertEqual(out["memory"], "created")
+        self.assertEqual(self.entry(out["memory_entry_id"])["follows"],
+                         ["2026-07-27-hand-note"])
+
+    def test_repeated_todo_then_note_then_todo_never_overwrites_a_resolved_entry(
+            self):
+        # v1 todo, v2 note outcome, v3 todo (the outcome is retyped to an
+        # open todo), v4 note (settles it with a follower), v5 todo. The
+        # leaf walk sends v5 to the newest follower, not to the resolved v3
+        # entry.
+        todo, outcome = self.settle_with_outcome()
+        self.capture(LATER, "todo", "Send receipt to accountant")
+        self.assertEqual(self.entry(outcome)["type"], "todo")
+        v4 = self.capture("c" * 16, "note", "Accountant got receipt")
+        self.assertEqual(v4["memory"], "created")
+        follower = v4["memory_entry_id"]
+        self.assertEqual(self.entry(follower)["follows"], [outcome])
+        before = self.entry(outcome)["_path"].read_text()
+        v5 = self.capture("d" * 16, "todo", "Book next visit")
+        self.assertEqual(v5["memory_entry_id"], follower)
+        self.assertEqual(self.entry(outcome)["_path"].read_text(), before)
+        self.assertEqual(self.entry(todo)["title"], "Pay invoice")
+        self.assertEqual(self.ids(), sorted([todo, outcome, follower]))
+
+    def test_the_newest_leaf_wins_by_update_time_not_by_id(self):
+        self.store.seed("2026-07-20-open-todo", "todo", [ROOT],
+                        date="2026-07-20")
+        self.store.seed("2026-07-27-z-first", "note", [f"{ROOT}:{'1' * 16}"],
+                        follows=["2026-07-20-open-todo"], updated="2026-07-27")
+        self.store.seed("2026-07-27-a-second", "note", [f"{ROOT}:{'2' * 16}"],
+                        follows=["2026-07-20-open-todo"], updated="2026-07-28")
+        found = memory_sink._resolved_chat_day(self.tmp.name, ROOT)
+        self.assertEqual(found["leaf"], "2026-07-27-a-second")
+        self.assertEqual(found["leaf_sid"], f"{ROOT}:{'2' * 16}")
 
     def test_an_open_todo_is_not_routed(self):
         self.store.seed("2026-07-20-open-todo", "todo", [ROOT],
@@ -472,14 +524,69 @@ class ChatDayRoutingTest(unittest.TestCase):
             str(Path(self.tmp.name) / "missing"),
             {"id": f"{ROOT}@{DIGEST}"}, ROOT))
 
-    def test_slack_is_not_routed(self):
-        root = "slack:C1:1.0"
-        self.store.seed("2026-07-20-open-todo", "todo", [root],
+    SLACK = "slack:C1:1.0"
+
+    def slack(self, ts, etype, title):
+        return self.capture("x", etype, title,
+                            item_id=f"{self.SLACK}@{ts}", source_id=self.SLACK)
+
+    def test_a_slack_reply_after_the_outcome_does_not_touch_the_todo(self):
+        todo = self.slack("1.0", "todo", "Pay invoice")["memory_entry_id"]
+        outcome = self.slack("2.5", "note", "Invoice paid")
+        self.assertEqual(outcome["memory_source_id"], f"{self.SLACK}:2.5")
+        before = self.entry(todo)["_path"].read_text()
+        # Without routing this todo-typed reply would refresh the resolved
+        # todo in place; routed, it is its own entry following the leaf.
+        reply = self.slack("3.5", "todo", "Send receipt")
+        self.assertEqual(reply["memory"], "created")
+        self.assertEqual(reply["memory_source_id"], f"{self.SLACK}:3.5")
+        self.assertEqual(reply["memory_thread_source_id"], self.SLACK)
+        self.assertEqual(self.entry(reply["memory_entry_id"])["follows"],
+                         [outcome["memory_entry_id"]])
+        self.assertEqual(self.entry(todo)["_path"].read_text(), before)
+        self.assertEqual(len(self.ids()), 3)
+        self.assertNotIn("--id", self.store.calls[-1])  # Slack: store's id
+
+    def test_a_slack_reply_retried_after_a_crash_refreshes_its_own_entry(self):
+        self.slack("1.0", "todo", "Pay invoice")
+        self.slack("2.5", "note", "Invoice paid")
+        first = self.slack("3.5", "todo", "Send receipt")
+        again = self.slack("3.5", "todo", "Send receipt")
+        self.assertEqual(again["memory_entry_id"], first["memory_entry_id"])
+        self.assertEqual(len(self.ids()), 3)
+
+    def test_slack_replies_stay_separate_entries(self):
+        self.slack("1.0", "todo", "Pay invoice")
+        self.slack("2.5", "note", "Invoice paid")
+        third = self.slack("3.5", "note", "Receipt sent")
+        fourth = self.slack("4.5", "note", "Receipt acknowledged")
+        self.assertNotEqual(third["memory_entry_id"],
+                            fourth["memory_entry_id"])
+        # the fourth follows the third (the chain's leaf)
+        self.assertEqual(self.entry(fourth["memory_entry_id"])["follows"],
+                         [third["memory_entry_id"]])
+        self.assertEqual(len(self.ids()), 4)
+
+    def test_the_slack_root_itself_is_not_routed(self):
+        self.store.seed("2026-07-20-open-todo", "todo", [self.SLACK],
                         date="2026-07-20")
-        self.store.seed("2026-07-21-outcome", "note", [f"{root}:2.5"],
+        self.store.seed("2026-07-21-outcome", "note", [f"{self.SLACK}:2.5"],
                         follows=["2026-07-20-open-todo"], date="2026-07-21")
-        self.assertIsNone(memory_sink._route_to_outcome(
-            self.tmp.name, {"id": f"{root}@3.5"}, root))
+        for item_id in (f"{self.SLACK}@1.0", self.SLACK):
+            self.assertIsNone(memory_sink._route_to_outcome(
+                self.tmp.name, {"id": item_id}, self.SLACK))
+
+    def test_a_reply_dated_before_the_leaf_follows_an_older_entry(self):
+        # The store refuses a follows target newer than the entry.
+        self.store.seed("2026-07-20-open-todo", "todo", [self.SLACK],
+                        date="2026-07-20")
+        self.store.seed("2026-07-27-outcome", "note", [f"{self.SLACK}:2.5"],
+                        follows=["2026-07-20-open-todo"], date="2026-07-27")
+        found = memory_sink._route_to_outcome(
+            self.tmp.name, {"id": f"{self.SLACK}@3.5", "date": "2026-07-25"},
+            self.SLACK)
+        self.assertEqual(
+            found, (f"{self.SLACK}:3.5", "2026-07-20-open-todo", True))
 
 
 class MaxAttemptsConfigTest(unittest.TestCase):
@@ -719,10 +826,16 @@ class ParkingRunnerTest(unittest.TestCase):
         self.assertEqual(self.record()["memory_attempts"], 2)
 
     def test_dependency_and_store_outages_neither_count_nor_park(self):
+        store = str(self.base / "memory")
         errors = (
             RuntimeError("tool call failed: connection refused"),
             FileNotFoundError(
                 errno.ENOENT, "No such file or directory", "npx"),
+            FileNotFoundError(
+                errno.ENOENT, "No such file or directory", "/opt/bin/tsx"),
+            FileNotFoundError(
+                errno.ENOENT, "No such file or directory", store),
+            MissingBinary("required binary 'npx' not found on PATH."),
             RuntimeError("memory add failed (exit 1): "
                          "(no output besides embedder warnings)"),
             OSError(errno.ENOSPC, "No space left on device"),
@@ -735,24 +848,65 @@ class ParkingRunnerTest(unittest.TestCase):
             def capture(routine, item, summary, dry_run=False, error=error):
                 raise error
 
-            routine = self.routine(attempts=2)
-            for _ in range(4):
+            routine = self.routine(attempts=5)
+            for _ in range(3):
                 self.run_once(routine, capture)
             record = self.record()
             self.assertIn("memory_error", record, repr(error))
             self.assertNotIn("memory", record, repr(error))
             self.assertNotIn("memory_attempts", record, repr(error))
+            self.assertEqual(record["memory_outage_runs"], 3, repr(error))
+
+    def test_a_file_not_found_for_another_file_is_the_candidates_own(self):
+        for filename in ("/tmp/attachments/photo.jpg", None):
+            self.tearDown_state()
+
+            def capture(routine, item, summary, dry_run=False,
+                        filename=filename):
+                raise FileNotFoundError(
+                    errno.ENOENT, "No such file or directory", filename)
+
+            routine = self.routine(attempts=5)
+            self.run_once(routine, capture)
+            record = self.record()
+            self.assertEqual(record["memory_attempts"], 1, filename)
+            self.assertNotIn("memory_outage_runs", record, filename)
+
+    def test_outage_runs_are_bounded_and_park_as_a_repeated_outage(self):
+        def capture(routine, item, summary, dry_run=False):
+            raise RuntimeError("tool call failed: connection refused")
+
+        routine = self.routine(attempts=3)
+        for _ in range(2):
+            self.run_once(routine, capture)
+        self.assertNotIn("memory", self.record())
+        self.run_once(routine, capture)
+        parked = self.record()
+        self.assertEqual(parked["memory"], "memory_error_parked")
+        self.assertEqual(parked["memory_parked_reason"], "repeated outage")
+        self.assertNotIn("memory_error", parked)
+        self.run_once(routine, capture)
+        self.assertEqual(self.record()["memory"], "memory_error_parked")
+
+    def test_the_outage_allowance_restarts_after_a_day(self):
+        def capture(routine, item, summary, dry_run=False):
+            raise RuntimeError("tool call failed: connection refused")
+
+        routine = self.routine(attempts=2)
+        for _ in range(4):  # one exempt run a day: never two inside 24 hours
+            self.run_once(routine, capture, step=25 * 60)
+        record = self.record()
+        self.assertNotIn("memory", record)
+        self.assertEqual(record["memory_outage_runs"], 1)
 
     def test_the_same_error_on_two_candidates_is_a_store_outage(self):
         self.versions[self.OTHER_ID] = "2026-07-28T09:00:00Z"
 
         def capture(routine, item, summary, dry_run=False):
-            raise RuntimeError(
-                f"memory add failed (exit 1): ✗ cannot lock '{item['id']}' "
-                f"(attempt 12)")
+            return self.same_error(item)
 
-        routine = self.routine(attempts=2)
-        for _ in range(5):
+        routine = self.routine(attempts=5)
+        for _ in range(4):
             self.run_once(routine, capture)
         for sid in (self.SOURCE_ID, self.OTHER_ID):
             record = self.record(sid)
@@ -760,6 +914,32 @@ class ParkingRunnerTest(unittest.TestCase):
             self.assertNotIn("memory", record)
             self.assertNotIn("memory_attempts", record)
             self.assertNotIn("memory_first_attempt_at", record)
+            self.assertEqual(record["memory_outage_runs"], 4)
+
+    def test_a_store_outage_across_candidates_is_bounded_too(self):
+        self.versions[self.OTHER_ID] = "2026-07-28T09:00:00Z"
+
+        def capture(routine, item, summary, dry_run=False):
+            return self.same_error(item)
+
+        routine = self.routine(attempts=3)
+        for _ in range(3):
+            self.run_once(routine, capture)
+        for sid in (self.SOURCE_ID, self.OTHER_ID):
+            parked = self.record(sid)
+            self.assertEqual(parked["memory"], "memory_error_parked")
+            self.assertEqual(parked["memory_parked_reason"],
+                             "repeated outage")
+            self.assertEqual(parked.get("memory_attempts"), 0)
+
+    @staticmethod
+    def same_error(item):
+        # Entry ids, paths and source ids differ per candidate.
+        chat = item["source_id"].split(":")[1].lower()
+        raise RuntimeError(
+            f"memory add failed (exit 1): ✗ cannot lock "
+            f"memory/entries/2026/07/2026-07-28-{chat}.md "
+            f"for entry 2026-07-28-note-{chat} (attempt 12)")
 
     def test_an_outage_run_does_not_erase_earlier_counts(self):
         # One candidate failed alone twice (counted); then a store-wide
@@ -816,7 +996,8 @@ class ParkingRunnerTest(unittest.TestCase):
         row = {"memory": "memory_error_parked", "memory_attempts": 7,
                "memory_first_attempt_at": "2026-07-01T00:00:00Z"}
         self.assertEqual(
-            runner._prior_memory_attempts({"x": row}, "x"), (0, None))
+            runner._prior_memory_attempts({"x": row}, "x"),
+            {"count": 0, "first": None, "outage": 0, "outage_first": None})
 
     def test_parked_candidate_is_a_status_issue(self):
         def capture(routine, item, summary, dry_run=False):
@@ -847,6 +1028,17 @@ class NormaliseTest(unittest.TestCase):
         self.assertEqual(one, two)
         self.assertNotEqual(one, runner._normalise_memory_error(
             RuntimeError("memory add failed (exit 1): ✗ something else")))
+
+    def test_unquoted_entry_ids_and_paths_are_stripped(self):
+        one = runner._normalise_memory_error(RuntimeError(
+            "memory add failed (exit 1): ✗ cannot lock "
+            "/store/memory/entries/2026/07/2026-07-27-pay-invoice.md "
+            "for 2026-07-27-pay-invoice"))
+        two = runner._normalise_memory_error(RuntimeError(
+            "memory add failed (exit 1): ✗ cannot lock "
+            "/store/memory/entries/2026/08/2026-08-01-book-visit.md "
+            "for 2026-08-01-book-visit"))
+        self.assertEqual(one, two)
 
 
 class MiDoneTest(unittest.TestCase):

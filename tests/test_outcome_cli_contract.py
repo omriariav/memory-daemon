@@ -98,9 +98,10 @@ class OutcomeCliContractTest(unittest.TestCase):
         self.assertIn(f"✓ created {entry_id}", out)
         self.assertNotEqual(entry_id, TODO)
         # The todo is now resolved; the outcome is findable in the store.
-        self.assertEqual(
-            memory_sink._resolved_chat_day(str(self.root), CHAT_DAY),
-            (CHAT_DAY, TODO, f"{CHAT_DAY}:{DIGEST}"))
+        found = memory_sink._resolved_chat_day(str(self.root), CHAT_DAY)
+        self.assertEqual(found["todo"], TODO)
+        self.assertEqual(found["leaf"], entry_id)
+        self.assertEqual(found["leaf_sid"], f"{CHAT_DAY}:{DIGEST}")
 
     def test_a_settled_todo_is_refreshed_in_place_so_routing_is_needed(self):
         self.seed(TODO, "todo", [CHAT_DAY])
@@ -116,7 +117,7 @@ class OutcomeCliContractTest(unittest.TestCase):
         self.seed(TODO, "todo", [CHAT_DAY])
         found = memory_sink._route_to_outcome(
             str(self.root), {"id": f"{CHAT_DAY}@{DIGEST}"}, CHAT_DAY)
-        self.assertEqual(found, (f"{CHAT_DAY}:{DIGEST}", TODO, False))
+        self.assertEqual(found, (f"{CHAT_DAY}:{DIGEST}", None, False))
         result, out = self.add(*self.add_args(
             "note", "Invoice paid and receipt sent", found[0],
             extra=["--follows", TODO]))
@@ -139,6 +140,14 @@ class OutcomeCliContractTest(unittest.TestCase):
             extra=["--id", "2026-07-27-self", "--follows", "2026-07-27-self"]))
         self.assertEqual(memory_sink._deterministic_refusal(out),
                          "follows_self", out)
+
+    def test_missing_follows_target_is_a_named_refusal(self):
+        result, out = self.add(*self.add_args(
+            "note", "Outcome", f"{CHAT_DAY}:{DIGEST}",
+            extra=["--follows", "2026-07-01-gone"]))
+        self.assertNotEqual(result.returncode, 0, out)
+        self.assertEqual(memory_sink._deterministic_refusal(out),
+                         "follows_missing", out)
 
     def test_follows_loop_refusal_is_named(self):
         self.seed("2026-07-25-b", "note", ["manual:b"], date="2026-07-25")

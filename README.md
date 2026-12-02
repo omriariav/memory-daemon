@@ -2533,17 +2533,27 @@ add under the chat-day's id would rewrite that todo in place. So the sink looks
 in the **store** (not the ledger, which may be missing a row after a crash or an
 operator edit) before every capture of a chat-day: when the chat-day id (or its
 derived `:auto` id) anchors a todo / pending decision that an entry follows, the
-capture goes to the outcome. The newest follower that carries
-`<chat-day>:<suffix>` is refreshed in place under its own source id, so a day
-stays one entry across versions; when the follower was logged some other way,
-the capture is created under the candidate's versioned id, following the todo.
-The ledger row's `memory_thread_source_id` stays the chat-day id. If the store
-refuses the outcome add as well, the candidate is parked (see
+capture goes down the `follows` chain to its **leaf**, an entry that nothing
+follows (never to an entry that is itself resolved, such as an outcome that was
+retyped to a todo and then followed). The newest leaf (by `updated`, then
+`date`) that carries `<chat-day>:<suffix>` is refreshed in place under its own
+source id, so a day stays one entry across versions. A refresh **replaces that
+entry's type, title and body** with the new whole-day capture, as any
+re-capture of an entry does; earlier text is not kept. When the chain ends in
+an entry logged some other way (a hand-logged follower), the capture is created
+under the candidate's versioned id, following that leaf (or the deepest entry
+dated no later than the capture, since the store refuses a newer `--follows`
+target). The ledger row's `memory_thread_source_id` stays the chat-day id. If
+the store refuses the outcome add as well, the candidate is parked (see
 `memory.max_error_attempts`) instead of retrying forever.
 
-Slack has the same re-add for a reply (`slack:<root>:<reply ts>`, without
-`--id`), but not the routing: each Slack reply is its own entry, so a later
-capture of a settled thread keeps the previous behaviour.
+Slack takes the same two steps for a reply (`slack:<root>:<reply ts>`, without
+`--id`): the re-add on the open-todo refusal, and the same chain walk once the
+thread's todo is resolved. Each Slack reply stays its own entry: a reply that
+arrives after the outcome is created under `slack:<root>:<reply ts>` following
+the chain's leaf (and refreshed in place when that id exists already, for a
+retry), so it never rewrites the resolved todo. A candidate that is the root
+message itself is not routed.
 
 **Quiet period.** The forwarder writes every few minutes; a chat-day is
 analyzed once nothing in it changed for `quiet_minutes` (default 60) and no
@@ -2970,20 +2980,28 @@ model. Three config-driven guards, all safe by default:
   - **Named refusals park at once**, whatever the cap, because the store
     named a reason that cannot change: a `--follows` target dated after the
     entry (`follows_newer`), a self link (`follows_self`), a loop
-    (`follows_loop`), and an open-todo anchor naming the outcome entry's own id
-    after the outcome re-add (`outcome_refused`). The store prints `✗
+    (`follows_loop`), a target the store does not hold (`follows_missing`),
+    and an open-todo anchor naming the outcome entry's own id after the
+    outcome re-add (`outcome_refused`). The store prints `✗
     <message>` for every error, so any other failure (drifted graph copies, a
     taken id, an embedder, git or disk error) is **not** a named refusal: it
     only counts toward the cap. Offered `follows` targets dated after the item
     are dropped before the add, as unoffered ones are; the refusal is a
     backstop.
-  - **Outages never park and are not counted.** A failure that names a shared
-    dependency (network, rate limit, sign-in; the markers that open the
-    dependency circuit), a store that cannot run (`npx` / `tsx` missing),
-    produced no output besides embedder warnings or is out of disk, and the
-    same error (ids, dates and numbers stripped) on two or more candidates in
-    one run (a store-wide outage). Whether a failure parks is decided at the
-    end of the run, once that is known.
+  - **Outages are not counted, within a bound.** A failure that names a
+    shared dependency (network, rate limit, sign-in; the markers that open the
+    dependency circuit), a store that cannot run (a `FileNotFoundError` naming
+    `npx`, `tsx`, `node`, the store CLI or the store folder, or a missing
+    `npx`), no output besides embedder warnings, a full disk, and the same
+    error (entry ids, paths, source ids, dates and numbers stripped) on two or
+    more candidates in one run (a store-wide outage). Whether a failure parks
+    is decided at the end of the run, once that is known. Each such run counts
+    as an **exempt run** of that candidate (`memory_outage_runs`): after
+    `max_error_attempts` of them within 24 hours the candidate is parked with
+    the reason `repeated outage`, so an error that merely looks like an outage
+    cannot burn model calls forever. A `FileNotFoundError` that names any
+    other file is the candidate's own error and counts normally. A single
+    candidate's failures still need the 30-minute span described above.
   - A near-duplicate refusal is not an error at all (it is settled as
     `duplicate_skipped`).
   - **Parked is not captured.** Gmail actions stay withheld; Mila does not

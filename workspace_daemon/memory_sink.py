@@ -2449,21 +2449,24 @@ def capture(routine, item, summary, dry_run=False):
                   if hand_logged else "an earlier capture used the derived id")
         log(f"routine={rid} memory: {reason}; capturing under a derived id")
 
-    # A chat-day whose open todo an outcome already settled: the next capture
-    # goes to that outcome, never to the (resolved) todo.
-    routed_todo = None
+    # A chat-day (or Slack thread) whose open todo an outcome already settled:
+    # the next capture goes down the chain to its leaf, never to the
+    # (resolved) todo or to another resolved entry.
+    routed_follow = None
     routed_outcome = None
+    creates = False
     routed = (
         None if active_chat_followup
         else _route_to_outcome(
             store, item, original_source_id or source_id, rid))
     if routed:
         original_source_id = original_source_id or source_id
-        source_id, routed_todo, creates = routed
+        source_id, routed_follow, creates = routed
         routed_outcome = source_id
-        log(f"routine={rid} memory: {routed_todo} is already settled by an "
-            f"outcome; capturing under {source_id}"
-            + ("" if creates else " (the existing outcome entry)"))
+        log(f"routine={rid} memory: {original_source_id} anchors a settled "
+            f"todo; capturing under {source_id}"
+            + (f" following {routed_follow}" if creates
+               else " (refreshing the current outcome entry)"))
 
     args = ["add", "--type", etype, "--title", title, "--date", item.get("date", "")]
     if people:
@@ -2532,8 +2535,8 @@ def capture(routine, item, summary, dry_run=False):
                 f"routine={rid} memory: dropped follows targets dated "
                 f"after the item {dropped_newer}"
             )
-        if routed_todo and routed_todo not in follows:
-            follows.append(routed_todo)
+        if routed_follow and routed_follow not in follows:
+            follows.append(routed_follow)
         if follows:
             args += ["--follows", ",".join(follows)]
             log(
@@ -2856,6 +2859,7 @@ _FOLLOWS_NEWER_RE = re.compile(
 _FOLLOWS_SELF_RE = re.compile(r"✗ --follows: '[^']*' cannot follow itself")
 _FOLLOWS_LOOP_RE = re.compile(
     r"✗ --follows: linking '[^']*' → '[^']*' would create a cycle")
+_FOLLOWS_MISSING_RE = re.compile(r"✗ --follows: no entry with id '[^']*'")
 
 
 def _outcome_source_id(item, source_id):
@@ -2887,7 +2891,8 @@ def _deterministic_refusal(out, outcome_id=None):
     """Kind of a named store refusal that retrying can never change, or None.
 
     Only these count: the `--follows` validation refusals (a target dated
-    after the entry, a self link, a loop) and, after the outcome re-add, an
+    after the entry, a self link, a loop, a target the store does not hold)
+    and, after the outcome re-add, an
     open-todo anchor naming the outcome id itself (`outcome_id`). Every other
     failure, including other `✗` lines (drifted graph copies, a taken id, an
     embedder, git or disk error), may pass on its own: it stays an ordinary
@@ -2899,6 +2904,8 @@ def _deterministic_refusal(out, outcome_id=None):
         return "follows_self"
     if _FOLLOWS_LOOP_RE.search(out):
         return "follows_loop"
+    if _FOLLOWS_MISSING_RE.search(out):
+        return "follows_missing"
     if outcome_id:
         anchor = _OPEN_ANCHOR_RE.search(out)
         if anchor and anchor.group(1) == outcome_id:
@@ -2929,80 +2936,156 @@ def _outcome_entry_id(args, outcome_source_id):
 
 
 def _resolved_chat_day(store, source_id, rid=None):
-    """(anchor id, todo id, outcome source id or None) for a settled chat-day.
+    """The settled chain under a chat-day id, or None.
 
     A chat-day id (or its derived `:auto` id) can anchor a todo / pending
     decision that an entry now follows: the store counts it resolved, and an
     add under the same id would refresh it in place (same type) or write a
     sibling that does not follow it. Returns None when nothing like that
-    exists or the store cannot be read (the CLI stays the authority). The
-    outcome source id is the newest entry that follows the todo and carries
-    `<anchor>:<suffix>`; None when the follower was logged some other way.
+    exists or the store cannot be read (the CLI stays the authority).
+
+    Otherwise a dict: `anchor`, `todo` (the newest resolved todo), `members`
+    (every entry that follows the todo, transitively, plus the todo itself:
+    (updated, date, id, own source ids) rows, own ids being the
+    `<anchor>:<suffix>` ones) and the chain's LEAF. A leaf is an entry that
+    nothing follows: the chain's current end, never an entry that is itself
+    resolved (a retyped outcome that a later capture followed). `leaf_sid` is
+    the own source id of the newest leaf that carries one (None when the
+    chain ends in an entry logged some other way); `leaf` is the newest leaf.
+    "Newest" is by `updated`, then `date`; the id only breaks a full tie.
     """
     for anchor in (source_id, auto_source_id_for(source_id)):
         derived = auto_source_id_for(anchor)
         try:
             todos = {}
-            outcomes = []
             for frontmatter, _ in _store_entries(store, needles=(anchor,)):
                 entry_id = frontmatter.get("id")
                 ids = frontmatter.get("source_ids") or []
-                if not isinstance(entry_id, str) or not isinstance(ids, list):
-                    continue
-                ids = [value for value in ids if isinstance(value, str)]
-                date = str(frontmatter.get("date") or "")
-                if frontmatter.get("type") in OPEN_ITEM_TYPES and anchor in ids:
-                    todos[entry_id] = date
-                own = [value for value in ids
-                       if value.startswith(f"{anchor}:")
-                       and not (value == derived
-                                or value.startswith(f"{anchor}:auto"))]
-                follows = frontmatter.get("follows") or []
-                if own and isinstance(follows, list):
-                    outcomes.append((date, entry_id, own[0], set(
-                        value for value in follows if isinstance(value, str))))
+                if (frontmatter.get("type") in OPEN_ITEM_TYPES
+                        and isinstance(entry_id, str)
+                        and isinstance(ids, list) and anchor in ids):
+                    todos[entry_id] = frontmatter
             resolved = _followed_ids(store, list(todos)) if todos else set()
+            if not resolved:
+                continue
+            todo = max(resolved, key=lambda value: _recency(todos[value]))
+            chain = {}
+            depth = {todo: 0}
+            frontier = [todo]
+            while frontier:  # breadth first, one store scan per level
+                reached = []
+                for frontmatter, _ in _store_entries(
+                        store, needles=tuple(frontier)):
+                    entry_id = frontmatter.get("id")
+                    follows = frontmatter.get("follows") or []
+                    if (isinstance(entry_id, str) and entry_id != todo
+                            and entry_id not in chain
+                            and isinstance(follows, list)
+                            and set(follows).intersection(frontier)):
+                        chain[entry_id] = frontmatter
+                        depth[entry_id] = depth[next(iter(
+                            set(follows).intersection(frontier)))] + 1
+                        reached.append(entry_id)
+                frontier = reached
         except (OSError, UnicodeError, yaml.YAMLError, TypeError):
             log(f"routine={rid} memory WARN: could not read the store to "
                 f"check whether {anchor} anchors a settled todo")
             return None
-        if not resolved:
-            continue
-        todo = max(resolved, key=lambda value: (todos[value], value))
-        mine = [o for o in outcomes if todo in o[3]]
-        newest = max(mine, key=lambda o: (o[0], o[1]), default=None)
-        return anchor, todo, newest[2] if newest else None
+        ids_in_chain = set(chain) | {todo}
+        followed = set()
+        for frontmatter in chain.values():
+            followed.update(
+                value for value in frontmatter.get("follows") or []
+                if value in ids_in_chain)
+
+        def own_ids(frontmatter):
+            return [value for value in frontmatter.get("source_ids") or []
+                    if isinstance(value, str)
+                    and value.startswith(f"{anchor}:")
+                    and not (value == derived
+                             or value.startswith(f"{anchor}:auto"))]
+
+        # (updated, date, id, depth below the todo, own source ids)
+        members = [_recency(todos[todo]) + (0, own_ids(todos[todo]))]
+        members += [_recency(f) + (depth[f["id"]], own_ids(f))
+                    for f in chain.values()]
+        leaves = [f for entry_id, f in chain.items() if entry_id not in followed]
+        own_leaves = [f for f in leaves if own_ids(f)]
+        newest_own = max(own_leaves, key=_recency, default=None)
+        newest = max(leaves, key=_recency, default=None)
+        return {
+            "anchor": anchor, "todo": todo, "members": members,
+            "leaves": [_recency(f) for f in leaves],
+            "leaf": newest["id"] if newest else None,
+            "leaf_sid": own_ids(newest_own)[0] if newest_own else None,
+        }
     return None
 
 
+def _recency(frontmatter):
+    """(updated, date, id) of an entry, as strings: sorts oldest to newest.
+    The id comes last, so it only breaks a full tie."""
+    return (str(frontmatter.get("updated") or frontmatter.get("date") or ""),
+            str(frontmatter.get("date") or ""),
+            str(frontmatter.get("id") or ""))
+
+
 def _route_to_outcome(store, item, source_id, rid=None):
-    """(source id, todo id, creates) when a chat-day's todo is already settled.
+    """(source id, follows target or None, creates) for a settled chat-day.
 
     Once an outcome entry follows the chat-day's open todo, the todo is
     resolved, so the next add under the chat-day id (a later version of the
-    day, or a retry after a crash) would update that todo in place. The
-    capture is routed to the outcome instead. The outcome is found in the
-    STORE, not the ledger: a ledger row can be missing (a crash between the
-    write and the ledger, or an operator deleting a row), the store cannot.
-    An existing outcome (the newest follower that carries
-    `<chat-day>:<suffix>`) is refreshed in place under its own source id, so
-    a day stays one entry; with none (a hand-logged follower), the capture is
-    created under the candidate's versioned id, following the todo
-    (`creates`). WhatsApp only. Slack replies each have their own entry and
-    keep the previous behaviour.
+    day, a later Slack reply, or a retry after a crash) would update that todo
+    in place. The capture is routed down the chain instead (see
+    _resolved_chat_day), to its LEAF, never to an entry that is itself
+    resolved. The chain is found in the STORE, not the ledger: a ledger row
+    can be missing (a crash between the write and the ledger, or an operator
+    deleting a row), the store cannot.
+
+    WhatsApp: a leaf that carries `<chat-day>:<suffix>` is refreshed in place
+    under its own source id (one entry per day, no `--follows` needed). With
+    no such leaf (the chain ends in an entry logged some other way) the
+    capture is created under the candidate's versioned id, following the
+    newest leaf dated no later than the item (`creates`).
+    Slack: each reply is its own entry. The reply is created under
+    `<root>:<reply ts>` following that leaf, or refreshed in place when an
+    entry with that id exists already (a retry). A candidate with no reply
+    distinct from the root is not routed.
     """
-    if not str(source_id or "").startswith("whatsapp:"):
+    source_id = str(source_id or "")
+    if not source_id.startswith(("whatsapp:", "slack:")):
         return None
     found = _resolved_chat_day(store, source_id, rid)
     if not found:
         return None
-    anchor, todo, outcome = found
-    if outcome:
-        return outcome, todo, False
-    versioned = _outcome_source_id(item, anchor)
-    if not versioned or not SOURCE_FOLLOWS_RE.fullmatch(todo):
+    versioned = _outcome_source_id(item, found["anchor"])
+    if source_id.startswith("whatsapp:"):
+        if found["leaf_sid"]:
+            return found["leaf_sid"], None, False
+    elif versioned and any(versioned in own
+                           for *_, own in found["members"]):
+        return versioned, None, False  # this very reply, written already
+    if not versioned:
         return None
-    return versioned, todo, True
+    # The store refuses a `--follows` target dated after the entry, so follow
+    # the newest leaf that is not newer than the item (else any member).
+    item_date = str(item.get("date") or "")[:10]
+
+    def usable(rows):
+        return [row for row in rows
+                if not item_date or row[1][:10] <= item_date]
+
+    leaves = {row[2] for row in found["leaves"]}
+    members = [row[:4] for row in found["members"]]
+    pool = usable([row for row in members if row[2] in leaves]) \
+        or usable(members)
+    if not pool:
+        return None
+    # The deepest entry of the chain first, then the most recent one.
+    target = max(pool, key=lambda row: (row[3], row[:3]))[2]
+    if not SOURCE_FOLLOWS_RE.fullmatch(target):
+        return None
+    return versioned, target, True
 
 
 def _open_todo_outcome_retry(args, result, item, source_id):

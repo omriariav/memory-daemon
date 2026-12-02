@@ -8,6 +8,7 @@ import errno
 import hashlib
 import json
 import math
+import os
 import re
 import time
 from contextlib import ExitStack
@@ -17,7 +18,7 @@ from email.utils import getaddresses
 from . import actions, chat_text, claude_bridge, config, contacts, drive, gchat_source, gmail, identity, labels, llm, local_triage, maintenance, memory_sink, mi_source, mila_source, notes, person_briefs, slack_source, state, time_utils, triviality, whatsapp_source, whisper_source
 from .count_only import report as count_report
 from . import gmail_mcp, person_resolver, slack_mcp, sleepclock, zoom_source
-from .shell import log, utc_now_iso
+from .shell import MissingBinary, log, utc_now_iso
 
 MAX_GMAIL_SOURCE_PEOPLE = 20
 MAX_GMAIL_THREAD_MESSAGES = 50
@@ -3206,23 +3207,20 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
             record["memory_held"] = True
             # A hold is not a failure, but it replaces the record: keep the
             # failures already counted for this candidate version.
-            held_count, held_first = _prior_memory_attempts(
-                processed, item["id"])
-            if held_count:
-                record["memory_attempts"] = held_count
-                record["memory_first_attempt_at"] = held_first
+            _keep_attempts(
+                record, _prior_memory_attempts(processed, item["id"]))
             memory_failed = True
             log(f"routine={rid} memory capture held: {exc}")
         except Exception as exc:
-            attempts, first_at, park_reason = _memory_failure(
+            tally, park_reason = _memory_failure(
                 routine, processed, item["id"], exc)
+            attempts = tally["count"]
             if park_reason:
-                _park_record(record, park_reason, attempts, first_at, exc)
+                _park_record(
+                    record, park_reason, attempts, tally["first"], exc)
             else:
                 record["memory_error"] = str(exc)[:300]
-                if attempts:
-                    record["memory_attempts"] = attempts
-                    record["memory_first_attempt_at"] = first_at
+                _keep_attempts(record, tally)
             memory_failed = True
             totals["errors"] += 1
             log(f"routine={rid} memory ERROR: {exc}")
@@ -3322,11 +3320,29 @@ _STORE_OUTAGE_MARKERS = (
 _RUN_MEMORY_FAILURES = []
 
 
-def _is_store_outage(exc):
-    """A memory failure caused by the store's host, not by the candidate."""
-    if isinstance(exc, FileNotFoundError) or getattr(
+# What a FileNotFoundError names when it is the store CLI that cannot run.
+_STORE_TOOLS = ("npx", "tsx", "node", "cli.ts")
+
+
+def _is_store_outage(exc, routine=None):
+    """A memory failure caused by the store's host, not by the candidate.
+
+    A FileNotFoundError counts only when it names the program that runs the
+    store (npx, tsx, node, the store CLI) or the store folder itself; one
+    that names any other file (a candidate's attachment, say) is the
+    candidate's own error.
+    """
+    if isinstance(exc, MissingBinary) or getattr(
             exc, "errno", None) == errno.ENOSPC:
-        return True  # npx / tsx missing, disk full
+        return True  # npx not installed, disk full
+    if isinstance(exc, FileNotFoundError):
+        missing = str(exc.filename or "")
+        store = str(memory_sink.memory_cfg(routine or {}).get("store") or "")
+        return (
+            os.path.basename(missing) in _STORE_TOOLS
+            or missing.endswith("src/cli.ts")
+            or bool(store and missing == store)
+        )
     text = str(exc).casefold()
     return any(marker in text for marker in _STORE_OUTAGE_MARKERS)
 
@@ -3336,6 +3352,8 @@ def _normalise_memory_error(exc):
     of different candidates."""
     text = str(exc).casefold()
     text = re.sub(r"'[^']*'|\"[^\"]*\"", "'x'", text)
+    text = re.sub(r"(?:[\w.~-]*/)+[\w.-]*", "path", text)
+    text = re.sub(r"\b\d{4}-\d{2}-\d{2}-[\w-]+", "entry", text)
     text = re.sub(r"\b[a-z][a-z0-9_-]*:[^\s,;)\]]+", "id", text)
     text = re.sub(r"\b[0-9a-f]{8,}\b", "id", text)
     text = re.sub(r"\d+", "#", text)
@@ -3355,46 +3373,97 @@ def _seconds_between(first, last):
 
 
 def _prior_memory_attempts(processed, item_id):
-    """(counted attempts, first attempt stamp) of this candidate's failures.
+    """The failures already recorded for this candidate id, as a dict:
+    `count` and `first` (counted attempts and the first one's stamp), and
+    `outage` and `outage_first` (outage-exempt runs and the first one's
+    stamp).
 
     From the ledger record of the same candidate id. A parked record starts
     again (an operator re-drive is a fresh start), as does a record that
     never failed.
     """
+    fresh = {"count": 0, "first": None, "outage": 0, "outage_first": None}
     previous = processed.get(item_id) if processed is not None else None
     if not isinstance(previous, dict) or previous.get("memory") == MEMORY_PARKED:
-        return 0, None
-    count = previous.get("memory_attempts")
-    count = count if isinstance(count, int) and count > 0 else 0
-    first = previous.get("memory_first_attempt_at")
-    return count, first if count and isinstance(first, str) else None
+        return fresh
+
+    def number(key):
+        value = previous.get(key)
+        return value if isinstance(value, int) and value > 0 else 0
+
+    def stamp(key, count):
+        value = previous.get(key)
+        return value if count and isinstance(value, str) else None
+
+    count, outage = number("memory_attempts"), number("memory_outage_runs")
+    return {
+        "count": count, "first": stamp("memory_first_attempt_at", count),
+        "outage": outage,
+        "outage_first": stamp("memory_outage_first_at", outage),
+    }
+
+
+def _keep_attempts(record, prior):
+    """Write a prior-attempts dict (see _prior_memory_attempts) onto `record`."""
+    for key, count, first, first_key in (
+            ("memory_attempts", prior["count"], prior["first"],
+             "memory_first_attempt_at"),
+            ("memory_outage_runs", prior["outage"], prior["outage_first"],
+             "memory_outage_first_at")):
+        record.pop(key, None)
+        record.pop(first_key, None)
+        if count:
+            record[key] = count
+            record[first_key] = first
+    return record
+
+
+def _exempt_run(prior, now, routine):
+    """The prior dict after one more outage-exempt run, and whether the
+    candidate has now had too many.
+
+    An outage neither counts toward the cap nor parks, but it is bounded:
+    memory.max_error_attempts exempt runs within 24 hours of the first park
+    the candidate with the reason "repeated outage", so a candidate whose
+    error merely looks like an outage cannot burn model calls forever.
+    """
+    prior = dict(prior)
+    age = _seconds_between(prior["outage_first"], now)
+    if prior["outage_first"] is None or age is None or age > 24 * 3600:
+        prior["outage"], prior["outage_first"] = 0, now
+    prior["outage"] += 1
+    return prior, prior["outage"] >= memory_sink.max_error_attempts(routine)
 
 
 def _memory_failure(routine, processed, item_id, exc):
-    """(attempts, first attempt stamp, park reason or None) for a failed capture.
+    """(attempts record, park reason or None) for a failed memory capture.
 
-    Attempts count per candidate id, which carries the version of sources
-    that version their candidates (a new version starts at 0) and resets on
-    success, because a success writes a fresh ledger record.
+    The first item is the prior-attempts dict (see _prior_memory_attempts)
+    updated for this failure. Attempts count per candidate id, which carries
+    the version of sources that version their candidates (a new version
+    starts at 0) and resets on success, because a success writes a fresh
+    ledger record.
     - A refusal the store will repeat (memory_sink.MemoryRefused, a NAMED
       refusal) parks at once.
     - A shared dependency failure (network, rate limit, sign-in) or store
-      trouble (_is_store_outage) is an outage: it neither counts nor parks.
+      trouble (_is_store_outage) is an outage: it neither counts nor parks,
+      up to memory.max_error_attempts such runs within 24 hours (_exempt_run).
     - Any other failure counts. At memory.max_error_attempts counted attempts,
       spread over at least PARK_MIN_SPAN_SECONDS, the candidate is eligible to
       park; run() decides that at its end (_settle_memory_failures), when it
       knows whether the same error hit other candidates too (a store-wide
-      outage, which neither counts nor parks).
+      outage, which is exempt as well).
     """
-    count, first = _prior_memory_attempts(processed, item_id)
+    prior = _prior_memory_attempts(processed, item_id)
     now = utc_now_iso()
     if isinstance(exc, memory_sink.MemoryRefused):
-        return count + 1, first or now, exc.kind
-    if _is_shared_dependency_failure(exc) or _is_store_outage(exc):
-        return count, first, None
-    prior_count, prior_first = count, first
-    count += 1
-    first = first or now
+        return dict(prior, count=prior["count"] + 1,
+                    first=prior["first"] or now), exc.kind
+    if _is_shared_dependency_failure(exc) or _is_store_outage(exc, routine):
+        updated, exhausted = _exempt_run(prior, now, routine)
+        return updated, ("repeated outage" if exhausted else None)
+    count = prior["count"] + 1
+    first = prior["first"] or now
     span = _seconds_between(first, now)
     eligible = (
         count >= memory_sink.max_error_attempts(routine)
@@ -3402,9 +3471,9 @@ def _memory_failure(routine, processed, item_id, exc):
     )
     _RUN_MEMORY_FAILURES.append({
         "id": item_id, "text": _normalise_memory_error(exc),
-        "prior": (prior_count, prior_first), "eligible": eligible,
+        "prior": prior, "eligible": eligible, "routine": routine,
     })
-    return count, first, None
+    return dict(prior, count=count, first=first), None
 
 
 def _park_record(record, reason, attempts, first, error):
@@ -3444,17 +3513,28 @@ def _settle_memory_failures(processed, dry_run):
             record = dict(record)
             rid = record.get("rule_id")
             if outage:
-                count, first = failure["prior"]
-                record.pop("memory_attempts", None)
-                record.pop("memory_first_attempt_at", None)
-                if count:
-                    record["memory_attempts"] = count
-                    record["memory_first_attempt_at"] = first
-                processed.record(failure["id"], record)
+                # Not counted: back to the prior attempts, plus one exempt
+                # run (bounded, see _exempt_run).
+                prior, exhausted = _exempt_run(
+                    failure["prior"], utc_now_iso(), failure["routine"])
+                _keep_attempts(record, prior)
                 log(f"routine={rid} memory: the same error hit "
                     f"{len({f['id'] for f in group})} candidates in this run; "
                     f"treated as a store outage, not counted "
                     f"id={failure['id']}")
+                if exhausted:
+                    _park_record(record, "repeated outage", prior["count"],
+                                 prior["first"], record["memory_error"])
+                    processed.record_resolving(
+                        failure["id"], record,
+                        record.get("memory_thread_source_id")
+                        or record.get("memory_source_id")
+                        or record.get("source_id"))
+                    log(f"routine={rid} memory PARKED id={failure['id']} "
+                        f"(repeated outage, {prior['outage']} exempt runs); "
+                        "not retried")
+                else:
+                    processed.record(failure["id"], record)
             elif failure["eligible"]:
                 attempts = record.get("memory_attempts")
                 _park_record(record, "attempts", attempts,
