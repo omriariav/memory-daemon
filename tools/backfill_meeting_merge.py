@@ -17,27 +17,40 @@ single record the daemon now writes:
   could hide the note from searches, while a tag is additive, does not change
   how either entry is ordered, and is undone by removing the tag. The note's
   own review todo and queue row (filed by the old flow) are left alone.
+  The store cannot remove a source id (`add --update` only merges), so the
+  note keeps the ids the entry also received. The daemon therefore refuses
+  every write that would target one of those ids when the note (tagged
+  `merged`) and another entry carry it: the capture path and the linked-note
+  path hold instead (see `memory_sink._shared_with_superseded`). The
+  action-review backfill never selects an `mi-check` note.
 
 A pair needs: a Mila entry carrying `mila-gcal:<event>` and a `mila:` id, a
 note tagged `mi-check` carrying `mi-check:<event>` whose first line names
-that entry, and both dated ON OR AFTER `--since`. A note already tagged
-`merged`, a second candidate for the same event, or a note whose body is not
-in the daemon's note format is skipped and counted. A run that stopped after
-the fold but before tagging the note finishes the tag next time.
+that entry, both dated ON OR AFTER `--since`, and an MI session record (in
+`<base>/state/mi-sessions.json`) that matched this event by start time
+(`match: time`). A note whose session matched by title and date only (a
+fallback match: two records by the owner's decision), or has no session
+record, is skipped and counted. A note already tagged `merged`, a second
+candidate for the same event, or a note whose body is not in the daemon's
+note format is skipped and counted. A run that stopped after the fold but
+before tagging the note finishes the tag next time.
 
 Dry run by default: nothing is written and only ids and counts are printed
 (never titles or text). `--apply` writes. Re-running is safe: a folded pair is
 skipped.
 
-    python3 tools/backfill_meeting_merge.py --store <store> --since 2026-12-02
-    python3 tools/backfill_meeting_merge.py --store <store> --since 2026-12-02 --apply
+    python3 tools/backfill_meeting_merge.py --store <store> --base-dir <daemon checkout> --since 2026-12-02
+    python3 tools/backfill_meeting_merge.py --store <store> --base-dir <daemon checkout> --since 2026-12-02 --apply
 
-`--base-dir` is the daemon checkout whose `state/` holds the merge lock and
-ledger (default: this checkout). Exit status: 0 done, 1 an error on a pair,
+`--base-dir` is required: the daemon checkout whose `state/` holds
+`processed.json` (the tool refuses a directory without it), `mi-sessions.json`,
+the merge lock and the merge ledger. `--since` may not be before
+BACKFILL_FLOOR (2026-12-02). Exit status: 0 done, 1 an error on a pair,
 2 usage.
 """
 import argparse
 import datetime
+import json
 import re
 import sys
 from pathlib import Path
@@ -45,7 +58,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from workspace_daemon import calendar_links, meeting_merge, memory_sink  # noqa: E402
+from workspace_daemon import (  # noqa: E402
+    calendar_links, meeting_merge, memory_sink, mi_source, state,
+)
+
+# The owner asked for this backfill from 2 Dec 2026 on and nothing earlier.
+BACKFILL_FLOOR = "2026-12-02"
 
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _NOTE_ID = re.compile(r"^mi:[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
@@ -113,12 +131,29 @@ def _date(frontmatter):
     return value if _DATE.match(value) else ""
 
 
-def find_pairs(store, since):
+def load_sessions(base_dir):
+    """{`<meeting>:<session>`: record} of the MI source's state
+    (`state/mi-sessions.json`); empty when absent or unreadable."""
+    try:
+        data = json.loads(
+            (Path(base_dir) / "state" / mi_source.STATE_FILE).read_text())
+    except (OSError, ValueError):
+        return {}
+    sessions = data.get("sessions") if isinstance(data, dict) else None
+    return {k: v for k, v in (sessions or {}).items() if isinstance(v, dict)}
+
+
+def find_pairs(store, since, sessions):
     """({event id: pair}, skipped counts). A pair is a dict with `entry`,
-    `note` (frontmatter dicts), `note_body`, `note_sid`, `diff`."""
+    `note` (frontmatter dicts), `note_body`, `note_sid`, `diff`. Only a note
+    whose MI session matched its calendar event by start time (`match` is
+    `time` in `sessions`, for that very event) is folded: a title-and-date
+    (fallback) match may be another meeting, which the daemon keeps as two
+    records; a note with no session record is skipped too."""
     entries, notes = {}, {}
     skipped = {"before_since": 0, "already_merged": 0, "ambiguous": 0,
-               "unparsed": 0, "mismatch": 0}
+               "unparsed": 0, "mismatch": 0, "fallback_match": 0,
+               "no_session": 0}
     for frontmatter, body in memory_sink._store_entries(store):
         ids = _ids(frontmatter)
         tags = frontmatter.get("tags") or []
@@ -161,6 +196,13 @@ def find_pairs(store, since):
         if note_sid is None:
             skipped["unparsed"] += 1
             continue
+        record = sessions.get(note_sid[len("mi:"):])
+        if record is None:
+            skipped["no_session"] += 1
+            continue
+        if record.get("match") != "time" or record.get("event_id") != event_id:
+            skipped["fallback_match"] += 1
+            continue
         parsed = parse_note(note_body)
         if parsed is None:
             skipped["unparsed"] += 1
@@ -198,12 +240,14 @@ def main(argv=None):
     ap.add_argument("--store", required=True,
                     help="the personal-memory store (the CLI's directory)")
     ap.add_argument("--since", required=True, metavar="YYYY-MM-DD",
-                    help="only pairs dated on or after this day (required)")
+                    help="only pairs dated on or after this day (required; "
+                    f"never before {BACKFILL_FLOOR})")
     ap.add_argument("--apply", action="store_true",
                     help="write (default: dry run, nothing written)")
-    ap.add_argument("--base-dir", default=str(ROOT),
-                    help="daemon checkout whose state/ holds the merge lock "
-                    "and ledger (default: this checkout)")
+    ap.add_argument("--base-dir", required=True,
+                    help="the daemon checkout whose state/ holds the "
+                    "daemon's ledger (processed.json, mi-sessions.json), the "
+                    "merge lock and the merge ledger (required)")
     args = ap.parse_args(argv)
     try:
         datetime.date.fromisoformat(args.since)
@@ -212,11 +256,22 @@ def main(argv=None):
     except ValueError:
         print("error: --since must be a real YYYY-MM-DD date", file=sys.stderr)
         return 2
+    if args.since < BACKFILL_FLOOR:
+        print(f"error: --since may not be before {BACKFILL_FLOOR} (the "
+              "owner's floor for this backfill)", file=sys.stderr)
+        return 2
+    base = Path(args.base_dir).expanduser()
+    if not (base / "state").is_dir() \
+            or not state.state_file(str(base)).is_file():
+        print("error: --base-dir has no state/processed.json: it must be "
+              "the daemon checkout that runs the routines", file=sys.stderr)
+        return 2
+    args.base_dir = str(base)
     store = str(Path(args.store).expanduser())
     if not (Path(store) / "memory").is_dir():
         print("error: --store has no memory/ directory", file=sys.stderr)
         return 2
-    pairs, skipped = find_pairs(store, args.since)
+    pairs, skipped = find_pairs(store, args.since, load_sessions(args.base_dir))
     mode = "apply" if args.apply else "dry-run (nothing written)"
     print(f"mode: {mode}\nsince: {args.since}\npairs: {len(pairs)}")
     routine = {"id": "meeting-merge-backfill", "memory": {"store": store}}

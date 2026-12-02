@@ -15,8 +15,8 @@ with each session it can tie to a calendar event:
   With a strong calendar match (``mi_match`` is ``time``) the result is folded
   into the Mila entry (see ``meeting_merge``): MI's source ids are added, ONE
   ``## Also captured by MI`` section is appended when there is something new,
-  and the owner's new actions join the meeting's one queue row; no second
-  entry and no second review todo. A merge the store cannot take safely (an
+  and the owner's new actions go into their own queue row (``<entry id>:mi``);
+  no second entry and no second review todo. A merge the store cannot take safely (an
   id another entry carries) falls back to the note below.
 
   With a fallback (title-and-date) match a non-empty result is written as ONE
@@ -1364,7 +1364,7 @@ def _process(routine, source, item, dry_run):
 
 
 def _merge_cross_check(routine, item, cfg, shadow, frontmatter, primary_body,
-                       review_body, action_titles):
+                       review_body, action_titles, review_todo=None):
     """Fold the MI capture into the primary entry (strong match only).
 
     One no-tools `diff_model` call lists what the entry lacks. The entry is
@@ -1374,8 +1374,11 @@ def _merge_cross_check(routine, item, cfg, shadow, frontmatter, primary_body,
     items join the meeting's one queue row (no second review todo). Returns
     the ledger fields, or None when the merge is refused (an id another entry
     carries, an open item): the caller then writes the separate note as before.
-    Raises on a failed model call, an invalid diff or a store write that
-    cannot be verified (the session's attempt cap counts it)."""
+    Raises on a failed model call, an invalid diff, a store write that
+    cannot be verified, or an owner-action queue write that failed after the
+    merge (the session's attempt cap counts it; the retry finds the merge
+    done and only queues the candidates again, because the entry is compared
+    without MI's own section)."""
     rid = routine.get("id")
     meta = item["frontmatter"]
     store = memory_sink.memory_cfg(routine).get("store")
@@ -1383,8 +1386,11 @@ def _merge_cross_check(routine, item, cfg, shadow, frontmatter, primary_body,
     event_id = meta["calendar_event_id"]
     title = str(frontmatter.get("title") or meta["mi_primary_title"])
     redact = _redactor(routine)
+    # Compared without MI's own earlier section (a retry after a failed queue
+    # write), or its own points would count as already known.
+    view = meeting_merge.replace_section(primary_body, "mi", None)
     prompt = redact(meeting_merge.build_prompt(
-        "mi", item["body"], title, primary_body, review_body, action_titles,
+        "mi", item["body"], title, view, review_body, action_titles,
         memory_sink.owner_todos.owner_names(routine)))
     answer = claude_bridge.complete(
         prompt, model=cfg["diff_model"], base_dir=_base_dir, strict_mcp=True)
@@ -1395,7 +1401,7 @@ def _merge_cross_check(routine, item, cfg, shadow, frontmatter, primary_body,
     diff = meeting_merge.dedupe(
         meeting_merge.map_text(diff, redact),
         meeting_merge.known_lines(
-            primary_body, review_body, "\n".join(action_titles)))
+            view, review_body, "\n".join(action_titles)))
     counts = meeting_merge.counts_of(diff)
     base = {"mi_mode": "cross_check", "mi_counts": counts,
             "mi_primary_entry_id": primary_id, "meeting_merge": "mi"}
@@ -1443,10 +1449,14 @@ def _merge_cross_check(routine, item, cfg, shadow, frontmatter, primary_body,
             date=str(frontmatter.get("date") or item["date"]),
             candidates=review[0], owner_slug=review[1],
             is_personal=_is_personal(routine, frontmatter),
-            exclude_titles=action_titles))
+            exclude_titles=action_titles, src="mi",
+            review_todo_id=review_todo))
         if record.get("memory_owner_review_error"):
-            log(f"routine={rid} mi WARN: owner candidates for "
-                f"{item['source_id']} not queued; the entry stands")
+            # The entry is merged (ids carried), but the candidates are not
+            # queued: fail the session so the next run queues them. The retry
+            # finds the merge done and writes nothing to the entry.
+            raise RuntimeError(
+                "owner action candidates could not be queued after the merge")
     return record
 
 
@@ -1460,14 +1470,15 @@ def _cross_check(routine, item, cfg, shadow):
         raise RuntimeError(
             f"primary entry {primary_id} cannot be read from the store")
     frontmatter, primary_body = got
-    review_body, action_titles = _review_context(
-        store, meta["mi_primary_source_id"])
+    review_body, action_titles, review_todo = \
+        meeting_merge.review_context_full(
+            store, meta["mi_primary_source_id"])
     if meta.get("mi_match") == "time":
         # A strong calendar match (title and start within the window): one
         # record per meeting. Only a fallback match keeps the separate note.
         merged = _merge_cross_check(
             routine, item, cfg, shadow, frontmatter, primary_body,
-            review_body, action_titles)
+            review_body, action_titles, review_todo)
         if merged is not None:
             return merged
     prompt = build_prompt(

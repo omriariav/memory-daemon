@@ -2078,13 +2078,25 @@ holds for the calendar event:
     its answer now also carries `facts`. Nothing new: only the source ids are
     added (ledger `merge_section: none`).
   - No second review todo. The owner's new action items (as above: owner
-    names, `max_per_item`, grounded in the MI transcript) are de-duplicated by
-    normalized-text hash against the row's candidates and the Mila action
-    todos, then appended to the meeting's ONE queue row (same
-    `meeting_entry_id`), so the candidates count updates. The Mila review todo
-    stays the pointer: the store never rewrites an open todo. If no capture
-    filed a review for the meeting yet, the first one is filed (one todo, one
-    row).
+    names, `max_per_item`, grounded in the MI transcript) are de-duplicated
+    against the first row's candidates and the Mila action todos (the same
+    normalized text, or a token-set Jaccard of 0.8 or more), then go into
+    their OWN queue row, keyed `<meeting entry id>:mi`, titled
+    `<title> (also from MI)`, with `parent_entry_id` and the first row's
+    `review_todo_id`. They are not appended to the first row: the review
+    reader skips a row it already relayed or resolved, so candidates added
+    there later would never be shown. (The key uses `:` because the reader's
+    id pattern has no `#`.) The Mila review todo stays the pointer: the store
+    never rewrites an open todo. Only when no capture filed a review for the
+    meeting yet (no row and no review todo) is the first one filed (one todo,
+    one row). A queue write that fails after the merge fails the session: the
+    retry finds the merge done, writes nothing to the entry and queues the
+    candidates (it compares the entry without MI's own section). With
+    `owner_todos` in `mode: file`, the new actions stay in the section only,
+    and a log line says so.
+  - The diff prompt asks for every item in the language of the entry being
+    folded into, so an English MI summary does not add English lines to a
+    Hebrew Mila entry.
   - A merge is refused, and the separate note is written as before, when
     another entry already carries `mi:<meetingId>:<sessionId>` (the store
     targets an entry by any of its ids), or the primary is a todo. A link id
@@ -2092,8 +2104,10 @@ holds for the calendar event:
   - Ledger outcome `merged` (`meeting_merged: <entry id>`, `merge_section`,
     `mi_counts`); the merge ledger `state/meeting-merge.json` (0600) records
     the entry, the merged sources and the body hash of the daemon's last
-    write. A body that no longer matches (a hand edit) is still only appended
-    to. `state/meeting-merge-locks/` holds the per-event lock files; a lock
+    write. A merge only ever appends, so it never destroys a hand edit; a body
+    that no longer matches is logged. A Mila capture that would REWRITE such
+    an entry is held instead (see "A Mila re-correction of an entry Mila
+    owns"). `state/meeting-merge-locks/` holds the per-event lock files; a lock
     held longer than 90 s is retried on the next run and does not count as an
     attempt.
   - `shadow: true` logs the would-be merge (`would_write.merge_into`) and
@@ -2179,7 +2193,10 @@ Mila source), and reads the store once per run (one prefix pass for
 `mi-gcal:`). A store read error fails open and Mila captures normally, with
 one WARN per run naming the cause and the file relative to the store (no
 content). The recording is no longer dropped ("captured by mi", no write): it
-is folded into that entry the same way as above, in reverse. No analysis
+is folded into that entry the same way as above, in reverse, but only when
+Mila's own match is the deterministic `title and time match` rule; any other
+match (a model match, a title-only or sole-overlap match) keeps the old
+outcome (ledgered as captured by mi, nothing written). No analysis
 or capture call is made; one no-tools call through the Mila routine's own
 `analyze` provider compares the transcript (the app hints are left out) with
 the MI entry, its review todo and action todos. Mila's source ids
@@ -2188,8 +2205,9 @@ the MI entry, its review todo and action todos. Mila's source ids
 ONE `## Also captured by Mila` section is appended: decisions, actions and
 facts MI lacks with the speaker names Mila keeps (`- (Jane Doe) ...`), and a
 `### Differs` list (`Mila: ... / MI: ...`). New owner actions (the Mila
-routine's `owner_todos` block, `mode: review`) join the meeting's one queue
-row, never a second review todo. A re-corrected transcript replaces this
+routine's `owner_todos` block, `mode: review`) go into their own row
+`<MI entry id>:mila` (titled `<title> (also from Mila)`), never a second
+review todo, as above. A re-corrected transcript replaces this
 section only (compared against the entry without its own old section); the MI
 body and anything written after the section stay. The ledger row keeps
 `duplicate_of` and adds `meeting_merged`, `merge_section` and `merge_counts`.
@@ -2202,9 +2220,18 @@ file blocks the full path.
 **A Mila re-correction of an entry Mila owns.** When Mila captured first and MI
 was folded in, a corrected Mila transcript rewrites its own entry as before,
 and `memory_sink.capture` carries the `## Also captured by MI` section over
-to the new body (read under the same per-event lock). A recording that was
-itself folded into an MI entry (tag `merged-by-mila`) never rewrites that entry
-through the normal capture.
+to the new body (read under the same per-event lock). The entry it rewrites is
+the one the store would write to: the earliest same-type entry carrying the
+source id, or, when every carrier is a note, the earliest one (the store
+retypes a lone note in place), so a changed entry type keeps the section too.
+The capture is HELD (outcome `held_merged_entry`, `memory_held`: not settled,
+retried next run, nothing written) in three cases: the entry carries
+`merged-by-mila` (a recording folded into an MI entry never rewrites it; the
+next run takes the merge path, so the correction is not lost); the source id
+is also carried by a backfilled note tagged `merged`; or the merge ledger holds
+the entry and its body hash differs from the stored body (a hand edit, which a
+rewrite would destroy). To let the daemon rewrite a hand-edited entry again,
+remove that event's row from `state/meeting-merge.json`.
 
 **Fallback matches.** A title-and-date (fallback) match never merges: a wrong
 merge is worse than two records, so MI keeps writing the separate `MI check`
@@ -2214,13 +2241,22 @@ note and review todo as described above.
 earlier days into their Mila entries (the section and source ids as above; the
 old note is kept and tagged `merged`; it is not linked with `follows`, which
 means "supersedes" to the store and would reorder the timeline). Dry run by
-default, `--since YYYY-MM-DD` is required (only pairs on or after it), `--apply`
-writes, output is ids and counts only, and a re-run folds nothing twice. The
-notes' own review todos and queue rows are left alone.
+default, `--since YYYY-MM-DD` is required (only pairs on or after it, and never
+before `BACKFILL_FLOOR`, 2026-12-02), `--apply` writes, output is ids and
+counts only, and a re-run folds nothing twice. Only a note whose MI session
+matched its event by start time (`match: time` in `state/mi-sessions.json`) is
+folded; a fallback-match note keeps its two records, and a note with no session
+record is skipped (both counted). `--base-dir` is required and must be the
+daemon checkout (it needs `state/processed.json`; the lock, the merge ledger
+and `mi-sessions.json` live there). The notes' own review todos and queue rows
+are left alone. The store cannot remove a source id, so the old note keeps the
+ids the entry also received; the daemon therefore refuses any capture or
+linked-note write under an id that a note tagged `merged` and another entry
+both carry (held, logged).
 
 ```bash
-python3 tools/backfill_meeting_merge.py --store <memory store> --since 2026-12-02
-python3 tools/backfill_meeting_merge.py --store <memory store> --since 2026-12-02 --apply
+python3 tools/backfill_meeting_merge.py --store <memory store> --base-dir <daemon checkout> --since 2026-12-02
+python3 tools/backfill_meeting_merge.py --store <memory store> --base-dir <daemon checkout> --since 2026-12-02 --apply
 ```
 
 `shadow` defaults to **true** for this kind: nothing is written to the store

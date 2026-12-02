@@ -15,7 +15,9 @@
 #       the existing body, date, title and type never change. Nothing new:
 #       only the ids are added. No second review todo: the owner's new action
 #       items (owner_todos enabled, mode: review, owner_slug and owner_name
-#       set, below) join the meeting's ONE queue row (de-duplicated by text).
+#       set, below) go into their own queue row "<entry id>:mi" (titled
+#       "<title> (also from MI)"; de-duplicated against the first row), so a
+#       row already relayed is not appended to.
 #       Mila's own later capture of an MI-only meeting is folded in the same way.
 #     * Fallback match (same title, same day, start outside the window): two
 #       records, as before. A non-empty result is written as ONE note "MI

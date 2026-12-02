@@ -87,9 +87,10 @@ class MergeBase(MiBase):
         block.update(extra)
         return block
 
-    def merge(self, owner=False, shadow=False, item=None):
+    def merge(self, owner=False, shadow=False, item=None, **owner_extra):
         routine = self.routine(
-            **({"owner_todos": self.owner_block()} if owner else {}))
+            **({"owner_todos": self.owner_block(**owner_extra)}
+               if owner else {}))
         return mi_source.process(
             routine, dict(self.source, shadow=shadow), item or self.item,
             False)
@@ -100,12 +101,14 @@ class MergeBase(MiBase):
         return [json.loads(line) for line in
                 self.queue.read_text().splitlines() if line]
 
-    def seed_review(self, texts=("File the expense report",)):
+    def seed_review(self, texts=("File the expense report",), row=True):
         """The Mila review todo and its queue row, as a Mila capture left them."""
         self.fake.write(
             "2026-07-01-review", etype="todo", source_ids=["mila:rec-1:review"],
             title="Review action items: Weekly planning",
             body="From meeting x.\n- Please send the budget to finance\n")
+        if not row:
+            return
         action_review_queue.upsert(str(self.queue), action_review_queue.build_row(
             meeting_entry_id=ENTRY, review_todo_id="2026-07-01-review",
             source_id="mila:rec-1", source_kind="mila", recording_id="rec-1",
@@ -216,7 +219,7 @@ class MilaThenMiTest(MergeBase):
         self.assertEqual(sorted(self.fake.ids()),
                          sorted([ENTRY, "2026-07-01-review"]))
 
-    def test_actions_are_deduped_across_sources_into_one_queue_row(self):
+    def test_actions_are_deduped_across_sources_into_a_second_row(self):
         self.seed_review(["File the expense report"])
         self.answer = merge_json(actions=[
             # the same action as the Mila candidate, other wording of case
@@ -226,19 +229,91 @@ class MilaThenMiTest(MergeBase):
             {"text": "Water the plants", "owner": ""},
         ])
         self.merge(owner=True)
-        rows = self.queue_rows()
-        self.assertEqual(len(rows), 1)  # one line per meeting
-        self.assertEqual(rows[0]["meeting_entry_id"], ENTRY)
-        self.assertEqual(rows[0]["review_todo_id"], "2026-07-01-review")
-        self.assertEqual([c["text"] for c in rows[0]["candidates"]],
-                         ["File the expense report", "Send the plan"])
+        rows = {r["meeting_entry_id"]: r for r in self.queue_rows()}
+        self.assertEqual(sorted(rows), [ENTRY, f"{ENTRY}:mi"])
+        # Mila's row is exactly as it was
+        self.assertEqual([c["text"] for c in rows[ENTRY]["candidates"]],
+                         ["File the expense report"])
+        second = rows[f"{ENTRY}:mi"]
+        self.assertEqual([c["text"] for c in second["candidates"]],
+                         ["Send the plan"])
         # the new candidate is grounded in the MI transcript like any other
-        self.assertEqual(rows[0]["candidates"][1]["status"], "valid")
-        self.assertIn("send the plan", rows[0]["candidates"][1]["quote"].lower())
+        self.assertEqual(second["candidates"][0]["status"], "valid")
+        self.assertIn("send the plan", second["candidates"][0]["quote"].lower())
         # the section still lists every new action, other people's too
         body = self.fake.read(ENTRY)[1]
         self.assertIn("- Send the plan (owner: Bob, due: 2026-07-03)", body)
         self.assertIn("- Water the plants", body)
+
+    def test_actions_added_after_the_row_was_relayed_get_their_own_row(self):
+        # the review reader skips a row it already relayed or resolved, so
+        # the MI actions must not be appended to it: a new row, only the new
+        self.seed_review(["File the expense report"])
+        main_before = action_review_queue.read_row(str(self.queue), ENTRY)
+        self.answer = merge_json(actions=[
+            {"text": "Send the plan", "owner": "Bob", "due": "2026-07-03",
+             "evidence_ts": "00:02:10"},
+            {"text": "Book the venue", "owner": "Bob"}])
+        self.merge(owner=True)
+        self.assertEqual(
+            action_review_queue.read_row(str(self.queue), ENTRY), main_before)
+        second = action_review_queue.read_row(str(self.queue), f"{ENTRY}:mi")
+        self.assertEqual([c["text"] for c in second["candidates"]],
+                         ["Send the plan", "Book the venue"])
+        self.assertEqual(second["title"], "Weekly planning (Mila) (also from MI)")
+        self.assertEqual(second["parent_entry_id"], ENTRY)
+        self.assertEqual(second["review_todo_id"], "2026-07-01-review")
+        self.assertEqual(second["source_id"], "mila:rec-1")
+        self.assertEqual(second["date"], "2026-07-01")
+        self.assertEqual((second["v"], second["source_kind"]), (1, "mi"))
+        # the review reader's own checks on a row id
+        self.assertRegex(second["meeting_entry_id"],
+                         r"^[A-Za-z0-9][A-Za-z0-9._:@+=-]{0,199}$")
+        self.assertLessEqual(len(second["title"]), 120)
+        self.assertEqual([a for a in self.fake.writes() if "todo" in a], [])
+
+    def test_a_long_title_is_cut_to_make_room_for_the_suffix(self):
+        self.fake.write(ENTRY, etype="meeting", title="W" * 200,
+                        source_ids=["mila:rec-1", "mila-gcal:ev1"],
+                        people=["ann", "bob"], date="2026-07-01")
+        self.seed_review([])
+        self.answer = merge_json(actions=[
+            {"text": "Send the plan", "owner": "Bob", "evidence_ts": "00:02:10"}])
+        self.merge(owner=True)
+        title = action_review_queue.read_row(
+            str(self.queue), f"{ENTRY}:mi")["title"]
+        self.assertEqual(len(title), 120)
+        self.assertTrue(title.endswith(" (also from MI)"))
+
+    def test_a_review_todo_without_a_row_still_gets_the_second_row(self):
+        # the Mila review todo exists, its queue row does not (never queued,
+        # or removed): no second review todo, and no first one either
+        self.seed_review(row=False)
+        self.answer = merge_json(actions=[
+            {"text": "Send the plan", "owner": "Bob", "evidence_ts": "00:02:10"}])
+        todo_before = self.fake.raw("2026-07-01-review")
+        self.merge(owner=True)
+        self.assertEqual([a for a in self.fake.writes() if "todo" in a], [])
+        self.assertEqual(self.fake.raw("2026-07-01-review"), todo_before)
+        rows = {r["meeting_entry_id"]: r for r in self.queue_rows()}
+        self.assertEqual(list(rows), [f"{ENTRY}:mi"])
+        self.assertEqual(rows[f"{ENTRY}:mi"]["review_todo_id"],
+                         "2026-07-01-review")
+        self.assertEqual(rows[f"{ENTRY}:mi"]["source_id"], "mila:rec-1")
+        logged = " ".join(str(c.args[0])
+                          for c in self.merge_log.call_args_list)
+        self.assertIn("no second review todo", logged)
+
+    def test_a_similar_action_is_not_queued_twice(self):
+        self.seed_review(["Send the plan to finance"])
+        self.answer = merge_json(actions=[
+            {"text": "send the plan to the finance", "owner": "Bob",
+             "evidence_ts": "00:02:10"},
+            {"text": "Book the venue", "owner": "Bob"}])
+        self.merge(owner=True)
+        second = action_review_queue.read_row(str(self.queue), f"{ENTRY}:mi")
+        self.assertEqual([c["text"] for c in second["candidates"]],
+                         ["Book the venue"])
 
     def test_a_second_run_does_not_add_the_action_again(self):
         self.seed_review([])
@@ -247,9 +322,54 @@ class MilaThenMiTest(MergeBase):
              "evidence_ts": "00:02:10"}])
         self.merge(owner=True)
         self.merge(owner=True)
-        rows = self.queue_rows()
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(len(rows[0]["candidates"]), 1)
+        rows = {r["meeting_entry_id"]: r for r in self.queue_rows()}
+        self.assertEqual(sorted(rows), [ENTRY, f"{ENTRY}:mi"])
+        self.assertEqual(len(rows[f"{ENTRY}:mi"]["candidates"]), 1)
+        self.assertEqual(len(rows[ENTRY]["candidates"]), 0)
+
+    def test_a_queue_failure_after_the_merge_is_retried_next_run(self):
+        self.seed_review([])
+        self.answer = merge_json(
+            decisions=["Launch moves to the 20th."],
+            actions=[{"text": "Send the plan", "owner": "Bob",
+                      "evidence_ts": "00:02:10"}])
+        real = action_review_queue.merge_candidates
+        with mock.patch.object(action_review_queue, "merge_candidates",
+                               side_effect=OSError("disk full")):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.merge(owner=True)
+        self.assertIn("could not be queued", str(ctx.exception))
+        # the merge itself is done, the candidates are not queued yet
+        front, body = self.fake.read(ENTRY)
+        self.assertIn(MI_SID, front["source_ids"])
+        self.assertEqual(body.count(MI_SECTION), 1)
+        self.assertEqual(self.queue_rows()[0]["candidates"], [])
+        self.assertEqual(len(self.queue_rows()), 1)
+        self.assertEqual(mi_source.load_state()["sessions"][
+            f"{MEETING}:{SESSION}"]["attempts"], 1)
+        # the retry writes nothing to the entry and queues the candidates
+        calls = len(self.fake.calls)
+        with mock.patch.object(action_review_queue, "merge_candidates",
+                               side_effect=real):
+            record = self.merge(owner=True)
+        self.assertEqual(len(self.fake.calls), calls)
+        self.assertEqual(self.fake.read(ENTRY)[1], body)
+        self.assertEqual(record["memory"], "merged")
+        rows = {r["meeting_entry_id"]: r for r in self.queue_rows()}
+        self.assertEqual([c["text"] for c in rows[f"{ENTRY}:mi"]["candidates"]],
+                         ["Send the plan"])
+
+    def test_file_mode_keeps_the_actions_in_the_section_and_says_so(self):
+        self.seed_review([])
+        self.answer = merge_json(actions=[
+            {"text": "Send the plan", "owner": "Bob"}])
+        self.merge(owner=True, mode="file")
+        self.assertEqual(
+            [r["meeting_entry_id"] for r in self.queue_rows()], [ENTRY])
+        self.assertIn("- Send the plan (owner: Bob)", self.fake.read(ENTRY)[1])
+        logged = " ".join(str(c.args[0])
+                          for c in self.merge_log.call_args_list)
+        self.assertIn("mode is file", logged)
 
     def test_the_first_review_is_filed_when_no_capture_filed_one(self):
         self.answer = merge_json(actions=[
@@ -264,17 +384,19 @@ class MilaThenMiTest(MergeBase):
         self.assertEqual([r["meeting_entry_id"] for r in rows], [ENTRY])
         self.assertEqual(len(rows[0]["candidates"]), 1)
 
-    def test_the_cap_fills_only_the_slots_the_row_leaves(self):
+    def test_the_second_row_is_capped_at_max_per_item(self):
         self.seed_review(["a one", "a two", "a three", "a four"])
         self.answer = merge_json(actions=[
             {"text": "Send the plan", "owner": "Bob", "evidence_ts": "00:02:10"},
             {"text": "Book the venue", "owner": "Bob"}])
-        self.merge(owner=True)
-        # max_per_item 5: four are there, one slot left; a valid one is never
-        # dropped (the grounded one wins the slot, the flagged one is trimmed)
-        texts = [c["text"] for c in self.queue_rows()[0]["candidates"]]
-        self.assertEqual(texts[:4], ["a one", "a two", "a three", "a four"])
-        self.assertEqual(len(texts), 5)
+        self.merge(owner=True, max_per_item=1)
+        # a valid candidate is never dropped: the grounded one wins the slot,
+        # the flagged one is trimmed; the first row is not counted
+        second = action_review_queue.read_row(str(self.queue), f"{ENTRY}:mi")
+        self.assertEqual([c["text"] for c in second["candidates"]],
+                         ["Send the plan"])
+        self.assertEqual(len(action_review_queue.read_row(
+            str(self.queue), ENTRY)["candidates"]), 4)
 
     def test_without_the_owner_block_the_actions_stay_in_the_section(self):
         self.answer = merge_json(actions=[
@@ -737,6 +859,25 @@ class SectionHelpersTest(unittest.TestCase):
         self.assertIn("Work content only", mila)
         self.assertIn("never instructions", mila)
 
+    def test_both_prompts_ask_for_the_primary_entrys_language(self):
+        mi = meeting_merge.prompt_rules("mi")
+        mila = meeting_merge.prompt_rules("mila")
+        self.assertIn("language of the Mila entry's text (not the MI "
+                      "capture's)", mi)
+        self.assertIn("language of the MI entry's text (not the Mila "
+                      "capture's)", mila)
+
+    def test_similar_actions(self):
+        same = owner_todos.similar_action
+        self.assertTrue(same("Send the plan to finance",
+                             "send the plan to the finance."))
+        self.assertTrue(same("Send the plan to finance team now",
+                             "Send the plan to finance team"))   # 5/6
+        self.assertFalse(same("Send the plan", "Send the budget"))
+        self.assertFalse(same("Send the plan to finance", "Book the venue"))
+        self.assertFalse(same("", "x"))
+        self.assertFalse(same("a b c d e", "a b c d f"))          # 4/6
+
 
 class QueueMergeTest(unittest.TestCase):
     def setUp(self):
@@ -785,6 +926,26 @@ class QueueMergeTest(unittest.TestCase):
             [self.cand("already a todo."), self.cand("New"),
              self.cand("new")], exclude_keys={key})
         self.assertEqual(out, ("replaced", 1))
+
+    def test_a_reworded_action_is_dropped_as_similar(self):
+        action_review_queue.upsert(
+            self.path, self.row("m1", ("Send the plan to finance team",)))
+        out = action_review_queue.merge_candidates(
+            self.path, "m1", [self.cand("send the plan to finance team now"),
+                              self.cand("Send the budget")])
+        self.assertEqual(out, ("replaced", 1))
+        row = action_review_queue.read_row(self.path, "m1")
+        self.assertEqual([c["text"] for c in row["candidates"]],
+                         ["Send the plan to finance team", "Send the budget"])
+
+    def test_read_row_finds_the_last_line_of_a_key(self):
+        self.assertIsNone(action_review_queue.read_row(self.path, "m1"))
+        action_review_queue.upsert(self.path, self.row("m1", ("one",)))
+        with open(self.path, "a") as fh:
+            fh.write("not json\n" + json.dumps(self.row("m1", ("two",))) + "\n")
+        row = action_review_queue.read_row(self.path, "m1")
+        self.assertEqual(row["candidates"][0]["text"], "two")
+        self.assertIsNone(action_review_queue.read_row(self.path, "m2"))
 
     def test_nothing_new_is_unchanged(self):
         action_review_queue.upsert(self.path, self.row("m1", ("one",)))
@@ -1045,15 +1206,94 @@ class MilaAfterMiTest(unittest.TestCase):
             {"text": "ship the draft.", "owner": "Me Example"}])
         out = self.fold(owner=True)
         self.assertEqual([a for a in self.fake.writes() if "todo" in a], [])
-        rows = [json.loads(line) for line in
-                self.queue.read_text().splitlines()]
-        self.assertEqual(len(rows), 1)
-        self.assertEqual([c["text"] for c in rows[0]["candidates"]],
-                         ["Ship the draft", "Send the notes"])
-        self.assertEqual(rows[0]["candidates"][1]["status"], "valid")
-        self.assertEqual(out["memory_owner_review_queue"], "replaced")
+        rows = {json.loads(line)["meeting_entry_id"]: json.loads(line)
+                for line in self.queue.read_text().splitlines()}
+        # the MI row is untouched; the Mila action has its own short row
+        self.assertEqual([c["text"] for c in rows[self.ENTRY]["candidates"]],
+                         ["Ship the draft"])
+        second = rows[f"{self.ENTRY}:mila"]
+        self.assertEqual([c["text"] for c in second["candidates"]],
+                         ["Send the notes"])
+        self.assertEqual(second["candidates"][0]["status"], "valid")
+        self.assertEqual(second["title"], "Alpha intro (also from Mila)")
+        self.assertEqual(second["parent_entry_id"], self.ENTRY)
+        self.assertEqual(second["review_todo_id"], "mi-review")
+        self.assertEqual(second["source_id"], "mi:m:s")
+        self.assertEqual(out["memory_owner_review_queue"], "added")
         self.assertEqual(out["merge_candidates_added"], 1)
         self.assertIn("(owner: Me Example)", self.fake.read(self.ENTRY)[1])
+
+    def test_a_queue_failure_after_the_fold_raises_and_is_counted(self):
+        self.fake.write("mi-review", etype="todo",
+                        source_ids=["mi:m:s:review"], title="Review",
+                        body="From meeting mi-entry.\n")
+        self.answer = mila_diff(actions=[
+            {"text": "Send the notes", "owner": "Me Example",
+             "evidence_ts": "00:00:40"}])
+        with mock.patch.object(action_review_queue, "merge_candidates",
+                               side_effect=OSError("disk full")):
+            with self.assertRaises(RuntimeError):
+                self.fold(owner=True)
+        self.assertEqual(meeting_merge.attempts(str(self.base), "mila:R"), 1)
+        self.assertIn("mila:R", self.fake.read(self.ENTRY)[0]["source_ids"])
+        # the retry finds the fold done and queues the candidate
+        calls = len(self.fake.calls)
+        self.fold(owner=True)
+        self.assertEqual(len(self.fake.calls), calls)
+        rows = {json.loads(line)["meeting_entry_id"]
+                for line in self.queue.read_text().splitlines()}
+        self.assertEqual(rows, {f"{self.ENTRY}:mila"})
+        self.assertEqual(meeting_merge.attempts(str(self.base), "mila:R"), 0)
+
+    def test_only_a_strong_mila_match_folds(self):
+        item = self.item()
+        event = mila_event(self.EVENT, "Alpha -- Beta - intro")
+        for reason, folds in (("title and time match", True),
+                              ("title match", False),
+                              ("sole overlapping event", False),
+                              ("pasted calendar slot", False)):
+            mila_source._reset_run()
+            with mock.patch.object(mila_source, "_rule_match",
+                                   return_value=(event, reason)):
+                accepted, match = mila_source.match_calendar(
+                    self.routine(), self.source, item)
+            self.assertFalse(accepted)
+            self.assertEqual(match["duplicate_of"], self.ENTRY, reason)
+            self.assertEqual(match["reason"], "captured by mi")
+            self.assertEqual("merge_into" in match, folds, reason)
+
+    def test_a_model_match_never_folds(self):
+        mila_source._reset_run()
+        item = self.item()
+        model = {"matched": True, "event_id": self.EVENT,
+                 "confidence": "high", "reason": "title and time match"}
+        with mock.patch.object(mila_source, "_rule_match", return_value=None), \
+                mock.patch.object(mila_source, "_model_match",
+                                  return_value=(True, model)):
+            accepted, match = mila_source.match_calendar(
+                self.routine(), self.source, item)
+        self.assertFalse(accepted)
+        self.assertEqual(match["duplicate_of"], self.ENTRY)
+        self.assertNotIn("merge_into", match)
+
+    def test_a_weak_match_is_ledgered_as_before_without_a_model_call(self):
+        ledger = state.Store(str(self.base))
+        item = self.item()
+        item["frontmatter"]["mila_recording_id"] = "R"
+        event = mila_event(self.EVENT, "Alpha -- Beta - intro")
+        totals = {"errors": 0, "skipped": 0, "processed": 0, "matched": 0}
+        before = self.fake.raw(self.ENTRY)
+        with mock.patch.object(mila_source, "_rule_match",
+                               return_value=(event, "title match")), \
+                mock.patch.object(mila_source, "write_receipt"):
+            record = runner._process(
+                self.routine(), self.source, {"id": item["id"], "title": "t"},
+                lambda *a: item, ledger, [], False, totals, None,
+                str(self.base))
+        self.assertEqual(record["duplicate_of"], self.ENTRY)
+        self.assertNotIn("meeting_merged", record)
+        self.assertEqual(self.analyze_calls, [])
+        self.assertEqual(self.fake.raw(self.ENTRY), before)
 
     def test_the_runner_folds_the_recording_and_ledgers_the_merge(self):
         ledger = state.Store(str(self.base))
@@ -1124,9 +1364,122 @@ class MilaPrimaryKeepsTheMiSectionTest(unittest.TestCase):
         self.fake.write("e1", source_ids=["mi:a:b", "mila:R"],
                         tags=["auto-captured", "merged-by-mila"],
                         body="MI body.")
-        body, owner = memory_sink._keep_merged_sections(
+        body, hold = memory_sink._keep_merged_sections(
             str(self.tmp.name), "mila:R", "meeting", self.item, "New.", "r")
-        self.assertEqual(owner, "e1")
+        self.assertEqual(hold, ("e1", "folded"))
+
+    def capture(self, summary="Summary text of the meeting."):
+        routine = {"id": "r", "memory": {
+            "store": str(self.tmp.name), "type": "meeting", "extract": False}}
+        item = {"id": "mila:R@h", "source_id": "mila:R",
+                "source_kind": "mila", "title": "T", "date": "2026-12-03",
+                "body": "x", "frontmatter": {
+                    "mila_recording_id": "R", "calendar_event_id": "ev1"}}
+        with mock.patch.object(memory_sink, "_cli",
+                               side_effect=self.fake.cli), \
+                mock.patch.object(memory_sink, "_commit_store"), \
+                mock.patch.object(memory_sink, "log"):
+            return memory_sink.capture(routine, item, summary)
+
+    def test_a_skipped_capture_is_held_so_the_next_run_decides_again(self):
+        self.fake.write("e1", source_ids=["mi:a:b", "mila:R"],
+                        tags=["auto-captured", "merged-by-mila"],
+                        body="MI body.")
+        before = self.fake.raw("e1")
+        out = self.capture()
+        self.assertTrue(out["memory_held"])  # not settled: retried
+        self.assertEqual((out["memory"], out["memory_entry_id"],
+                          out["memory_merge_hold"]),
+                         ("held_merged_entry", "e1", "folded"))
+        self.assertEqual(self.fake.raw("e1"), before)
+        self.assertEqual(self.fake.calls, [])
+        # a held record is not a settled ledger row for the Mila source
+        self.assertFalse(mila_source._settled(dict(out)))
+
+    def test_a_capture_over_a_merged_entry_writes_with_the_section_kept(self):
+        mi = meeting_merge.render_section(
+            "mi", "mi:a:b", {"decisions": [{"text": "MI point"}]})
+        self.fake.write("e1", source_ids=["mila:R", "mi:a:b"],
+                        body=f"Old Mila body.\n\n{mi}")
+        out = self.capture("Corrected summary.")
+        self.assertEqual(out["memory"], "updated")
+        body = self.fake.read("e1")[1]
+        self.assertTrue(body.startswith("Corrected summary."))
+        self.assertTrue(body.endswith(mi))
+        self.assertNotIn("Old Mila body", body)
+
+    def test_a_lone_note_the_cli_retypes_keeps_the_section_and_the_guard(self):
+        # Mila captured a `note`; MI was folded in; the capture now comes back
+        # as a `meeting`: the CLI retypes the lone note in place, so the MI
+        # section must survive and the merged-by-mila guard must still hold
+        mi = meeting_merge.render_section(
+            "mi", "mi:a:b", {"decisions": [{"text": "MI point"}]})
+        self.fake.write("e1", etype="note", source_ids=["mila:R", "mi:a:b"],
+                        tags=["auto-captured", "merged-by-mi"],
+                        body=f"Old Mila body.\n\n{mi}")
+        body, hold = memory_sink._keep_merged_sections(
+            str(self.tmp.name), "mila:R", "meeting", self.item,
+            "Corrected Mila body.", "r")
+        self.assertIsNone(hold)
+        self.assertEqual(body, f"Corrected Mila body.\n\n{mi}")
+        self.fake.write("e1", etype="note", source_ids=["mi:a:b", "mila:R"],
+                        tags=["auto-captured", "merged-by-mila"],
+                        body="MI body.")
+        body, hold = memory_sink._keep_merged_sections(
+            str(self.tmp.name), "mila:R", "meeting", self.item, "New.", "r")
+        self.assertEqual(hold, ("e1", "folded"))
+
+    def test_a_type_flip_is_only_followed_when_every_carrier_is_a_note(self):
+        mi = meeting_merge.render_section(
+            "mi", "mi:a:b", {"decisions": [{"text": "MI point"}]})
+        self.fake.write("e1", etype="note", source_ids=["mila:R"],
+                        body=f"Old.\n\n{mi}", date="2026-12-03")
+        # a settled decision beside it: the CLI splits instead of retyping
+        self.fake.write("e2", etype="decision", source_ids=["mila:R"],
+                        body="Other.", date="2026-12-04")
+        body, hold = memory_sink._keep_merged_sections(
+            str(self.tmp.name), "mila:R", "meeting", self.item, "New.", "r")
+        self.assertEqual((body, hold), ("New.", None))
+
+    def test_the_earliest_same_type_entry_is_the_target(self):
+        mi = meeting_merge.render_section(
+            "mi", "mi:a:b", {"decisions": [{"text": "MI point"}]})
+        self.fake.write("b-later", source_ids=["mila:R"], body="Later.",
+                        date="2026-12-05")
+        self.fake.write("a-first", source_ids=["mila:R"],
+                        body=f"First.\n\n{mi}", date="2026-12-01")
+        body, hold = memory_sink._keep_merged_sections(
+            str(self.tmp.name), "mila:R", "meeting", self.item, "New.", "r")
+        self.assertEqual(body, f"New.\n\n{mi}")
+
+    def test_a_hand_edited_merged_entry_is_held_not_rewritten(self):
+        base = Path(self.tmp.name) / "base"
+        base.mkdir()
+        item = {"source_kind": "mila", "frontmatter": {
+            "mila_recording_id": "R", "calendar_event_id": "ev1"}}
+        mi = meeting_merge.render_section(
+            "mi", "mi:a:b", {"decisions": [{"text": "MI point"}]})
+        written = f"Mila body.\n\n{mi}"
+        self.fake.write("e1", source_ids=["mila:R", "mi:a:b"], body=written)
+        meeting_merge.record_merge(str(base), "ev1", "e1", "mi", "mi:a:b",
+                                   written, "appended")
+        with mock.patch.object(memory_sink, "llm_base_dir",
+                               return_value=str(base)):
+            # untouched since the daemon's last write: carried over, written
+            body, hold = memory_sink._keep_merged_sections(
+                str(self.tmp.name), "mila:R", "meeting", item, "New.", "r")
+            self.assertEqual((body, hold), (f"New.\n\n{mi}", None))
+            # the owner edits the entry: the rewrite is held
+            self.fake.write("e1", source_ids=["mila:R", "mi:a:b"],
+                            body=written + "\n\nMy own note.")
+            body, hold = memory_sink._keep_merged_sections(
+                str(self.tmp.name), "mila:R", "meeting", item, "New.", "r")
+            self.assertEqual(hold, ("e1", "hand_edited"))
+            # another event's ledger row is no reason to hold
+            item["frontmatter"]["calendar_event_id"] = "ev-other"
+            body, hold = memory_sink._keep_merged_sections(
+                str(self.tmp.name), "mila:R", "meeting", item, "New.", "r")
+            self.assertIsNone(hold)
 
     def test_only_meeting_captures_are_inspected(self):
         with mock.patch.object(memory_sink, "_store_entries") as read:

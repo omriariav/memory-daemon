@@ -248,6 +248,22 @@ def action_key(text):
     return hashlib.sha256(normalize(text).encode("utf-8")).hexdigest()[:10]
 
 
+SIMILAR_ACTION_MIN = 0.8
+
+
+def similar_action(a, b, threshold=SIMILAR_ACTION_MIN):
+    """Whether two action texts are the same action: the same normalized text
+    (the `action_key` hash), or a token-set Jaccard of at least `threshold`
+    (a second source words one action a little differently)."""
+    na, nb = normalize(a), normalize(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    ta, tb = set(na.split()), set(nb.split())
+    return len(ta & tb) / len(ta | tb) >= threshold
+
+
 def action_source_id(meeting_source_id, text):
     return f"{meeting_source_id}{ACTION_ID_PREFIX}{action_key(text)}"
 

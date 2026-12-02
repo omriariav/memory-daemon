@@ -223,6 +223,9 @@ APP_SUMMARY_MODES = ("off", "hints")
 # Scheme of the second source id an accepted calendar match adds to the
 # meeting entry (`mila-gcal:<event id>`). Nothing else anchors on it.
 CALENDAR_LINK_SCHEME = "mila-gcal"
+# Rule-match reasons that count as a strong match for folding a recording into
+# an MI entry (see match_calendar / merge_into_primary).
+STRONG_MATCH_REASONS = ("title and time match",)
 APP_SUMMARY_KEYS = {
     "mode", "wait_minutes", "min_chars", "min_overlap", "item_min_overlap",
 }
@@ -2008,12 +2011,14 @@ def match_calendar(routine, source, item):
         _rule_match(item, events, _slot_zone(source), owner)
         if source.get("match") else None
     )
+    strong = False
     if ruled is not None:
         event, reason = ruled
         match = {
             "matched": True, "event_id": event["id"],
             "confidence": "high", "reason": reason,
         }
+        strong = reason in STRONG_MATCH_REASONS
     else:
         accepted, match = _model_match(routine, source, item, events)
         if not accepted:
@@ -2037,9 +2042,12 @@ def match_calendar(routine, source, item):
         # MI captured this meeting alone while the recording was held; one
         # meeting entry (and one review todo) is enough. The runner calls
         # `merge_into_primary` for `merge_into`: this recording is folded into
-        # that entry instead of being dropped.
-        return False, dict(match, duplicate_of=taken, merge_into=taken,
-                           reason="captured by mi")
+        # that entry instead of being dropped. Only Mila's own strong match
+        # (a deterministic title-and-time match) folds; any other match keeps
+        # the old outcome (ledgered as captured by mi, nothing written).
+        extra = {"merge_into": taken} if strong else {}
+        return False, dict(match, duplicate_of=taken,
+                           reason="captured by mi", **extra)
     transcripts.accept_event(
         item, event, match["confidence"], match["reason"]
     )
@@ -2084,8 +2092,8 @@ def merge_into_primary(routine, source, item, match, base_dir):
     recording's source ids (`mila:<uuid>`, `mila-gcal:<event id>` unless
     `link_calendar_event` is false) are added and ONE `## Also captured by
     Mila` section is appended. A re-corrected transcript replaces that
-    section and nothing else. The owner's new action items join the
-    meeting's one queue row; no second review todo.
+    section and nothing else. The owner's new action items go into their
+    own queue row (`<entry id>:mila`); no second review todo.
 
     Returns the ledger fields to add to the "captured by mi" record
     (`meeting_merged`, `merge_section`, `merge_counts`, review fields), or
@@ -2127,9 +2135,9 @@ def _merge_into_primary(routine, source, item, entry_id, event_id, base_dir,
         raise RuntimeError(f"MI entry {entry_id} cannot be read from the store")
     frontmatter, body = got
     primary_sid = _primary_mi_source_id(frontmatter)
-    review_body, titles = (
-        meeting_merge.review_context(store, primary_sid)
-        if primary_sid else ("", []))
+    review_body, titles, review_todo = (
+        meeting_merge.review_context_full(store, primary_sid)
+        if primary_sid else ("", [], None))
     # A re-corrected transcript is compared with the entry without its own
     # earlier section, or its own old points would count as already known.
     view = meeting_merge.replace_section(body, "mila", None)
@@ -2179,7 +2187,14 @@ def _merge_into_primary(routine, source, item, entry_id, event_id, base_dir,
             date=str(frontmatter.get("date") or item.get("date") or ""),
             candidates=review[0], owner_slug=review[1],
             is_personal=meeting_merge.is_personal(routine, frontmatter),
-            exclude_titles=titles))
+            exclude_titles=titles, src="mila", review_todo_id=review_todo))
+        if out.get("memory_owner_review_error"):
+            # The entry is merged (ids carried) but the candidates are not
+            # queued: fail so the next run queues them (counted; after 3
+            # failures the old outcome is kept). The retry finds the merge
+            # done and writes nothing to the entry.
+            raise RuntimeError(
+                "owner action candidates could not be queued after the merge")
     return out
 
 

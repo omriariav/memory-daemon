@@ -13,9 +13,14 @@ Row schema (v1):
                      "status": "valid"|"ungrounded"|"invalid", "reason"}]}
 
 When a second capture of the same meeting (see meeting_merge) finds owner
-actions the first one lacked, `merge_candidates` appends them to the same row
-(one line per meeting, the count grows), de-duplicated by the normalized-text
-hash `owner_todos.action_key`; the review todo itself is never rewritten.
+actions the first one lacked, they go in their OWN row, keyed
+`<meeting entry id>:<source>` (`:mi` / `:mila`; the reader's id pattern has no
+`#`), titled "<title> (also from MI)", with `parent_entry_id` naming the
+meeting entry and the same `review_todo_id`: the review reader skips a row it
+already relayed or resolved, so candidates appended to that row later would
+never be shown. `merge_candidates` keeps that second row current on a re-run,
+de-duplicated by `owner_todos.similar_action`; the review todo itself is never
+rewritten and no second one is filed.
 
 Candidate text lives only here and in the review todo, never in logs.
 
@@ -106,9 +111,11 @@ def merge_candidates(path, key, new_candidates, exclude_keys=(), limit=None,
     The second capture of one meeting (see meeting_merge) adds its owner
     actions to the row the first capture filed, so the queue keeps one line
     per meeting with the merged count. Under the same exclusive lock as
-    `upsert`: the row is found by `key`, a candidate whose normalized-text
-    hash (`owner_todos.action_key`) is already in the row, in `exclude_keys`
-    or repeated in `new_candidates` is dropped, and with `limit` the new ones
+    `upsert`: the row is found by `key`, a candidate that is the same action
+    as one already in the row (the normalized-text hash `owner_todos.
+    action_key`, or `owner_todos.similar_action`), is in `exclude_keys` or
+    repeats an earlier one of `new_candidates` is dropped, and with `limit`
+    the new ones
     fill only the slots the row leaves (valid ones are never dropped, as in
     `owner_todos.cap_candidates`). Every other field of the row stays.
 
@@ -139,14 +146,16 @@ def merge_candidates(path, key, new_candidates, exclude_keys=(), limit=None,
         row = json.loads(lines[found])
         have = row.get("candidates")
         have = have if isinstance(have, list) else []
-        seen = {owner_todos.action_key(c.get("text"))
-                for c in have if isinstance(c, dict)} | set(exclude_keys)
+        known = [c.get("text") for c in have if isinstance(c, dict)]
+        excluded = set(exclude_keys)
         fresh = []
         for cand in new_candidates:
-            ckey = owner_todos.action_key(cand.get("text"))
-            if ckey in seen:
+            text = cand.get("text")
+            if (owner_todos.action_key(text) in excluded
+                    or any(owner_todos.similar_action(text, other)
+                           for other in known)):
                 continue
-            seen.add(ckey)
+            known.append(text)
             fresh.append(cand)
         if limit is not None:
             slots = max(limit - len(have), 0)
@@ -167,6 +176,24 @@ def merge_candidates(path, key, new_candidates, exclude_keys=(), limit=None,
         return "replaced", len(fresh)
     finally:
         os.close(lock_fd)
+
+
+def read_row(path, key):
+    """The meeting's row (the last line of `key` wins), or None. Lock-free;
+    a missing queue is None, any other I/O trouble raises OSError."""
+    try:
+        lines = _read_lines(path)
+    except UnicodeError as exc:
+        raise OSError(f"queue is not readable: {type(exc).__name__}")
+    found = None
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row_key(row) == key:
+            found = row
+    return found
 
 
 def _read_lines(path):

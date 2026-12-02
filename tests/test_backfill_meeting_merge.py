@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -40,7 +41,9 @@ class BackfillBase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name) / "base"
-        self.base.mkdir()
+        (self.base / "state").mkdir(parents=True)
+        (self.base / "state" / "processed.json").write_text("{}")
+        self.sessions = {}
         self.fake = FakeStore(Path(self.tmp.name) / "store")
         self.fake.slugs = set()
         for p in (mock.patch.object(memory_sink, "_cli",
@@ -50,9 +53,16 @@ class BackfillBase(unittest.TestCase):
             p.start()
         self.addCleanup(mock.patch.stopall)
 
-    def pair(self, n, day, diff=DIFF, entry_title=SECRET_TITLE, **note_over):
+    def pair(self, n, day, diff=DIFF, entry_title=SECRET_TITLE, match="time",
+             **note_over):
         """A Mila entry and the old MI check note of event ev<n>, both dated
-        `day` (override the note's with `date=`)."""
+        `day` (override the note's with `date=`), and the MI session record
+        that made the note (`match`: time, date, or None for no record)."""
+        if match:
+            self.sessions[f"m{n}:s{n}"] = {"match": match,
+                                           "event_id": f"ev{n}"}
+        (self.base / "state" / "mi-sessions.json").write_text(
+            json.dumps({"v": 1, "events": {}, "sessions": self.sessions}))
         entry = f"{day}-mila-{n}"
         self.fake.write(
             entry, source_ids=[f"mila:rec-{n}", f"mila-gcal:ev{n}"],
@@ -101,8 +111,45 @@ class UsageTest(BackfillBase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             code = backfill.main(["--store", self.tmp.name + "/nope",
+                                  "--base-dir", str(self.base),
                                   "--since", "2026-12-02"])
         self.assertEqual(code, 2)
+
+    def test_base_dir_is_required(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), \
+                self.assertRaises(SystemExit) as ctx:
+            backfill.main(["--store", str(self.fake.root),
+                           "--since", "2026-12-02"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--base-dir", err.getvalue())
+
+    def test_base_dir_must_hold_the_daemons_ledger(self):
+        for make in (lambda p: None,                      # no state/
+                     lambda p: (p / "state").mkdir()):    # no processed.json
+            empty = Path(tempfile.mkdtemp(dir=self.tmp.name))
+            make(empty)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = backfill.main(
+                    ["--store", str(self.fake.root), "--base-dir", str(empty),
+                     "--since", "2026-12-02", "--apply"])
+            self.assertEqual(code, 2)
+            self.assertIn("processed.json", err.getvalue())
+            self.assertEqual(self.fake.calls, [])
+
+    def test_since_may_not_be_before_the_floor(self):
+        self.assertEqual(backfill.BACKFILL_FLOOR, "2026-12-02")
+        self.pair(1, "2026-12-01")
+        for early in ("2026-12-01", "2026-01-01", "2020-05-05"):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code, out = self.run_main("--apply", since=early)
+            self.assertEqual(code, 2, early)
+            self.assertIn("2026-12-02", err.getvalue())
+            self.assertEqual(out, "")
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.run_main(since="2026-12-02")[0], 0)
 
 
 class DryRunTest(BackfillBase):
@@ -113,7 +160,10 @@ class DryRunTest(BackfillBase):
         self.assertEqual(code, 0)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.fake.calls, [])
-        self.assertFalse((self.base / "state").exists())
+        self.assertFalse(
+            (self.base / "state" / meeting_merge.STATE_NAME).exists())
+        self.assertFalse(
+            (self.base / "state" / meeting_merge.LOCK_DIR).exists())
         self.assertIn("mode: dry-run (nothing written)", out)
         self.assertIn("pairs: 1", out)
         self.assertIn(f"fold {entry} <- {note} (decisions=1 actions=2 "
@@ -173,6 +223,31 @@ class SkipTest(BackfillBase):
         self.pair(1, "2026-12-03", body=body)
         code, out = self.run_main()
         self.assertIn("unparsed=1", out)
+
+    def test_a_fallback_match_session_is_not_folded(self):
+        entry, note = self.pair(1, "2026-12-03", match="date")
+        before = self.snapshot()
+        code, out = self.run_main("--apply")
+        self.assertIn("pairs: 0", out)
+        self.assertIn("fallback_match=1", out)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_a_session_for_another_event_is_a_fallback_too(self):
+        self.pair(1, "2026-12-03")
+        self.sessions["m1:s1"]["event_id"] = "some-other-event"
+        (self.base / "state" / "mi-sessions.json").write_text(
+            json.dumps({"sessions": self.sessions}))
+        code, out = self.run_main()
+        self.assertIn("pairs: 0", out)
+        self.assertIn("fallback_match=1", out)
+
+    def test_a_note_without_a_session_record_is_skipped(self):
+        self.pair(1, "2026-12-03", match=None)
+        code, out = self.run_main("--apply")
+        self.assertIn("pairs: 0", out)
+        self.assertIn("no_session=1", out)
+        self.assertEqual(self.fake.calls, [])
 
     def test_other_entries_are_not_candidates(self):
         # a todo that carries the link, and a Mila entry without a note
@@ -277,6 +352,30 @@ class ApplyTest(BackfillBase):
         ids = self.fake.read(entry)[0]["source_ids"]
         self.assertIn("mi:m1:s1", ids)
         self.assertIn("mi:m1:s1", self.fake.read(note)[0]["source_ids"])
+
+    def test_writes_under_a_shared_id_are_refused_afterwards(self):
+        # The store cannot drop an id from the old note, so two entries carry
+        # `mi:m1:s1` after the fold: no write may target it.
+        entry, note = self.pair(1, "2026-12-03")
+        store = str(self.fake.root)
+        self.assertFalse(memory_sink._shared_with_superseded(store, "mi:m1:s1"))
+        self.run_main("--apply")
+        self.assertTrue(memory_sink._shared_with_superseded(store, "mi:m1:s1"))
+        self.assertTrue(
+            memory_sink._shared_with_superseded(store, "mi-check:ev1"))
+        self.assertFalse(
+            memory_sink._shared_with_superseded(store, "mila:rec-1"))
+        calls = len(self.fake.calls)
+        routine = {"id": "r", "memory": {"store": store}}
+        out = memory_sink.add_linked_note(
+            routine, "mi:m1:s1", [], "note", "t", "2026-12-03", [],
+            ["mi-check"], "body")
+        self.assertEqual(out, ("duplicate_skipped", None))
+        self.assertEqual(len(self.fake.calls), calls)  # nothing written
+        item = {"source_kind": "mi", "frontmatter": {}}
+        body, hold = memory_sink._keep_merged_sections(
+            store, "mi:m1:s1", "meeting", item, "New", "r")
+        self.assertEqual(hold[1], "shared_id")
 
     def test_the_output_never_carries_content(self):
         self.pair(1, "2026-12-03")
