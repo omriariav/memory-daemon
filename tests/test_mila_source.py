@@ -1638,6 +1638,60 @@ class SavedBeforeDuplicateTest(DuplicateFixture):
         self.assertEqual(match["duplicate_of"], "mila:R")
 
 
+class ParkedPrimaryTest(unittest.TestCase):
+    """A capture the runner parked was never written: it is not the meeting's
+    capture, and a copy of the meeting must not wait for it."""
+
+    PARKED = {"memory": "memory_error_parked", "memory_attempts": 5}
+
+    def setUp(self):
+        mila_source._reset_run()
+        self.routine = routine("/tmp/store", local_source())
+        self.one = match_item(events=[event("e", "Alpha // Beta - intro")])
+        self.two = match_item(events=[event("e", "Alpha // Beta - intro")])
+        self.two["source_id"] = "mila:COPY"
+
+    def test_confirm_of_a_parked_primary_unblocks_the_copy(self):
+        match = mila_source.match_calendar
+        self.assertTrue(match(self.routine, local_source(), self.one)[0])
+        accepted, held = match(self.routine, local_source(), self.two)
+        self.assertTrue(held["held"])  # waits while the primary is pending
+        mila_source.confirm(self.one, dict(self.PARKED))
+        state = mila_source._run_state()
+        self.assertEqual(state["pending"]["e"], [])
+        self.assertNotIn("e", state["captured"])
+        accepted, result = match(self.routine, local_source(), self.two)
+        self.assertTrue(accepted)  # the copy is now the meeting's capture
+        self.assertNotIn("duplicate_of", result)
+        self.assertNotIn("held", result)
+
+    def test_confirm_of_a_saved_primary_still_captures_it(self):
+        match = mila_source.match_calendar
+        self.assertTrue(match(self.routine, local_source(), self.one)[0])
+        mila_source.confirm(self.one, {"memory": "created"})
+        accepted, result = match(self.routine, local_source(), self.two)
+        self.assertFalse(accepted)
+        self.assertEqual(result["duplicate_of"], "mila:R")
+
+    def test_prime_skips_a_parked_row(self):
+        row = {
+            "source_kind": "mila", "calendar_event_id": "e",
+            "recording_start": "2026-07-27T19:02:44Z",
+            "recording_end": "2026-07-27T19:32:44Z", "source_id": "mila:R",
+        }
+        mila_source.prime([
+            ("mila:R@a", dict(row, **self.PARKED)),
+            ("mila:Z@a", dict(row, source_id="mila:Z", memory="created")),
+            ("mila:Y@a", dict(row, source_id="mila:Y",
+                              memory_error="boom")),
+        ])
+        state = mila_source._run_state()
+        self.assertEqual([c["source_id"] for c in state["captured"]["e"]],
+                         ["mila:Z"])
+        self.assertEqual([p["source_id"] for p in state["pending"]["e"]],
+                         ["mila:Y"])
+
+
 class CalendarDateLineTest(unittest.TestCase):
     """Titles with a pasted Calendar date line, and the overlap tie-break."""
 

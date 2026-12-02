@@ -1,28 +1,54 @@
-"""WhatsApp outcome entries, deterministic store refusals and the retry cap.
+"""WhatsApp outcome entries, named store refusals and the memory retry cap.
 
 A chat-day candidate (`whatsapp:<chat>:<date>`) is captured again when the day
 gets new messages. When the first capture stored an open todo, the store
 refuses the same source id and asks for the outcome as a new entry that
-follows the todo. The sink re-adds it once under its own id; a refusal the
-store will repeat is parked at once, and any other memory failure is parked
-after `memory.max_error_attempts` tries, so nothing retries forever.
+follows the todo. The sink re-adds it once under its own id (with its own
+`--id`); once the outcome exists, later captures of the day are routed to it.
+Only NAMED refusals park a candidate at once; any other failure (the store
+prints `✗ <message>` for every error, transient ones too) is counted and
+parks after `memory.max_error_attempts`, unless it is a store-wide outage.
 """
+import datetime
+import errno
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from workspace_daemon import config, llm, memory_sink, runner, state
+import yaml
+
+from workspace_daemon import (
+    claude_bridge, config, llm, memory_sink, mi_source, runner, state, status,
+)
 
 CHAT = "wac1-example"
 DAY = "2026-07-27"
 ROOT = f"whatsapp:{CHAT}:{DAY}"
 DIGEST = "0123456789abcdef"
+LATER = "fedcba9876543210"
 TODO = "2026-07-20-open-todo"
 ANCHOR = (f"✗ {ROOT} already anchors the open todo {TODO} — log the "
-          f"outcome as a new entry with --follows {TODO}\n")
+          f"outcome as a new entry with --follows {TODO} and a distinct "
+          "source id (the outcome message's own id)\n")
 NEWER = ("✗ --follows: target '2026-07-27-outcome' (2026-07-27) must not be "
          "newer than '2026-07-20-open-todo' (2026-07-20)\n")
+SELF = "✗ --follows: '2026-07-27-outcome' cannot follow itself\n"
+LOOP = ("✗ --follows: linking '2026-07-27-outcome' → '2026-07-20-open-todo' "
+        "would create a cycle\n")
+# The store CLI prints `✗ <message>` for every error. None of these says the
+# candidate can never be stored, so none parks at once.
+TRANSIENT = (
+    "✗ graph copies of 'x' have drifted apart:\n  - [default] a.md (1)\n"
+    "  - [default] b.md (2)\nRepair with: npx tsx src/cli.ts graphs sync\n",
+    "✗ id '2026-07-27-outcome' already exists (graphs: default; "
+    "memory/entries/2026/07/2026-07-27-outcome.md)\n  refresh it with "
+    "--update 2026-07-27-outcome, or pick a distinct --id\n",
+    "✗ embedder failed: could not load the model\n",
+    "✗ git commit failed: Unable to create index.lock: File exists\n",
+    "✗ ENOSPC: no space left on device, write\n",
+)
 
 
 class FakeResult:
@@ -43,7 +69,7 @@ class OutcomeRetryTest(unittest.TestCase):
         self.routine = {"id": "r", "memory": {
             "store": "/store", "type": "note", "extract": False}}
         self.item = {
-            "id": f"{ROOT}@{DIGEST}", "source_id": ROOT, "title": "t",
+            "id": f"{ROOT}@{DIGEST}", "source_id": ROOT, "title": "Invoice",
             "date": DAY, "frontmatter": {}}
 
     def capture(self, results, item=None):
@@ -79,9 +105,14 @@ class OutcomeRetryTest(unittest.TestCase):
             [refusal(ANCHOR), FakeResult(f"✓ created {DAY}-outcome\n")])
         self.assertEqual(len(calls), 2)
         self.assertEqual(self.arg(calls[0], "--source-ids"), ROOT)
+        self.assertNotIn("--id", calls[0])
         self.assertEqual(self.arg(calls[1], "--source-ids"),
                          f"{ROOT}:{DIGEST}")
         self.assertEqual(self.arg(calls[1], "--follows"), TODO)
+        # A distinct --id: the store would derive <date>-<slug> from the
+        # title, which can equal the todo's own id.
+        self.assertEqual(self.arg(calls[1], "--id"),
+                         f"{DAY}-invoice-{DIGEST}")
         self.assertEqual(out["memory"], "created")
         self.assertEqual(out["memory_source_id"], f"{ROOT}:{DIGEST}")
         self.assertEqual(out["memory_thread_source_id"], ROOT)
@@ -115,43 +146,59 @@ class OutcomeRetryTest(unittest.TestCase):
         self.assertEqual(self.arg(calls[1], "--follows"),
                          f"2026-07-01-earlier,{TODO}")
 
-    def test_whatsapp_retry_is_stable_for_a_version_and_distinct_by_version(
-            self):
+    def test_retry_id_is_stable_for_a_version_and_distinct_by_version(self):
         first = self.capture([refusal(ANCHOR), FakeResult("✓ created a\n")])[1]
         again = self.capture([refusal(ANCHOR), FakeResult("✓ updated a\n")])[1]
-        newer = dict(self.item, id=f"{ROOT}@fedcba9876543210")
+        newer = dict(self.item, id=f"{ROOT}@{LATER}")
         later = self.capture(
             [refusal(ANCHOR), FakeResult("✓ created b\n")], item=newer)[1]
         self.assertEqual(self.arg(first[1], "--source-ids"),
                          self.arg(again[1], "--source-ids"))
+        self.assertEqual(self.arg(first[1], "--id"),
+                         self.arg(again[1], "--id"))
         self.assertEqual(self.arg(later[1], "--source-ids"),
-                         f"{ROOT}:fedcba9876543210")
+                         f"{ROOT}:{LATER}")
+        self.assertNotEqual(self.arg(first[1], "--id"),
+                            self.arg(later[1], "--id"))
 
-    def test_refused_re_add_is_deterministic_and_not_retried_again(self):
-        out, calls = self.capture([refusal(ANCHOR), refusal(NEWER)])
-        self.assertEqual(len(calls), 2)
-        self.assertIsInstance(out, memory_sink.MemoryRefused)
-        self.assertEqual(out.kind, "follows_newer")
-        out, calls = self.capture([refusal(ANCHOR), refusal(ANCHOR)])
+    def test_named_refusals_are_deterministic(self):
+        for text, kind in ((NEWER, "follows_newer"), (SELF, "follows_self"),
+                           (LOOP, "follows_loop")):
+            # on the first add, with no re-add
+            out, calls = self.capture([refusal(text)])
+            self.assertEqual(len(calls), 1, kind)
+            self.assertIsInstance(out, memory_sink.MemoryRefused, kind)
+            self.assertEqual(out.kind, kind)
+            self.assertIn("memory add failed (exit 1)", str(out))
+            # and on the outcome re-add
+            out, calls = self.capture([refusal(ANCHOR), refusal(text)])
+            self.assertEqual(len(calls), 2, kind)
+            self.assertIsInstance(out, memory_sink.MemoryRefused, kind)
+
+    def test_an_anchor_refusal_naming_the_outcome_id_is_deterministic(self):
+        again = ANCHOR.replace(ROOT, f"{ROOT}:{DIGEST}")
+        out, calls = self.capture([refusal(ANCHOR), refusal(again)])
         self.assertEqual(len(calls), 2)
         self.assertIsInstance(out, memory_sink.MemoryRefused)
         self.assertEqual(out.kind, "outcome_refused")
-        self.assertIn("memory add failed (exit 1)", str(out))
 
-    def test_failed_re_add_without_a_refusal_stays_an_ordinary_error(self):
-        out, calls = self.capture([
-            refusal(ANCHOR),
-            FakeResult("", returncode=1, stderr="store locked")])
-        self.assertEqual(len(calls), 2)
+    def test_an_anchor_refusal_naming_another_id_is_not(self):
+        other = ANCHOR.replace(ROOT, "whatsapp:other:2026-07-01")
+        out, calls = self.capture([refusal(ANCHOR), refusal(other)])
         self.assertIs(type(out), RuntimeError)
 
-    def test_follows_newer_refusal_is_deterministic_on_the_first_add(self):
-        out, calls = self.capture([refusal(NEWER)])
-        self.assertEqual(len(calls), 1)
-        self.assertIsInstance(out, memory_sink.MemoryRefused)
-        self.assertEqual(out.kind, "follows_newer")
+    def test_transient_store_errors_never_park_at_once(self):
+        for text in TRANSIENT:
+            # on the first add
+            out, calls = self.capture([refusal(text)])
+            self.assertEqual(len(calls), 1, text)
+            self.assertIs(type(out), RuntimeError, text)
+            # and after the outcome re-add
+            out, calls = self.capture([refusal(ANCHOR), refusal(text)])
+            self.assertEqual(len(calls), 2, text)
+            self.assertIs(type(out), RuntimeError, text)
 
-    def test_an_ordinary_failure_is_not_a_refusal(self):
+    def test_a_failed_add_without_a_refusal_is_an_ordinary_error(self):
         out, _ = self.capture([FakeResult("", 1, "store locked")])
         self.assertIs(type(out), RuntimeError)
 
@@ -166,14 +213,14 @@ class OutcomeRetryTest(unittest.TestCase):
         root = "slack:C1:1.0"
         item = {"id": f"{root}@2.5", "source_id": root, "title": "t",
                 "date": DAY, "frontmatter": {}}
-        anchor = (f"✗ {root} already anchors the open todo {TODO} — log the "
-                  f"outcome as a new entry with --follows {TODO}\n")
+        anchor = ANCHOR.replace(ROOT, root)
         out, calls = self.capture(
             [refusal(anchor), FakeResult("✓ created o\n")], item=item)
         self.assertEqual(self.arg(calls[1], "--source-ids"), f"{root}:2.5")
         self.assertEqual(self.arg(calls[1], "--follows"), TODO)
+        self.assertNotIn("--id", calls[1])  # Slack keeps the store's own id
         self.assertEqual(out["memory_thread_source_id"], root)
-        # A Slack outcome refused too is deterministic as well.
+        # A named refusal of the Slack outcome is deterministic as well.
         out, calls = self.capture([refusal(anchor), refusal(NEWER)],
                                   item=item)
         self.assertIsInstance(out, memory_sink.MemoryRefused)
@@ -182,19 +229,257 @@ class OutcomeRetryTest(unittest.TestCase):
         root = "slack:C1:1.0"
         item = {"id": f"{root}@1.0", "source_id": root, "title": "t",
                 "date": DAY, "frontmatter": {}}
-        anchor = (f"✗ {root} already anchors the open todo {TODO} — log the "
-                  f"outcome as a new entry with --follows {TODO}\n")
-        out, calls = self.capture([refusal(anchor)], item=item)
+        out, calls = self.capture(
+            [refusal(ANCHOR.replace(ROOT, root))], item=item)
         self.assertEqual(len(calls), 1)
         self.assertEqual(out["memory"], "unchanged")
 
     def test_whatsapp_has_no_root_refusal_shortcut(self):
-        # A WhatsApp candidate always has a version, so it never counts as
-        # "already captured" on the chat-day id's refusal alone.
-        item = dict(self.item, id=ROOT)
-        out, calls = self.capture([refusal(ANCHOR)], item=item)
+        out, calls = self.capture([refusal(ANCHOR)],
+                                  item=dict(self.item, id=ROOT))
         self.assertEqual(len(calls), 1)
         self.assertIs(type(out), RuntimeError)
+
+
+class FakeStore:
+    """Just enough of the store CLI's `add` to pin how it resolves a todo.
+
+    Mirrors the store's src/cli.ts: the target is picked among the entries
+    carrying any of the given source ids (same type; else an open item; else
+    notes among notes; else a new sibling is split off), an OPEN item (a todo
+    or pending decision that no entry follows) is never rewritten, a todo
+    that some entry follows is RESOLVED, `--follows` targets are validated,
+    and a new entry's id must be unique. The real CLI is run by
+    test_outcome_cli_contract (skipped without a store checkout).
+    """
+
+    OPEN = ("todo", "pending-decision")
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.dir = self.root / "memory" / "entries" / "2026" / "07"
+        self.dir.mkdir(parents=True)
+        self.calls = []
+
+    def entries(self):
+        found = []
+        for path in sorted(self.dir.glob("*.md")):
+            front, body = path.read_text().split("---\n", 2)[1:]
+            found.append(dict(yaml.safe_load(front), _path=path, _body=body))
+        return found
+
+    def seed(self, entry_id, etype, source_ids, follows=(), date=DAY,
+             title=None, tags=("auto-captured",)):
+        self.write({
+            "id": entry_id, "date": date, "type": etype,
+            "title": title or entry_id, "people": [], "teams": [],
+            "tags": list(tags), "source_ids": list(source_ids),
+            **({"follows": list(follows)} if follows else {})}, "body")
+
+    def write(self, front, body):
+        front = {k: v for k, v in front.items() if not k.startswith("_")}
+        (self.dir / f"{front['id']}.md").write_text(
+            f"---\n{yaml.safe_dump(front)}---\n{body}\n")
+
+    def cli(self, store, args, stdin_text=None, timeout=120):
+        self.calls.append(list(args))
+        assert args[0] == "add"
+        opt = {args[i]: args[i + 1] for i in range(1, len(args) - 1, 2)
+               if args[i].startswith("--") and args[i] != "--force-new"}
+        sids = [s for s in opt.get("--source-ids", "").split(",") if s]
+        follows = [s for s in opt.get("--follows", "").split(",") if s]
+        etype, date, title = opt["--type"], opt["--date"], opt["--title"]
+        entries = self.entries()
+        followed = {t for e in entries for t in e.get("follows") or []}
+
+        def is_open(e):
+            return e["type"] in self.OPEN and e["id"] not in followed
+
+        target = None
+        matches = sorted(
+            (e for e in entries if set(e.get("source_ids") or []) & set(sids)),
+            key=lambda e: (e["date"], e["id"]))
+        if matches:
+            target = next((m for m in matches if m["type"] == etype), None)
+            target = target or next((m for m in matches if is_open(m)), None)
+            if not target and all(m["type"] == "note" for m in matches):
+                target = matches[0]
+        out = ""
+        if target:
+            via = next(s for s in sids if s in target["source_ids"])
+            out += f"↻ matches existing {target['id']} via {via}\n"
+            if is_open(target) and (
+                    etype != target["type"] or target["id"] in follows):
+                return refusal(
+                    f"✗ {via} already anchors the open {target['type']} "
+                    f"{target['id']} — log the outcome as a new entry with "
+                    f"--follows {target['id']} and a distinct source id "
+                    "(the outcome message's own id)\n")
+        new_id = opt.get("--id") or "-".join(
+            [date, re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60]])
+        by_id = {e["id"]: e for e in entries}
+        for follow in follows:
+            own_id, own_date = (target["id"], target["date"]) if target \
+                else (new_id, date)
+            if follow == own_id:
+                return refusal(f"✗ --follows: '{own_id}' cannot follow itself\n")
+            if follow not in by_id:
+                return refusal(f"✗ --follows: no entry with id '{follow}'\n")
+            if by_id[follow]["date"] > own_date:
+                return refusal(
+                    f"✗ --follows: target '{follow}' ({by_id[follow]['date']})"
+                    f" must not be newer than '{own_id}' ({own_date})\n")
+        if target:
+            front = {k: v for k, v in target.items() if not k.startswith("_")}
+            front.update(
+                type=etype, title=title,
+                follows=sorted(set(front.get("follows") or []) | set(follows)),
+                source_ids=sorted(set(front["source_ids"]) | set(sids)))
+            if not front["follows"]:
+                del front["follows"]
+            self.write(front, stdin_text or "")
+            return FakeResult(out + f"✓ updated {front['id']}\n")
+        if new_id in by_id:
+            return refusal(f"✗ id '{new_id}' already exists (graphs: default)\n")
+        front = {"id": new_id, "date": date, "type": etype, "title": title,
+                 "people": [], "teams": [],
+                 "tags": opt.get("--tags", "").split(","),
+                 "source_ids": sids}
+        if follows:
+            front["follows"] = follows
+        self.write(front, stdin_text or "")
+        return FakeResult(out + f"✓ created {new_id}\n")
+
+
+class ChatDayRoutingTest(unittest.TestCase):
+    """Once an outcome follows the chat-day's todo, the todo is resolved and
+    later captures of the day must not touch it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = FakeStore(self.tmp.name)
+        memory_sink._slug_cache.clear()
+        memory_sink._slug_cache[self.tmp.name] = set()
+        self.routine = {"id": "r", "memory": {
+            "store": self.tmp.name, "type": "note", "extract": True}}
+
+    def capture(self, digest, etype, title, item_id=None, source_id=ROOT):
+        item = {"id": item_id or f"{source_id}@{digest}",
+                "source_id": source_id, "title": title, "date": DAY,
+                "frontmatter": {}}
+        extraction = {"worthy": True, "type": etype, "title": title,
+                      "owner_attention": True,
+                      "people": [], "tags": ["x"], "follows": [],
+                      "body": f"{title} {digest}"}
+        with mock.patch.object(memory_sink, "_extract",
+                               return_value=extraction), \
+                mock.patch.object(memory_sink, "_cli",
+                                  side_effect=self.store.cli), \
+                mock.patch.object(
+                    memory_sink, "_authenticated_identity",
+                    return_value={"email": None, "person": None,
+                                  "safe": False}), \
+                mock.patch.object(memory_sink.subprocess, "run",
+                                  return_value=FakeResult()), \
+                mock.patch.object(memory_sink, "log"):
+            return memory_sink.capture(self.routine, item, "s")
+
+    def ids(self):
+        return sorted(e["id"] for e in self.store.entries())
+
+    def entry(self, entry_id):
+        return next(e for e in self.store.entries() if e["id"] == entry_id)
+
+    def settle_with_outcome(self):
+        todo = self.capture("a" * 16, "todo", "Pay invoice")
+        self.assertEqual(todo["memory_entry_id"], "2026-07-27-pay-invoice")
+        outcome = self.capture(DIGEST, "note", "Invoice paid")
+        self.assertEqual(outcome["memory_source_id"], f"{ROOT}:{DIGEST}")
+        self.assertEqual(outcome["memory_entry_id"],
+                         f"{DAY}-invoice-paid-{DIGEST}")
+        return todo["memory_entry_id"], outcome["memory_entry_id"]
+
+    def test_the_outcome_follows_the_todo_and_resolves_it(self):
+        todo, outcome = self.settle_with_outcome()
+        self.assertEqual(self.entry(outcome)["follows"], [todo])
+        self.assertEqual(self.ids(), sorted([todo, outcome]))
+
+    def test_a_later_version_refreshes_the_outcome_not_the_todo(self):
+        todo, outcome = self.settle_with_outcome()
+        before = self.entry(todo)["_path"].read_text()
+        out = self.capture(LATER, "note", "Invoice paid, receipt sent")
+        self.assertEqual(out["memory"], "updated")
+        self.assertEqual(out["memory_entry_id"], outcome)
+        self.assertEqual(out["memory_source_id"], f"{ROOT}:{DIGEST}")
+        self.assertEqual(out["memory_thread_source_id"], ROOT)
+        self.assertEqual(self.entry(todo)["_path"].read_text(), before)
+        self.assertEqual(self.ids(), sorted([todo, outcome]))
+        add = self.store.calls[-1]
+        self.assertEqual(add[add.index("--source-ids") + 1],
+                         f"{ROOT}:{DIGEST}")
+        self.assertNotIn("--id", add)  # refreshing: no id to choose
+
+    def test_a_retry_after_a_crash_finds_the_outcome_in_the_store(self):
+        # The outcome was written but the ledger never saw it: the next
+        # capture of the same version starts from the chat-day id again.
+        todo, outcome = self.settle_with_outcome()
+        out = self.capture(DIGEST, "note", "Invoice paid")
+        self.assertEqual(out["memory_entry_id"], outcome)
+        self.assertIn(out["memory"], ("updated", "unchanged"))
+        self.assertEqual(self.ids(), sorted([todo, outcome]))
+
+    def test_without_routing_a_later_todo_capture_overwrites_the_todo(self):
+        # The hazard the routing prevents: a todo that an entry follows is
+        # resolved, so the store refreshes it in place (same type).
+        todo, outcome = self.settle_with_outcome()
+        with mock.patch.object(memory_sink, "_route_to_outcome",
+                               return_value=None):
+            self.capture(LATER, "todo", "Pay another invoice")
+        self.assertEqual(self.entry(todo)["title"], "Pay another invoice")
+
+    def test_with_routing_the_todo_keeps_its_own_words(self):
+        todo, outcome = self.settle_with_outcome()
+        self.capture(LATER, "note", "Receipt sent")
+        self.assertEqual(self.entry(todo)["title"], "Pay invoice")
+
+    def test_a_hand_logged_follower_gets_a_versioned_entry(self):
+        self.store.seed("2026-07-20-open-todo", "todo", [ROOT],
+                        date="2026-07-20")
+        self.store.seed("2026-07-21-hand-note", "note", ["manual:x"],
+                        follows=["2026-07-20-open-todo"], date="2026-07-21",
+                        tags=["manual"])
+        before = self.entry("2026-07-20-open-todo")["_path"].read_text()
+        out = self.capture(DIGEST, "note", "Invoice paid")
+        self.assertEqual(out["memory"], "created")
+        self.assertEqual(out["memory_source_id"], f"{ROOT}:{DIGEST}")
+        created = self.entry(out["memory_entry_id"])
+        self.assertEqual(created["follows"], ["2026-07-20-open-todo"])
+        self.assertEqual(created["id"], f"{DAY}-invoice-paid-{DIGEST}")
+        self.assertEqual(self.entry("2026-07-20-open-todo")["_path"]
+                         .read_text(), before)
+
+    def test_an_open_todo_is_not_routed(self):
+        self.store.seed("2026-07-20-open-todo", "todo", [ROOT],
+                        date="2026-07-20")
+        self.assertIsNone(memory_sink._route_to_outcome(
+            self.tmp.name, {"id": f"{ROOT}@{DIGEST}"}, ROOT))
+        self.assertIsNone(memory_sink._resolved_chat_day(
+            self.tmp.name, ROOT))
+
+    def test_an_unreadable_store_fails_open(self):
+        self.assertIsNone(memory_sink._route_to_outcome(
+            str(Path(self.tmp.name) / "missing"),
+            {"id": f"{ROOT}@{DIGEST}"}, ROOT))
+
+    def test_slack_is_not_routed(self):
+        root = "slack:C1:1.0"
+        self.store.seed("2026-07-20-open-todo", "todo", [root],
+                        date="2026-07-20")
+        self.store.seed("2026-07-21-outcome", "note", [f"{root}:2.5"],
+                        follows=["2026-07-20-open-todo"], date="2026-07-21")
+        self.assertIsNone(memory_sink._route_to_outcome(
+            self.tmp.name, {"id": f"{root}@3.5"}, root))
 
 
 class MaxAttemptsConfigTest(unittest.TestCase):
@@ -222,6 +507,8 @@ class ParkingRunnerTest(unittest.TestCase):
     """The runner counts failed memory captures per candidate version."""
 
     SOURCE_ID = "gchat:EXAMPLE:daily:2026-07-28"
+    OTHER_ID = "gchat:OTHER:daily:2026-07-28"
+    STEP = 31  # minutes between runs: more than PARK_MIN_SPAN_SECONDS
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -233,14 +520,16 @@ class ParkingRunnerTest(unittest.TestCase):
         llm.analyze = lambda routine, prompt: "A compact summary."
         self.addCleanup(runner.SOURCES.__setitem__, "gchat", self.saved_source)
         self.addCleanup(setattr, llm, "analyze", self.saved_analyze)
-        self.version = "2026-07-28T09:00:00Z"
-        self.clock = 0
+        self.versions = {self.SOURCE_ID: "2026-07-28T09:00:00Z"}
+        self.clock = datetime.datetime(2026, 7, 28, 10, 0, 0)
 
-    def candidate_id(self):
-        return f"{self.SOURCE_ID}@{self.version}"
+    def candidate_id(self, source_id=None):
+        source_id = source_id or self.SOURCE_ID
+        return f"{source_id}@{self.versions[source_id]}"
 
-    def routine(self, attempts=3):
-        memory = {"store": str(self.base / "memory"), "type": "note"}
+    def routine(self, attempts=3, **memory_extra):
+        memory = {"store": str(self.base / "memory"), "type": "note",
+                  **memory_extra}
         if attempts is not None:
             memory["max_error_attempts"] = attempts
         return {
@@ -256,49 +545,53 @@ class ParkingRunnerTest(unittest.TestCase):
             "memory": memory,
         }
 
-    def run_once(self, routine, capture):
+    def run_once(self, routine, capture, step=None):
         def candidates(source):
-            return [{"id": self.candidate_id(), "title": "durable update",
-                     "raw": {"source_id": self.SOURCE_ID}}]
+            return [{"id": self.candidate_id(sid), "title": "durable update",
+                     "raw": {"source_id": sid}} for sid in self.versions]
 
         def fetch(routine_, source, value):
             return {
-                "id": value["id"], "source_id": self.SOURCE_ID,
+                "id": value["id"], "source_id": value["raw"]["source_id"],
                 "source_kind": "gchat", "title": value["title"],
                 "date": "2026-07-28", "body": "Complete daily context.",
                 "frontmatter": {}}
 
         runner.SOURCES["gchat"] = (candidates, fetch)
-        self.clock += 1
+        self.clock += datetime.timedelta(minutes=step or self.STEP)
+        stamp = self.clock.strftime("%Y-%m-%dT%H:%M:%SZ")
         with mock.patch.object(memory_sink, "capture", side_effect=capture), \
                 mock.patch.object(config, "validate", return_value=[]), \
-                mock.patch.object(
-                    runner, "utc_now_iso",
-                    return_value=f"2026-07-28T10:{self.clock:02d}:00Z"):
+                mock.patch.object(runner, "utc_now_iso", return_value=stamp):
             return runner.run(self.base, [routine])
 
-    def record(self, version=None):
+    def record(self, source_id=None, version=None):
+        source_id = source_id or self.SOURCE_ID
         return state.load(self.base)[
-            f"{self.SOURCE_ID}@{version or self.version}"]
+            f"{source_id}@{version or self.versions[source_id]}"]
+
+    @staticmethod
+    def failing(text="memory add failed (exit 1): ✗ store locked"):
+        def capture(routine, item, summary, dry_run=False):
+            capture.calls.append(item["id"])
+            raise RuntimeError(text)
+        capture.calls = []
+        return capture
 
     def test_parks_after_the_configured_number_of_attempts(self):
-        calls = []
-
-        def capture(routine, item, summary, dry_run=False):
-            calls.append(item["id"])
-            raise RuntimeError("memory add failed (exit 1): store locked")
-
+        capture = self.failing()
         routine = self.routine(attempts=3)
         self.run_once(routine, capture)
         record = self.record()
         self.assertIn("memory_error", record)
         self.assertEqual(record["memory_attempts"], 1)
+        self.assertTrue(record["memory_first_attempt_at"])
         self.run_once(routine, capture)
         self.assertEqual(self.record()["memory_attempts"], 2)
         self.assertIn("memory_error", self.record())
         self.run_once(routine, capture)
         parked = self.record()
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(capture.calls), 3)
         self.assertEqual(parked["memory"], "memory_error_parked")
         self.assertEqual(parked["memory_attempts"], 3)
         self.assertEqual(parked["memory_parked_reason"], "attempts")
@@ -307,22 +600,28 @@ class ParkingRunnerTest(unittest.TestCase):
         # Settled: later runs do not call the sink (or the model) again.
         for _ in range(3):
             self.run_once(routine, capture)
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(capture.calls), 3)
 
     def test_default_cap_is_five(self):
-        calls = []
-
-        def capture(routine, item, summary, dry_run=False):
-            calls.append(1)
-            raise RuntimeError("boom")
-
+        capture = self.failing("boom")
         routine = self.routine(attempts=None)
         for _ in range(8):
             self.run_once(routine, capture)
-        self.assertEqual(len(calls), 5)
+        self.assertEqual(len(capture.calls), 5)
         self.assertEqual(self.record()["memory"], "memory_error_parked")
 
-    def test_a_deterministic_refusal_parks_at_once(self):
+    def test_parking_needs_half_an_hour_between_first_and_last_attempt(self):
+        capture = self.failing("boom")
+        routine = self.routine(attempts=3)
+        for _ in range(3):  # attempts 20 minutes apart: 3 counted, span 20
+            self.run_once(routine, capture, step=10)
+        self.assertNotIn("memory", self.record())
+        self.assertEqual(self.record()["memory_attempts"], 3)
+        self.run_once(routine, capture, step=10)  # span reaches 30 minutes
+        self.assertEqual(self.record()["memory"], "memory_error_parked")
+        self.assertEqual(len(capture.calls), 4)
+
+    def test_a_named_refusal_parks_at_once(self):
         calls = []
 
         def capture(routine, item, summary, dry_run=False):
@@ -331,34 +630,57 @@ class ParkingRunnerTest(unittest.TestCase):
                 "memory add failed (exit 1): " + NEWER, "follows_newer")
 
         routine = self.routine(attempts=5)
-        self.run_once(routine, capture)
-        self.run_once(routine, capture)
+        self.run_once(routine, capture, step=1)
+        self.run_once(routine, capture, step=1)
         self.assertEqual(len(calls), 1)
         parked = self.record()
         self.assertEqual(parked["memory"], "memory_error_parked")
         self.assertEqual(parked["memory_parked_reason"], "follows_newer")
         self.assertNotIn("memory_error", parked)
 
-    def test_a_new_candidate_version_starts_counting_again(self):
-        calls = []
+    def test_two_candidates_with_the_same_named_refusal_both_park(self):
+        self.versions[self.OTHER_ID] = "2026-07-28T09:00:00Z"
 
         def capture(routine, item, summary, dry_run=False):
-            calls.append(item["id"])
-            raise RuntimeError("boom")
+            raise memory_sink.MemoryRefused(
+                f"memory add failed (exit 1): ✗ --follows: '{item['id']}' "
+                "cannot follow itself", "follows_self")
 
+        self.run_once(self.routine(), capture, step=1)
+        for sid in (self.SOURCE_ID, self.OTHER_ID):
+            self.assertEqual(self.record(sid)["memory"], "memory_error_parked")
+
+    def test_transient_store_errors_are_counted_not_parked_at_once(self):
+        # (disk full is a store outage: see the outage test)
+        for text in [t for t in TRANSIENT if "ENOSPC" not in t]:
+            self.tearDown_state()
+            capture = self.failing(f"memory add failed (exit 1): {text}")
+            routine = self.routine(attempts=3)
+            self.run_once(routine, capture)
+            record = self.record()
+            self.assertIn("memory_error", record, text)
+            self.assertNotIn("memory", record, text)
+            self.assertEqual(record["memory_attempts"], 1, text)
+
+    def tearDown_state(self):
+        state.save(self.base, {})
+
+    def test_a_new_candidate_version_starts_counting_again(self):
+        capture = self.failing("boom")
         routine = self.routine(attempts=2)
         self.run_once(routine, capture)
         self.run_once(routine, capture)
         self.assertEqual(self.record()["memory"], "memory_error_parked")
-        old = self.version
-        self.version = "2026-07-28T11:00:00Z"
+        old = self.versions[self.SOURCE_ID]
+        self.versions[self.SOURCE_ID] = "2026-07-28T11:00:00Z"
         self.run_once(routine, capture)
         fresh = self.record()
         self.assertEqual(fresh["memory_attempts"], 1)
         self.assertIn("memory_error", fresh)
         self.assertNotIn("memory", fresh)
-        self.assertEqual(self.record(old)["memory"], "memory_error_parked")
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(self.record(version=old)["memory"],
+                         "memory_error_parked")
+        self.assertEqual(len(capture.calls), 3)
         self.run_once(routine, capture)
         self.assertEqual(self.record()["memory"], "memory_error_parked")
 
@@ -379,24 +701,124 @@ class ParkingRunnerTest(unittest.TestCase):
         self.assertNotIn("memory_attempts", record)
         self.assertNotIn("memory_error", record)
 
-    def test_outages_neither_count_nor_park(self):
+    def test_a_hold_keeps_the_attempts_already_counted(self):
+        outcomes = [RuntimeError("boom"), claude_bridge.BudgetExhausted("cap"),
+                    RuntimeError("boom")]
+
+        def capture(routine, item, summary, dry_run=False):
+            raise outcomes.pop(0)
+
+        routine = self.routine(attempts=5)
+        self.run_once(routine, capture)
+        self.run_once(routine, capture)
+        held = self.record()
+        self.assertTrue(held["memory_held"])
+        self.assertEqual(held["memory_attempts"], 1)
+        self.assertTrue(held["memory_first_attempt_at"])
+        self.run_once(routine, capture)
+        self.assertEqual(self.record()["memory_attempts"], 2)
+
+    def test_dependency_and_store_outages_neither_count_nor_park(self):
+        errors = (
+            RuntimeError("tool call failed: connection refused"),
+            FileNotFoundError(
+                errno.ENOENT, "No such file or directory", "npx"),
+            RuntimeError("memory add failed (exit 1): "
+                         "(no output besides embedder warnings)"),
+            OSError(errno.ENOSPC, "No space left on device"),
+            RuntimeError("memory add failed (exit 1): ✗ ENOSPC: no space "
+                         "left on device, write"),
+        )
+        for error in errors:
+            self.tearDown_state()
+
+            def capture(routine, item, summary, dry_run=False, error=error):
+                raise error
+
+            routine = self.routine(attempts=2)
+            for _ in range(4):
+                self.run_once(routine, capture)
+            record = self.record()
+            self.assertIn("memory_error", record, repr(error))
+            self.assertNotIn("memory", record, repr(error))
+            self.assertNotIn("memory_attempts", record, repr(error))
+
+    def test_the_same_error_on_two_candidates_is_a_store_outage(self):
+        self.versions[self.OTHER_ID] = "2026-07-28T09:00:00Z"
+
+        def capture(routine, item, summary, dry_run=False):
+            raise RuntimeError(
+                f"memory add failed (exit 1): ✗ cannot lock '{item['id']}' "
+                f"(attempt 12)")
+
+        routine = self.routine(attempts=2)
+        for _ in range(5):
+            self.run_once(routine, capture)
+        for sid in (self.SOURCE_ID, self.OTHER_ID):
+            record = self.record(sid)
+            self.assertIn("memory_error", record)
+            self.assertNotIn("memory", record)
+            self.assertNotIn("memory_attempts", record)
+            self.assertNotIn("memory_first_attempt_at", record)
+
+    def test_an_outage_run_does_not_erase_earlier_counts(self):
+        # One candidate failed alone twice (counted); then a store-wide
+        # outage hits two candidates: the earlier count stays, the outage's
+        # attempt is not added.
+        capture = self.failing("memory add failed (exit 1): ✗ one-off")
+        routine = self.routine(attempts=9)
+        self.run_once(routine, capture)
+        self.run_once(routine, capture)
+        self.assertEqual(self.record()["memory_attempts"], 2)
+        self.versions[self.OTHER_ID] = "2026-07-28T09:00:00Z"
+        self.run_once(routine, self.failing("✗ the store is down"))
+        self.assertEqual(self.record()["memory_attempts"], 2)
+        self.assertNotIn("memory_attempts", self.record(self.OTHER_ID))
+
+    def test_one_candidate_failing_alone_still_parks(self):
+        self.versions[self.OTHER_ID] = "2026-07-28T09:00:00Z"
+
+        def capture(routine, item, summary, dry_run=False):
+            if item["source_id"] == self.OTHER_ID:
+                return {"memory": "created"}
+            raise RuntimeError("memory add failed (exit 1): ✗ boom")
+
+        routine = self.routine(attempts=2)
+        self.run_once(routine, capture)
+        self.run_once(routine, capture)
+        self.assertEqual(self.record()["memory"], "memory_error_parked")
+        self.assertEqual(self.record(self.OTHER_ID)["memory"], "created")
+
+    def test_an_operator_confirmed_re_drive_works_on_a_parked_row(self):
+        results = [
+            memory_sink.MemoryRefused("memory add failed (exit 1): " + NEWER,
+                                      "follows_newer"),
+            {"memory": "created"},
+        ]
         calls = []
 
         def capture(routine, item, summary, dry_run=False):
             calls.append(1)
-            raise RuntimeError("tool call failed: connection refused")
+            outcome = results.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
 
-        routine = self.routine(attempts=2)
-        for _ in range(4):
-            self.run_once(routine, capture)
-        record = self.record()
-        self.assertIn("memory_error", record)
-        self.assertNotIn("memory", record)
-        self.assertNotIn("memory_attempts", record)
+        routine = self.routine(
+            attempts=3, operator_confirmed_source_ids=[self.SOURCE_ID])
+        self.run_once(routine, capture)
+        self.assertEqual(self.record()["memory"], "memory_error_parked")
+        self.run_once(routine, capture)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.record()["memory"], "created")
+
+    def test_a_re_driven_parked_row_counts_from_zero(self):
+        row = {"memory": "memory_error_parked", "memory_attempts": 7,
+               "memory_first_attempt_at": "2026-07-01T00:00:00Z"}
+        self.assertEqual(
+            runner._prior_memory_attempts({"x": row}, "x"), (0, None))
 
     def test_parked_candidate_is_a_status_issue(self):
-        from workspace_daemon import status
-
         def capture(routine, item, summary, dry_run=False):
             raise memory_sink.MemoryRefused(
                 "memory add failed (exit 1): " + NEWER, "follows_newer")
@@ -404,15 +826,39 @@ class ParkingRunnerTest(unittest.TestCase):
         routine = self.routine(attempts=5)
         self.run_once(routine, capture)
         stamp = state.load(self.base)[self.candidate_id()]["processed_at"]
-        import calendar
-        import time as time_module
-        now = calendar.timegm(
-            time_module.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")) + 60
+        now = datetime.datetime.strptime(
+            stamp, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=datetime.timezone.utc).timestamp() + 60
         [row] = status.routine_rows(
             self.base, [routine], status.read_tick_history(
                 self.base / "logs" / "run.log"), now=now)
         self.assertIn("1 memory parked", row["issues"])
         self.assertNotIn("memory sink", row["issues"])
+
+
+class NormaliseTest(unittest.TestCase):
+    def test_ids_dates_and_numbers_are_stripped(self):
+        one = runner._normalise_memory_error(RuntimeError(
+            "memory add failed (exit 1): ✗ id '2026-07-27-foo' is busy "
+            "whatsapp:chat-a:2026-07-27 try 3 deadbeef0123"))
+        two = runner._normalise_memory_error(RuntimeError(
+            "memory add failed (exit 1): ✗ id '2026-07-28-bar' is busy "
+            "whatsapp:chat-b:2026-07-28 try 9 0123deadbeef"))
+        self.assertEqual(one, two)
+        self.assertNotEqual(one, runner._normalise_memory_error(
+            RuntimeError("memory add failed (exit 1): ✗ something else")))
+
+
+class MiDoneTest(unittest.TestCase):
+    def test_a_parked_session_is_not_done(self):
+        processed = {
+            "mi:parked": {"memory": "memory_error_parked"},
+            "mi:saved": {"memory": "created"},
+            "mi:held": {"memory_held": True},
+        }
+        self.assertFalse(mi_source._done(processed, "mi:parked"))
+        self.assertFalse(mi_source._done(processed, "mi:held"))
+        self.assertTrue(mi_source._done(processed, "mi:saved"))
 
 
 if __name__ == "__main__":

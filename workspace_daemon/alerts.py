@@ -478,7 +478,8 @@ def _ledger_facts(base_dir, now):
         if entry.get("memory_error"):
             row["memory_errors"].append(str(entry["memory_error"]))
         if entry.get("memory") == "memory_error_parked":
-            row["parked"].append(str(entry.get("memory_parked_error") or ""))
+            row["parked"].append((str(entry.get("processed_at") or ""),
+                                  str(entry.get("memory_parked_error") or "")))
         if (entry.get("calendar_match_rejected")
                 and entry.get("calendar_match_final")):
             row["uncaptured"] += 1
@@ -533,8 +534,9 @@ def _diagnose(lines, rid, streak, issues, failing, now, failures, facts):
                 cause = "connector_auth"
     elif any(_PARKED_ISSUE.match(i) for i in issues):
         cause = "memory_parked"
-        if facts.get("parked") and facts["parked"][0]:
-            details["last_error"] = clean_error(facts["parked"][0], rid)
+        newest = max(facts.get("parked") or [("", "")])  # newest by stamp
+        if newest[1]:
+            details["last_error"] = clean_error(newest[1], rid)
     elif all(_UNCAPTURED_ISSUE.match(i) for i in issues):
         cause = "meeting_match"
     details["cause"] = cause

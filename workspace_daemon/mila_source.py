@@ -1007,6 +1007,8 @@ def prime(entries):
             not event_id
             or entry.get("duplicate_of")
             or entry.get("calendar_match_rejected")
+            # parked: given up on, never written, so not the meeting's capture
+            or entry.get("memory") == "memory_error_parked"
             or not entry.get("recording_start")
             or not entry.get("recording_end")
         ):
@@ -1925,9 +1927,11 @@ def confirm(item, record):
         return
     if record.get("memory_error") or record.get("memory_held"):
         return
-    if record.get("memory") == "memory_error_parked":
-        return  # parked, not captured: the meeting has no memory yet
     pending.remove(mine)
+    if record.get("memory") == "memory_error_parked":
+        # Given up on, never written: no longer pending (a copy of the
+        # meeting need not wait for it), and not the meeting's capture.
+        return
     state["captured"].setdefault(event_id, []).append(mine)
 
 

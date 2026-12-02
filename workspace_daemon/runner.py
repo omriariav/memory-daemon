@@ -4,6 +4,7 @@ The ledger entry is written before triage and updated after it, so an item is
 never summarized twice and never left with silently unfinished Gmail actions.
 """
 import datetime
+import errno
 import hashlib
 import json
 import math
@@ -343,6 +344,7 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
               "fallbacks": 0, "pending_actions": 0, "ambiguous": 0,
               "trivial": 0, "extract_failed": 0}
     local_triage.reset_breaker()
+    _RUN_MEMORY_FAILURES.clear()
 
     valid = []
     routing_failures = []
@@ -618,6 +620,15 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
             ))
         if scope.stop is not None:
             held_ids.add(rid)
+
+    # Memory failures are counted per candidate as they happen; whether one
+    # parks is decided here, once the run knows if the same error hit other
+    # candidates too (a store-wide outage parks nothing).
+    try:
+        _settle_memory_failures(processed, dry_run)
+    except Exception as exc:  # never fail the run over the bookkeeping
+        _RUN_MEMORY_FAILURES.clear()
+        log(f"memory WARN: could not settle this run's memory failures: {exc}")
 
     # A manually self-forwarded Chat message uses Gmail's Inbox as an explicit
     # follow-up queue. Reconcile after capture so an archived item whose prior
@@ -2117,7 +2128,8 @@ def _collect_claims(routines, totals, source_kinds=None, routing_context=None,
             latest = _latest_memory_record(processed, source_id)
             already_complete = bool(
                 latest
-                and latest.get("memory") not in (None, "skipped_not_worthy")
+                and latest.get("memory") not in (
+                    None, "skipped_not_worthy", MEMORY_PARKED)
                 and "memory_error" not in latest
             )
             if already_complete:
@@ -2476,7 +2488,7 @@ def _run_owned(routine, claims, processed, label_catalog, dry_run, totals,
         )
         upgrade_operator_confirmation = (
             existing is not None
-            and existing.get("memory") == "skipped_not_worthy"
+            and existing.get("memory") in ("skipped_not_worthy", MEMORY_PARKED)
             and memory_sink.is_operator_confirmed_source_id(
                 effective,
                 (
@@ -3192,22 +3204,25 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
             # A cap or the pause switch interrupted the capture: not a failure.
             # Tag it so the next run retries it; withhold Gmail actions.
             record["memory_held"] = True
+            # A hold is not a failure, but it replaces the record: keep the
+            # failures already counted for this candidate version.
+            held_count, held_first = _prior_memory_attempts(
+                processed, item["id"])
+            if held_count:
+                record["memory_attempts"] = held_count
+                record["memory_first_attempt_at"] = held_first
             memory_failed = True
             log(f"routine={rid} memory capture held: {exc}")
         except Exception as exc:
-            attempts, park_reason = _memory_failure(
+            attempts, first_at, park_reason = _memory_failure(
                 routine, processed, item["id"], exc)
             if park_reason:
-                record.update({
-                    "memory": MEMORY_PARKED,
-                    "memory_attempts": attempts,
-                    "memory_parked_reason": park_reason,
-                    "memory_parked_error": str(exc)[:300],
-                })
+                _park_record(record, park_reason, attempts, first_at, exc)
             else:
                 record["memory_error"] = str(exc)[:300]
                 if attempts:
                     record["memory_attempts"] = attempts
+                    record["memory_first_attempt_at"] = first_at
             memory_failed = True
             totals["errors"] += 1
             log(f"routine={rid} memory ERROR: {exc}")
@@ -3292,29 +3307,166 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
 MEMORY_PARKED = "memory_error_parked"
 
 
+# A parked capture needs this many seconds between its first and its last
+# counted attempt: a few quick failures in a row are an outage, not a verdict.
+PARK_MIN_SPAN_SECONDS = 30 * 60
+# Store trouble that says nothing about the candidate (the CLI cannot run, or
+# produced nothing, or the disk is full): it neither counts nor parks.
+_STORE_OUTAGE_MARKERS = (
+    "no output besides embedder warnings", "no space left", "enospc",
+    "disk full",
+)
+# Generic memory failures of this run: one dict per failed candidate, so
+# _settle_memory_failures can tell one bad candidate from a store-wide
+# outage (the same error on two or more candidates). Reset by run().
+_RUN_MEMORY_FAILURES = []
+
+
+def _is_store_outage(exc):
+    """A memory failure caused by the store's host, not by the candidate."""
+    if isinstance(exc, FileNotFoundError) or getattr(
+            exc, "errno", None) == errno.ENOSPC:
+        return True  # npx / tsx missing, disk full
+    text = str(exc).casefold()
+    return any(marker in text for marker in _STORE_OUTAGE_MARKERS)
+
+
+def _normalise_memory_error(exc):
+    """The error text with ids, dates and numbers stripped, to compare errors
+    of different candidates."""
+    text = str(exc).casefold()
+    text = re.sub(r"'[^']*'|\"[^\"]*\"", "'x'", text)
+    text = re.sub(r"\b[a-z][a-z0-9_-]*:[^\s,;)\]]+", "id", text)
+    text = re.sub(r"\b[0-9a-f]{8,}\b", "id", text)
+    text = re.sub(r"\d+", "#", text)
+    return re.sub(r"\s+", " ", text).strip()[:200]
+
+
+def _seconds_between(first, last):
+    """Seconds from one utc_now_iso() stamp to another; None when unreadable."""
+    try:
+        stamps = [
+            datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+            for value in (first, last)
+        ]
+    except (TypeError, ValueError):
+        return None
+    return (stamps[1] - stamps[0]).total_seconds()
+
+
+def _prior_memory_attempts(processed, item_id):
+    """(counted attempts, first attempt stamp) of this candidate's failures.
+
+    From the ledger record of the same candidate id. A parked record starts
+    again (an operator re-drive is a fresh start), as does a record that
+    never failed.
+    """
+    previous = processed.get(item_id) if processed is not None else None
+    if not isinstance(previous, dict) or previous.get("memory") == MEMORY_PARKED:
+        return 0, None
+    count = previous.get("memory_attempts")
+    count = count if isinstance(count, int) and count > 0 else 0
+    first = previous.get("memory_first_attempt_at")
+    return count, first if count and isinstance(first, str) else None
+
+
 def _memory_failure(routine, processed, item_id, exc):
-    """(attempts so far, park reason or None) after a failed memory capture.
+    """(attempts, first attempt stamp, park reason or None) for a failed capture.
 
     Attempts count per candidate id, which carries the version of sources
     that version their candidates (a new version starts at 0) and resets on
-    success, because a success writes a fresh ledger record. A refusal the
-    store will repeat (memory_sink.MemoryRefused) parks at once; any other
-    failure parks on the routine's memory.max_error_attempts-th. A shared
-    dependency failure (network, rate limit, sign-in) is an outage, not the
-    candidate's fault: it neither counts nor parks.
+    success, because a success writes a fresh ledger record.
+    - A refusal the store will repeat (memory_sink.MemoryRefused, a NAMED
+      refusal) parks at once.
+    - A shared dependency failure (network, rate limit, sign-in) or store
+      trouble (_is_store_outage) is an outage: it neither counts nor parks.
+    - Any other failure counts. At memory.max_error_attempts counted attempts,
+      spread over at least PARK_MIN_SPAN_SECONDS, the candidate is eligible to
+      park; run() decides that at its end (_settle_memory_failures), when it
+      knows whether the same error hit other candidates too (a store-wide
+      outage, which neither counts nor parks).
     """
-    previous = processed.get(item_id) if processed is not None else None
-    count = (previous or {}).get("memory_attempts")
-    count = count if isinstance(count, int) and count > 0 else 0
-    refused = isinstance(exc, memory_sink.MemoryRefused)
-    if _is_shared_dependency_failure(exc) and not refused:
-        return count, None
+    count, first = _prior_memory_attempts(processed, item_id)
+    now = utc_now_iso()
+    if isinstance(exc, memory_sink.MemoryRefused):
+        return count + 1, first or now, exc.kind
+    if _is_shared_dependency_failure(exc) or _is_store_outage(exc):
+        return count, first, None
+    prior_count, prior_first = count, first
     count += 1
-    if refused:
-        return count, exc.kind
-    if count >= memory_sink.max_error_attempts(routine):
-        return count, "attempts"
-    return count, None
+    first = first or now
+    span = _seconds_between(first, now)
+    eligible = (
+        count >= memory_sink.max_error_attempts(routine)
+        and span is not None and span >= PARK_MIN_SPAN_SECONDS
+    )
+    _RUN_MEMORY_FAILURES.append({
+        "id": item_id, "text": _normalise_memory_error(exc),
+        "prior": (prior_count, prior_first), "eligible": eligible,
+    })
+    return count, first, None
+
+
+def _park_record(record, reason, attempts, first, error):
+    """`record` settled as parked (the retry paths see no memory_error)."""
+    record.pop("memory_error", None)
+    record.update({
+        "memory": MEMORY_PARKED,
+        "memory_attempts": attempts,
+        "memory_first_attempt_at": first,
+        "memory_parked_reason": reason,
+        "memory_parked_error": str(error)[:300],
+    })
+    return record
+
+
+def _settle_memory_failures(processed, dry_run):
+    """End of run: park the candidates that earned it, spare an outage's.
+
+    The same normalised error on two or more candidates of this run is a
+    store-wide outage: none of those failures counts toward the cap, and none
+    parks. A failure that stands alone and reached the cap (and the minimum
+    span) parks now.
+    """
+    failures = list(_RUN_MEMORY_FAILURES)
+    _RUN_MEMORY_FAILURES.clear()
+    if dry_run or not failures:
+        return
+    by_text = {}
+    for failure in failures:
+        by_text.setdefault(failure["text"], []).append(failure)
+    for text, group in by_text.items():
+        outage = len({f["id"] for f in group}) >= 2
+        for failure in group:
+            record = processed.get(failure["id"])
+            if not isinstance(record, dict) or "memory_error" not in record:
+                continue
+            record = dict(record)
+            rid = record.get("rule_id")
+            if outage:
+                count, first = failure["prior"]
+                record.pop("memory_attempts", None)
+                record.pop("memory_first_attempt_at", None)
+                if count:
+                    record["memory_attempts"] = count
+                    record["memory_first_attempt_at"] = first
+                processed.record(failure["id"], record)
+                log(f"routine={rid} memory: the same error hit "
+                    f"{len({f['id'] for f in group})} candidates in this run; "
+                    f"treated as a store outage, not counted "
+                    f"id={failure['id']}")
+            elif failure["eligible"]:
+                attempts = record.get("memory_attempts")
+                _park_record(record, "attempts", attempts,
+                             record.get("memory_first_attempt_at"),
+                             record["memory_error"])
+                processed.record_resolving(
+                    failure["id"], record,
+                    record.get("memory_thread_source_id")
+                    or record.get("memory_source_id")
+                    or record.get("source_id"))
+                log(f"routine={rid} memory PARKED id={failure['id']} "
+                    f"(attempts, {attempts} attempts); not retried")
 
 
 def _stream_for(routine, item):

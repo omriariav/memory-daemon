@@ -2449,6 +2449,22 @@ def capture(routine, item, summary, dry_run=False):
                   if hand_logged else "an earlier capture used the derived id")
         log(f"routine={rid} memory: {reason}; capturing under a derived id")
 
+    # A chat-day whose open todo an outcome already settled: the next capture
+    # goes to that outcome, never to the (resolved) todo.
+    routed_todo = None
+    routed_outcome = None
+    routed = (
+        None if active_chat_followup
+        else _route_to_outcome(
+            store, item, original_source_id or source_id, rid))
+    if routed:
+        original_source_id = original_source_id or source_id
+        source_id, routed_todo, creates = routed
+        routed_outcome = source_id
+        log(f"routine={rid} memory: {routed_todo} is already settled by an "
+            f"outcome; capturing under {source_id}"
+            + ("" if creates else " (the existing outcome entry)"))
+
     args = ["add", "--type", etype, "--title", title, "--date", item.get("date", "")]
     if people:
         args += ["--people", ",".join(people)]
@@ -2484,7 +2500,21 @@ def capture(routine, item, summary, dry_run=False):
             if isinstance(related_entry, dict)
         }
         model_follows = list(dict.fromkeys(entry.get("follows") or []))
-        follows = [value for value in model_follows if value in related_ids]
+        # The store refuses a `--follows` target dated after the entry, so an
+        # offered one that is newer than this item is dropped up front (the
+        # refusal stays a backstop, see _deterministic_refusal).
+        item_date = str(item.get("date") or "")[:10]
+        newer = {
+            related_entry.get("id")
+            for related_entry in meta.get("related_memory_entries") or []
+            if isinstance(related_entry, dict)
+            and item_date
+            and str(related_entry.get("date") or "")[:10] > item_date
+        }
+        follows = [
+            value for value in model_follows
+            if value in related_ids and value not in newer
+        ]
         dropped_follows = [
             value for value in model_follows if value not in related_ids
         ]
@@ -2493,12 +2523,27 @@ def capture(routine, item, summary, dry_run=False):
                 f"routine={rid} memory: dropped unoffered follows targets "
                 f"{dropped_follows}"
             )
+        dropped_newer = [
+            value for value in model_follows
+            if value in related_ids and value in newer
+        ]
+        if dropped_newer:
+            log(
+                f"routine={rid} memory: dropped follows targets dated "
+                f"after the item {dropped_newer}"
+            )
+        if routed_todo and routed_todo not in follows:
+            follows.append(routed_todo)
         if follows:
             args += ["--follows", ",".join(follows)]
             log(
                 f"routine={rid} memory: linking resolution to "
                 f"{', '.join(follows)}"
             )
+    if routed_outcome and creates:
+        entry_id = _outcome_entry_id(args, routed_outcome)
+        if entry_id:
+            args += ["--id", entry_id]
     if active_chat_followup:
         # The underlying Chat fact may already exist in memory, but the user's
         # explicit follow-up intent is a separate actionable record. Its
@@ -2633,7 +2678,8 @@ def capture(routine, item, summary, dry_run=False):
                 f"memory add failed (exit {r.returncode}): "
                 f"{_head_and_tail(out)}"
             )
-            refusal = _deterministic_refusal(out, bool(retry))
+            refusal = _deterministic_refusal(
+                out, source_id if retry or routed_outcome else None)
             if refusal:
                 log(
                     f"routine={rid} memory: the store refused {source_id} "
@@ -2801,9 +2847,15 @@ _REPLY_TS_RE = re.compile(r"@(\d+\.\d+)")
 # The part of a WhatsApp candidate id after "@": a digest of the chat-day's
 # content (whatsapp_source._content_digest), the candidate's version.
 _CONTENT_DIGEST_RE = re.compile(r"[0-9a-f]{16}")
+# The store CLI prints `✗ <message>` for EVERY error, transient ones too (a
+# lock, drifted graph copies, a taken id, git or disk trouble), so only these
+# named refusals count as deterministic. They come from the CLI's follows
+# validation (src/chains.ts validateFollowsTargets).
 _FOLLOWS_NEWER_RE = re.compile(
     r"✗ --follows: target '[^']*' \([^)]*\) must not be newer than")
-_REFUSAL_RE = re.compile(r"^✗ ", re.M)
+_FOLLOWS_SELF_RE = re.compile(r"✗ --follows: '[^']*' cannot follow itself")
+_FOLLOWS_LOOP_RE = re.compile(
+    r"✗ --follows: linking '[^']*' → '[^']*' would create a cycle")
 
 
 def _outcome_source_id(item, source_id):
@@ -2814,7 +2866,8 @@ def _outcome_source_id(item, source_id):
     from the root. WhatsApp: the chat-day's id plus the candidate's content
     digest (whatsapp:<chat>:<date>:<digest>). A new capture of a day is a new
     version, so the id differs from the chat-day's and is stable for that
-    version: a retry updates the same entry.
+    version (a retry of the same version finds the same entry; a later
+    version is routed to it, see _route_to_outcome).
     """
     item_id = str(item.get("id", ""))
     if source_id.startswith("slack:"):
@@ -2830,18 +2883,126 @@ def _outcome_source_id(item, source_id):
     return None
 
 
-def _deterministic_refusal(out, retried):
-    """Kind of a store refusal that retrying can never change, or None.
+def _deterministic_refusal(out, outcome_id=None):
+    """Kind of a named store refusal that retrying can never change, or None.
 
-    `retried` is whether the failed add was already the outcome re-add. Any
-    other failure (a lock, a timeout, an unreadable store) may pass on its
-    own and stays an ordinary error.
+    Only these count: the `--follows` validation refusals (a target dated
+    after the entry, a self link, a loop) and, after the outcome re-add, an
+    open-todo anchor naming the outcome id itself (`outcome_id`). Every other
+    failure, including other `✗` lines (drifted graph copies, a taken id, an
+    embedder, git or disk error), may pass on its own: it stays an ordinary
+    error that the runner counts toward `memory.max_error_attempts`.
     """
     if _FOLLOWS_NEWER_RE.search(out):
         return "follows_newer"
-    if retried and _REFUSAL_RE.search(out):
-        return "outcome_refused"
+    if _FOLLOWS_SELF_RE.search(out):
+        return "follows_self"
+    if _FOLLOWS_LOOP_RE.search(out):
+        return "follows_loop"
+    if outcome_id:
+        anchor = _OPEN_ANCHOR_RE.search(out)
+        if anchor and anchor.group(1) == outcome_id:
+            return "outcome_refused"
     return None
+
+
+def _outcome_entry_id(args, outcome_source_id):
+    """`--id` for a WhatsApp outcome entry: <date>-<slug>-<digest>, or None.
+
+    The store derives a new entry's id from its date and title alone, which
+    can equal the open todo's id; the digest (the outcome source id's last
+    part) makes a collision with the todo impossible. The slug follows the
+    store's (lowercase, runs of other characters to one dash, 60 characters).
+    """
+    if not str(outcome_source_id).startswith("whatsapp:"):
+        return None
+    try:
+        title = args[args.index("--title") + 1]
+        date = args[args.index("--date") + 1]
+    except (ValueError, IndexError):
+        return None
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        return None
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60].strip("-")
+    digest = outcome_source_id.rsplit(":", 1)[-1]
+    return "-".join(part for part in (date, slug, digest) if part)
+
+
+def _resolved_chat_day(store, source_id, rid=None):
+    """(anchor id, todo id, outcome source id or None) for a settled chat-day.
+
+    A chat-day id (or its derived `:auto` id) can anchor a todo / pending
+    decision that an entry now follows: the store counts it resolved, and an
+    add under the same id would refresh it in place (same type) or write a
+    sibling that does not follow it. Returns None when nothing like that
+    exists or the store cannot be read (the CLI stays the authority). The
+    outcome source id is the newest entry that follows the todo and carries
+    `<anchor>:<suffix>`; None when the follower was logged some other way.
+    """
+    for anchor in (source_id, auto_source_id_for(source_id)):
+        derived = auto_source_id_for(anchor)
+        try:
+            todos = {}
+            outcomes = []
+            for frontmatter, _ in _store_entries(store, needles=(anchor,)):
+                entry_id = frontmatter.get("id")
+                ids = frontmatter.get("source_ids") or []
+                if not isinstance(entry_id, str) or not isinstance(ids, list):
+                    continue
+                ids = [value for value in ids if isinstance(value, str)]
+                date = str(frontmatter.get("date") or "")
+                if frontmatter.get("type") in OPEN_ITEM_TYPES and anchor in ids:
+                    todos[entry_id] = date
+                own = [value for value in ids
+                       if value.startswith(f"{anchor}:")
+                       and not (value == derived
+                                or value.startswith(f"{anchor}:auto"))]
+                follows = frontmatter.get("follows") or []
+                if own and isinstance(follows, list):
+                    outcomes.append((date, entry_id, own[0], set(
+                        value for value in follows if isinstance(value, str))))
+            resolved = _followed_ids(store, list(todos)) if todos else set()
+        except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+            log(f"routine={rid} memory WARN: could not read the store to "
+                f"check whether {anchor} anchors a settled todo")
+            return None
+        if not resolved:
+            continue
+        todo = max(resolved, key=lambda value: (todos[value], value))
+        mine = [o for o in outcomes if todo in o[3]]
+        newest = max(mine, key=lambda o: (o[0], o[1]), default=None)
+        return anchor, todo, newest[2] if newest else None
+    return None
+
+
+def _route_to_outcome(store, item, source_id, rid=None):
+    """(source id, todo id, creates) when a chat-day's todo is already settled.
+
+    Once an outcome entry follows the chat-day's open todo, the todo is
+    resolved, so the next add under the chat-day id (a later version of the
+    day, or a retry after a crash) would update that todo in place. The
+    capture is routed to the outcome instead. The outcome is found in the
+    STORE, not the ledger: a ledger row can be missing (a crash between the
+    write and the ledger, or an operator deleting a row), the store cannot.
+    An existing outcome (the newest follower that carries
+    `<chat-day>:<suffix>`) is refreshed in place under its own source id, so
+    a day stays one entry; with none (a hand-logged follower), the capture is
+    created under the candidate's versioned id, following the todo
+    (`creates`). WhatsApp only. Slack replies each have their own entry and
+    keep the previous behaviour.
+    """
+    if not str(source_id or "").startswith("whatsapp:"):
+        return None
+    found = _resolved_chat_day(store, source_id, rid)
+    if not found:
+        return None
+    anchor, todo, outcome = found
+    if outcome:
+        return outcome, todo, False
+    versioned = _outcome_source_id(item, anchor)
+    if not versioned or not SOURCE_FOLLOWS_RE.fullmatch(todo):
+        return None
+    return versioned, todo, True
 
 
 def _open_todo_outcome_retry(args, result, item, source_id):
@@ -2863,8 +3024,14 @@ def _open_todo_outcome_retry(args, result, item, source_id):
     reply_source_id = _outcome_source_id(item, source_id)
     if not SOURCE_FOLLOWS_RE.fullmatch(todo_id) or not reply_source_id:
         return None
+    if reply_source_id.startswith("whatsapp:") and source_id.endswith(
+            f":{reply_source_id.rsplit(':', 1)[-1]}"):
+        return None  # already the versioned id: no further id to try
     retry = list(args)
     retry[retry.index("--source-ids") + 1] = reply_source_id
+    entry_id = _outcome_entry_id(retry, reply_source_id)
+    if entry_id and "--id" not in retry:
+        retry += ["--id", entry_id]
     if "--follows" in retry:
         at = retry.index("--follows") + 1
         follows = retry[at].split(",")
