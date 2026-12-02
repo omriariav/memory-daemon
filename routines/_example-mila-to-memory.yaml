@@ -33,7 +33,11 @@ source:
   calendar_match_hours: 6
   # Also carry the matched calendar event as a second source id
   # (mila-gcal:<id>) so another source can find the meeting entry; skipped
-  # when it could change which entry the store writes. Default true.
+  # when it could change which entry the store writes. Default true. When an
+  # MI routine also runs, this link is how MI's cross-check finds the entry and
+  # folds its capture into it (one entry per meeting); a recording of a meeting
+  # MI captured first is folded into the MI entry the same way (this id is then
+  # added to that entry, one model call through the analyze provider below).
   link_calendar_event: true
   max_calendar_candidates: 8
   calendar_max_results: 250

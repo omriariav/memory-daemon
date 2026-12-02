@@ -12,6 +12,11 @@ Row schema (v1):
      "candidates": [{"text", "quote", "due" (only when set), "owner",
                      "status": "valid"|"ungrounded"|"invalid", "reason"}]}
 
+When a second capture of the same meeting (see meeting_merge) finds owner
+actions the first one lacked, `merge_candidates` appends them to the same row
+(one line per meeting, the count grows), de-duplicated by the normalized-text
+hash `owner_todos.action_key`; the review todo itself is never rewritten.
+
 Candidate text lives only here and in the review todo, never in logs.
 
 Lines are separated by "\\n" only and the JSON is ASCII-escaped, so no text can
@@ -24,7 +29,7 @@ import json
 import os
 import tempfile
 
-from . import state
+from . import owner_todos, state
 
 SCHEMA_VERSION = 1
 
@@ -92,6 +97,76 @@ def upsert(path, row):
         return "replaced"
     finally:
         os.close(lock_fd)  # closing also drops the flock
+
+
+def merge_candidates(path, key, new_candidates, exclude_keys=(), limit=None,
+                     at=None):
+    """Append candidates to the meeting's existing row, in place.
+
+    The second capture of one meeting (see meeting_merge) adds its owner
+    actions to the row the first capture filed, so the queue keeps one line
+    per meeting with the merged count. Under the same exclusive lock as
+    `upsert`: the row is found by `key`, a candidate whose normalized-text
+    hash (`owner_todos.action_key`) is already in the row, in `exclude_keys`
+    or repeated in `new_candidates` is dropped, and with `limit` the new ones
+    fill only the slots the row leaves (valid ones are never dropped, as in
+    `owner_todos.cap_candidates`). Every other field of the row stays.
+
+    Returns (outcome, added): "replaced" (added > 0), "unchanged" (nothing
+    new) or "missing" (no row for `key`: nothing is written, the caller
+    decides). Raises OSError on I/O trouble.
+    """
+    if not key:
+        raise ValueError("queue row needs a meeting entry id or source id")
+    directory = os.path.dirname(path) or "."
+    if not os.path.isdir(directory):
+        return "missing", 0
+    lock_fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        lines = _read_lines(path)
+        found = None
+        for index, line in enumerate(lines):
+            try:
+                old = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(old, dict) and row_key(old) == key:
+                found = index  # the last line of the key wins
+        if found is None:
+            return "missing", 0
+        row = json.loads(lines[found])
+        have = row.get("candidates")
+        have = have if isinstance(have, list) else []
+        seen = {owner_todos.action_key(c.get("text"))
+                for c in have if isinstance(c, dict)} | set(exclude_keys)
+        fresh = []
+        for cand in new_candidates:
+            ckey = owner_todos.action_key(cand.get("text"))
+            if ckey in seen:
+                continue
+            seen.add(ckey)
+            fresh.append(cand)
+        if limit is not None:
+            slots = max(limit - len(have), 0)
+            rank = {"valid": 0, "ungrounded": 1, "invalid": 2}
+            fresh.sort(key=lambda c: rank.get(c.get("status"), 3))
+            valid = sum(1 for c in fresh if c.get("status") == "valid")
+            fresh = fresh[:max(slots, valid)]
+        if not fresh:
+            _private(path)
+            return "unchanged", 0
+        row["candidates"] = have + fresh
+        if at:
+            row["at"] = at
+        lines[found] = json.dumps(row, ensure_ascii=True)
+        kept = [line for index, line in enumerate(lines)
+                if index == found or not _is_key(line, key)]
+        _rewrite(path, directory, "\n".join(kept) + "\n")
+        return "replaced", len(fresh)
+    finally:
+        os.close(lock_fd)
 
 
 def _read_lines(path):

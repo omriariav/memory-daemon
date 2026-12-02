@@ -26,6 +26,7 @@ Validation discipline (nothing model-invented reaches the store unchecked):
   government-ID-like numbers are replaced by `[ID]` before any model call and
   before saving (`memory.redact_ids`); see personal.py
 """
+import contextlib
 import datetime
 import json
 import re
@@ -38,6 +39,7 @@ from . import action_review_queue
 from . import claude_bridge
 from . import due_phrases
 from . import identity as identity_providers
+from . import meeting_merge
 from . import owner_todos
 from . import person_resolver
 from . import personal
@@ -1812,6 +1814,55 @@ def _owner_domains(cfg, own_email):
     return set() if domain in PUBLIC_MAIL_DOMAINS or not domain else {domain}
 
 
+def _meeting_write_lock(item, meta):
+    """The per-event merge lock for a meeting capture that knows its calendar
+    event (shared with the merge paths, so a capture and a merge of one entry
+    never run together); a no-op for everything else."""
+    event_id = meta.get("calendar_event_id")
+    if owner_todos.is_meeting_item(item) and isinstance(event_id, str) \
+            and event_id:
+        return meeting_merge.event_lock(llm_base_dir(), event_id)
+    return contextlib.nullcontext()
+
+
+def _keep_merged_sections(store, source_id, etype, item, body, rid):
+    """(body to write, owner entry id or None) for a meeting capture.
+
+    Finds the entry the CLI would refresh (the earliest same-type entry that
+    carries `source_id`, as `_simulated_target` does). When that entry holds
+    merge sections of the other recording source, they are appended to the new
+    body, so a re-corrected transcript keeps what the other source added.
+    When the entry carries the `merged-by-<this source>` tag, this source was
+    itself folded into an entry another capture owns: it must not rewrite it,
+    and the entry's id comes back instead. An unreadable store changes
+    nothing (the CLI stays the authority, as in `capture_guard`)."""
+    if not (source_id and owner_todos.is_meeting_item(item)):
+        return body, None
+    own = item.get("source_kind") or ""
+    rows = []
+    try:
+        for frontmatter, existing in _store_entries(
+                store, needles=(source_id,)):
+            entry_id = frontmatter.get("id")
+            if (_carries_source_id(frontmatter, source_id)
+                    and isinstance(entry_id, str)
+                    and frontmatter.get("type") == etype):
+                rows.append((str(frontmatter.get("date") or ""), entry_id,
+                             frontmatter, existing))
+    except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+        log(f"routine={rid} memory WARN: could not read the store to check "
+            f"for merged sections on source_id={source_id}")
+        return body, None
+    if not rows:
+        return body, None
+    _date, entry_id, frontmatter, existing = min(
+        rows, key=lambda row: (row[0], row[1]))
+    tags = frontmatter.get("tags")
+    if isinstance(tags, list) and meeting_merge.MERGED_TAG.format(own) in tags:
+        return body, entry_id
+    return meeting_merge.carry_sections(existing, body, own), None
+
+
 def capture(routine, item, summary, dry_run=False):
     """Distill `summary` into one memory entry and store it via the CLI.
 
@@ -2372,20 +2423,39 @@ def capture(routine, item, summary, dry_run=False):
             + (f" extra_source_ids={linked_extras}" if linked_extras else ""))
         return {"memory": "dry_run"}
 
-    r = _cli(store, args, stdin_text=body, timeout=300)
-    # Failures of this thread are recorded under the id the item derives, so
-    # the runner clears them by that id once the derived capture succeeds.
-    thread_source_id = original_source_id
-    retry = _open_todo_outcome_retry(args, r, item, source_id)
-    if retry:
-        thread_source_id = original_source_id or source_id
-        args, source_id, todo_id = retry
-        linked_extras = []  # the retry replaces the whole --source-ids value
-        log(
-            f"routine={rid} memory: {todo_id} is an open todo anchored on "
-            f"this thread; logging the reply as a new entry {source_id}"
-        )
+    with _meeting_write_lock(item, meta):
+        # A meeting entry may carry a section the other recording source
+        # folded in (see meeting_merge): rewriting the entry keeps it, and a
+        # source that was itself folded into the entry never rewrites it.
+        body, merged_owner = _keep_merged_sections(
+            store, source_id, etype, item, body, rid)
+        if merged_owner:
+            log(f"routine={rid} memory: {source_id} was folded into "
+                f"{merged_owner}; not rewritten")
+            return {
+                "memory": "unchanged",
+                "memory_entry_id": merged_owner,
+                "memory_people": people,
+                "memory_source_id": source_id,
+                "memory_personal": bool(ptag) and ptag in tags,
+                "memory_merged_secondary": True,
+            }
         r = _cli(store, args, stdin_text=body, timeout=300)
+        # Failures of this thread are recorded under the id the item derives,
+        # so the runner clears them by that id once the derived capture
+        # succeeds.
+        thread_source_id = original_source_id
+        retry = _open_todo_outcome_retry(args, r, item, source_id)
+        if retry:
+            thread_source_id = original_source_id or source_id
+            args, source_id, todo_id = retry
+            linked_extras = []  # the retry replaces the whole --source-ids
+            log(
+                f"routine={rid} memory: {todo_id} is an open todo anchored "
+                f"on this thread; logging the reply as a new entry "
+                f"{source_id}"
+            )
+            r = _cli(store, args, stdin_text=body, timeout=300)
     out = (r.stdout or "") + (r.stderr or "")
     # Some store failures happen after the entry file was written. Preserve
     # any such write before deciding whether the result is an error.
@@ -2454,6 +2524,16 @@ def capture(routine, item, summary, dry_run=False):
             rid, "duplicate", duplicate_of, source_id, title, people,
             details=details,
         )
+    if verdict in ("created", "updated", "verified") and entry_id \
+            and meta.get("calendar_event_id"):
+        # Keep the merge ledger's body hash current (no-op for an event that
+        # was never merged), so a later merge can tell a hand edit.
+        try:
+            meeting_merge.note_body(
+                llm_base_dir(), meta["calendar_event_id"], entry_id, body)
+        except OSError as exc:
+            log(f"routine={rid} memory WARN: merge ledger not updated "
+                f"({type(exc).__name__})")
     if verdict in ("created", "updated", "verified"):
         _emit_capture_event(
             rid, "new" if verdict == "created" else "update",

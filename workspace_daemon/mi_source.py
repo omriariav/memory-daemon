@@ -10,8 +10,17 @@ with each session it can tie to a calendar event:
   ``<scheme>-gcal:<event id>``, e.g. ``mila-gcal:<event id>``, and a source id
   of a ``primary_sources`` scheme, found through the store, else through the
   Mila receipts) exists. One no-tools model call lists
-  only what MI has and the Mila entry lacks or states differently. A
-  non-empty result is written as ONE note ``MI check: <title>`` that carries
+  only what MI has and the Mila entry lacks or states differently.
+
+  With a strong calendar match (``mi_match`` is ``time``) the result is folded
+  into the Mila entry (see ``meeting_merge``): MI's source ids are added, ONE
+  ``## Also captured by MI`` section is appended when there is something new,
+  and the owner's new actions join the meeting's one queue row; no second
+  entry and no second review todo. A merge the store cannot take safely (an
+  id another entry carries) falls back to the note below.
+
+  With a fallback (title-and-date) match a non-empty result is written as ONE
+  note ``MI check: <title>`` that carries
   its own id ``mi:<meeting>:<session>`` and the note-only link
   ``mi-check:<event id>`` (never the calendar id of the entry it sits beside:
   any such id would anchor it onto that entry; the body names the entry
@@ -81,8 +90,8 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from . import calendar_links, claude_bridge, llm, memory_sink, mila_source
-from . import owner_todos, personal, sleepclock, state
+from . import calendar_links, claude_bridge, llm, meeting_merge, memory_sink
+from . import mila_source, owner_todos, personal, sleepclock, state
 from . import transcripts, zoom_source
 from .chat_text import redact_secrets
 from .shell import log, utc_now_iso
@@ -915,7 +924,8 @@ def _counts_as_attempt(exc):
     """A budget or pause stop, or an outage across a machine sleep, says
     nothing about the session; every other failure is an attempt."""
     return not isinstance(
-        exc, (claude_bridge.BridgeOutage,) + claude_bridge.GUARD_STOPS)
+        exc, (claude_bridge.BridgeOutage, meeting_merge.MergeLockBusy)
+        + claude_bridge.GUARD_STOPS)
 
 
 def _bump_attempts(key):
@@ -1217,30 +1227,7 @@ def _map_text(diff, fn):
 
 def _review_context(store, primary_sid):
     """(review todo body, [action todo titles]) of the primary entry."""
-    base = primary_sid[:-len(":auto")] if primary_sid.endswith(":auto") \
-        else primary_sid
-    review_ids = {
-        sid for root in {primary_sid, base}
-        for sid in (memory_sink.owner_todos.review_source_id(root),
-                    memory_sink.auto_source_id_for(
-                        memory_sink.owner_todos.review_source_id(root)))
-    }
-    action_prefixes = tuple(
-        f"{root}{memory_sink.owner_todos.ACTION_ID_PREFIX}"
-        for root in {primary_sid, base})
-    review_body, titles = "", []
-    rows = memory_sink.entries_with_source_ids(
-        store, sorted(review_ids) + list(action_prefixes), prefix=True)
-    for frontmatter, body in rows:
-        sids = [s for s in frontmatter.get("source_ids") or []
-                if isinstance(s, str)]
-        if any(s in review_ids for s in sids) and not review_body:
-            review_body = body.strip()
-        elif any(s.startswith(action_prefixes) for s in sids):
-            title = str(frontmatter.get("title") or "").strip()
-            if title:
-                titles.append(title)
-    return review_body, titles
+    return meeting_merge.review_context(store, primary_sid)
 
 
 def _shadow_entry(item, mode, would_write, counts, diff, would_review=None):
@@ -1286,29 +1273,7 @@ def _review_candidates(routine, item, diff):
     only. At most `max_per_item` items are taken, in the diff's order. Each is
     then grounded in the MI transcript like a Mila candidate, and one the
     owner's own lines do not support is kept but flagged unverified."""
-    if not diff["action_items"]:
-        return None
-    if not (owner_todos.enabled(routine) and owner_todos.review_mode(routine)):
-        return None
-    rid = routine.get("id")
-    names = owner_todos.owner_names(routine)
-    slug = owner_todos.cfg(routine).get("owner_slug")
-    if not names or not (isinstance(slug, str) and slug):
-        log(f"routine={rid} mi WARN: owner slug or name unknown (set "
-            "memory.owner_todos.owner_slug and owner_name); no review todo")
-        return None
-    mine = [row for row in diff["action_items"]
-            if row["owner"] and owner_todos.is_owner_label(row["owner"], names)]
-    if not mine:
-        return None
-    limit = owner_todos.max_per_item(routine)
-    if len(mine) > limit:
-        log(f"routine={rid} mi: cap {limit}, {len(mine) - limit} owner action "
-            "item(s) stay in the note only")
-    candidates = owner_todos.classify_actions(
-        [_review_row(row) for row in mine[:limit]])
-    memory_sink.ground_review_candidates(routine, item, candidates, names)
-    return candidates, slug
+    return meeting_merge.review_candidates(routine, item, diff, "mi")
 
 
 def _safe_review_candidates(routine, item, diff):
@@ -1398,6 +1363,93 @@ def _process(routine, source, item, dry_run):
     return _cross_check(routine, item, cfg, shadow)
 
 
+def _merge_cross_check(routine, item, cfg, shadow, frontmatter, primary_body,
+                       review_body, action_titles):
+    """Fold the MI capture into the primary entry (strong match only).
+
+    One no-tools `diff_model` call lists what the entry lacks. The entry is
+    updated in place (see meeting_merge): MI's source ids are added and, when
+    the diff holds something, ONE `## Also captured by MI` section is
+    appended; the existing body is never rewritten. The owner's new action
+    items join the meeting's one queue row (no second review todo). Returns
+    the ledger fields, or None when the merge is refused (an id another entry
+    carries, an open item): the caller then writes the separate note as before.
+    Raises on a failed model call, an invalid diff or a store write that
+    cannot be verified (the session's attempt cap counts it)."""
+    rid = routine.get("id")
+    meta = item["frontmatter"]
+    store = memory_sink.memory_cfg(routine).get("store")
+    primary_id = meta["mi_primary_entry_id"]
+    event_id = meta["calendar_event_id"]
+    title = str(frontmatter.get("title") or meta["mi_primary_title"])
+    redact = _redactor(routine)
+    prompt = redact(meeting_merge.build_prompt(
+        "mi", item["body"], title, primary_body, review_body, action_titles,
+        memory_sink.owner_todos.owner_names(routine)))
+    answer = claude_bridge.complete(
+        prompt, model=cfg["diff_model"], base_dir=_base_dir, strict_mcp=True)
+    try:
+        diff = meeting_merge.parse_diff(answer, "mi")
+    except meeting_merge.DiffInvalid as exc:
+        raise RuntimeError(f"MI diff invalid: {exc}") from None
+    diff = meeting_merge.dedupe(
+        meeting_merge.map_text(diff, redact),
+        meeting_merge.known_lines(
+            primary_body, review_body, "\n".join(action_titles)))
+    counts = meeting_merge.counts_of(diff)
+    base = {"mi_mode": "cross_check", "mi_counts": counts,
+            "mi_primary_entry_id": primary_id, "meeting_merge": "mi"}
+    source_ids = [item["source_id"], calendar_links.mi_check_id(event_id)]
+    summary = ", ".join(f"{k}={v}" for k, v in counts.items())
+    has_diff = any(counts.values())
+    review = _safe_review_candidates(routine, item, diff)
+    if shadow:
+        _append_shadow(_shadow_entry(item, "cross_check", {
+            "merge_into": primary_id, "source_ids": source_ids,
+            "section": "Also captured by MI" if has_diff else None,
+            "owner_candidates": len(review[0]) if review else 0,
+        }, counts, diff))
+        log(f"routine={rid} mi shadow: would fold the MI capture of "
+            f"{item['title']!r} into {primary_id} ({summary}); nothing "
+            "written")
+        return {"memory": "mi_shadow", **base}
+    known = meeting_merge.known_slugs(store)
+    owner_slug = owner_todos.cfg(routine).get("owner_slug")
+    people = meeting_merge.people_from_names(
+        meeting_merge.speaker_names(item["body"]), known,
+        exclude={owner_slug} if owner_slug else ())
+    result = meeting_merge.merge_into_entry(
+        routine, base_dir=_base_dir, event_id=event_id, entry_id=primary_id,
+        src="mi", source_id=item["source_id"],
+        link_ids=[source_ids[1]], diff=diff if has_diff else None,
+        people_new=people)
+    if result["result"] == "refused":
+        log(f"routine={rid} mi: merge into {primary_id} refused "
+            f"({result.get('why')}); writing the separate note instead")
+        return None
+    log(f"routine={rid} mi: {result['result']} into {primary_id} "
+        f"{item['title']!r} ({summary}), section {result['section']}")
+    record = {"memory": "merged", "memory_entry_id": primary_id,
+              "meeting_merged": primary_id,
+              "merge_section": result["section"], **base}
+    if review:
+        # The existing review todo stays the pointer (the CLI never rewrites
+        # an open todo); the new candidates join the one queue row.
+        record.update(meeting_merge.file_review(
+            routine, base_dir=_base_dir, entry_id=primary_id,
+            meeting_source_id=meta["mi_primary_source_id"],
+            source_kind=meta["mi_primary_source_id"].split(":", 1)[0],
+            recording_id=None, title=title,
+            date=str(frontmatter.get("date") or item["date"]),
+            candidates=review[0], owner_slug=review[1],
+            is_personal=_is_personal(routine, frontmatter),
+            exclude_titles=action_titles))
+        if record.get("memory_owner_review_error"):
+            log(f"routine={rid} mi WARN: owner candidates for "
+                f"{item['source_id']} not queued; the entry stands")
+    return record
+
+
 def _cross_check(routine, item, cfg, shadow):
     rid = routine.get("id")
     meta = item["frontmatter"]
@@ -1410,6 +1462,14 @@ def _cross_check(routine, item, cfg, shadow):
     frontmatter, primary_body = got
     review_body, action_titles = _review_context(
         store, meta["mi_primary_source_id"])
+    if meta.get("mi_match") == "time":
+        # A strong calendar match (title and start within the window): one
+        # record per meeting. Only a fallback match keeps the separate note.
+        merged = _merge_cross_check(
+            routine, item, cfg, shadow, frontmatter, primary_body,
+            review_body, action_titles)
+        if merged is not None:
+            return merged
     prompt = build_prompt(
         item["body"], str(frontmatter.get("title") or meta["mi_primary_title"]),
         primary_body, review_body, action_titles,
