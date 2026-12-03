@@ -3018,9 +3018,19 @@ model. Three config-driven guards, all safe by default:
     for it); the WhatsApp archive and media of a parked day are kept (never
     expired); an MI session with a parked row is not done. An
     operator-confirmed Gmail thread (`operator_confirmed_source_ids`) is
-    re-driven from a parked row, counting from 0. To retry any other parked
-    candidate after fixing the cause, delete its row from
-    `state/processed.json`.
+    re-driven from a parked row, counting from 0.
+  - **Retrying a parked candidate.** After fixing the cause, run
+    `python3 daemon.py retry-parked`. It lists the parked rows per routine
+    (id, source, when parked, attempts, the stored error, and the kind:
+    `error` or `outage`). `retry-parked <candidate-id> [--routine ID]` retries
+    one row; `retry-parked --all [--routine ID] --yes` retries every parked
+    row (without `--yes` it only prints them). `--dry-run` previews either
+    form. It takes the run lock and rewrites only the chosen rows, turning
+    each back into an ordinary failed capture with its counters cleared, so
+    the next run retries it from 0 (a cause that is still there parks it
+    again). It refuses an unknown id, a row that is not parked (saying what it
+    is), and a row of another routine. Do not delete rows by hand: a source
+    whose cursor has moved on, such as Gmail, would never see the item again.
 - **Extraction retry and fallback.** A schema or JSON failure is retried once
   with `Your previous JSON failed: <error>. Return corrected JSON only.`
   appended. If both answers are invalid and the item is a borderline chat item

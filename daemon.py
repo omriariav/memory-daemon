@@ -20,6 +20,8 @@ Every routine is a drop-in file in routines/*.yaml. Adding one is never a code c
   daemon.py gmail-followups-backfill ROUTINE [-n]
                                        watch gmail_mcp threads captured before
                                        followups was turned on (no memory write)
+  daemon.py retry-parked [ID | --all --yes] [--routine ID] [--list] [-n]
+                                       list parked memory captures, or retry them
 """
 import argparse
 import contextlib
@@ -34,7 +36,7 @@ from time import time as current_epoch
 
 import yaml
 
-from workspace_daemon import alerts, claude_bridge, config, gmail_mcp, identity, llm, memory_sink, mila_source, preflight, runner, slack_watch, state, status, tui, watch_joins
+from workspace_daemon import alerts, claude_bridge, config, gmail_mcp, identity, llm, memory_sink, mila_source, preflight, retry_parked, runner, slack_watch, state, status, tui, watch_joins
 from workspace_daemon.actions import VALID_ACTIONS
 from workspace_daemon.shell import MissingBinary, log, set_log_file
 
@@ -310,6 +312,58 @@ def cmd_gmail_followups_backfill(args):
     except (gmail_mcp.GmailMcpError, RuntimeError) as exc:
         log(f"error: {exc}")
         return 1
+    return 0
+
+
+# --- retry-parked -----------------------------------------------------------
+
+def cmd_retry_parked(args):
+    if args.candidate_id and (args.all or args.list):
+        print("a candidate id cannot be combined with --all or --list",
+              file=sys.stderr)
+        return 2
+    if args.all and args.list:
+        print("--all and --list cannot be combined", file=sys.stderr)
+        return 2
+    if args.yes and not args.all:
+        print("--yes only goes with --all", file=sys.stderr)
+        return 2
+    if not args.candidate_id and not args.all:
+        entries = state.Store(BASE_DIR, dry_run=True).entries
+        print(retry_parked.render(retry_parked.parked_rows(entries, args.routine)))
+        return 0
+    try:
+        ids = retry_parked.retry(
+            BASE_DIR, args.candidate_id, args.routine, args.all, dry_run=True)
+        if not ids:
+            print("no parked captures"
+                  + (f" for routine {args.routine}" if args.routine else ""))
+            return 0
+        if args.dry_run:
+            print(f"would retry {len(ids)} parked capture(s), counting from 0:")
+            for item_id in ids:
+                print(f"  {item_id}")
+            return 0
+        if args.all and not args.yes:
+            print(f"{len(ids)} parked capture(s) would be retried:",
+                  file=sys.stderr)
+            for item_id in ids:
+                print(f"  {item_id}", file=sys.stderr)
+            print("nothing changed; add --yes to retry them all (or --dry-run "
+                  "to preview)", file=sys.stderr)
+            return 1
+        ids = retry_parked.retry(
+            BASE_DIR, args.candidate_id, args.routine, args.all)
+    except retry_parked.RetryRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
+    except state.AlreadyRunning as exc:
+        print(f"{exc}; retry later", file=sys.stderr)
+        return 1
+    print(f"retrying {len(ids)} parked capture(s) on the next run, counting "
+          "from 0:")
+    for item_id in ids:
+        print(f"  {item_id}")
     return 0
 
 
@@ -974,6 +1028,25 @@ def main(argv=None):
                       choices=["list", "add", "dismiss"])
     p_jn.add_argument("channel", nargs="?", help="channel id (add, dismiss)")
     p_jn.set_defaults(func=cmd_joined)
+    p_rp = sub.add_parser(
+        "retry-parked",
+        help="list memory captures parked after repeated failures, or "
+             "retry them from 0 on the next run",
+    )
+    p_rp.add_argument("candidate_id", nargs="?",
+                      help="candidate id of one parked row to retry")
+    p_rp.add_argument("--list", action="store_true",
+                      help="list parked rows (the default without an id)")
+    p_rp.add_argument("--all", action="store_true",
+                      help="retry every parked row (needs --yes)")
+    p_rp.add_argument("--yes", action="store_true",
+                      help="confirm --all")
+    p_rp.add_argument("--routine", metavar="ID",
+                      help="only this routine's rows; with an id, it must "
+                           "belong to this routine")
+    p_rp.add_argument("-n", "--dry-run", action="store_true",
+                      help="show what would be retried; write nothing")
+    p_rp.set_defaults(func=cmd_retry_parked)
     p_tr = sub.add_parser(
         "triage-report",
         help="agreement of the local triage label with the paid outcome",
