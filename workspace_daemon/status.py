@@ -482,6 +482,24 @@ def routine_rows(
                         MEMORY_ERROR_WINDOW_SECONDS)
             for entry in entries
         )
+        # Failures the runner did not count toward its cap because they look
+        # like an outage (see runner._exempt_run), piling up: 3 or more runs.
+        outage_retries = sum(
+            bool(entry.get("memory_error"))
+            and isinstance(entry.get("memory_outage_runs"), int)
+            and entry["memory_outage_runs"] >= 3
+            and _within(entry.get("processed_at"), now,
+                        MEMORY_ERROR_WINDOW_SECONDS)
+            for entry in entries
+        )
+        # Parked after repeated or deterministic memory refusals: settled in
+        # the ledger (never retried), but not captured, so it stays visible.
+        memory_parked = sum(
+            entry.get("memory") == "memory_error_parked"
+            and _within(entry.get("processed_at"), now,
+                        MEMORY_ERROR_WINDOW_SECONDS)
+            for entry in entries
+        )
         expansion_fallbacks = sum(
             bool(entry.get("expand_fallback")) for entry in entries
         )
@@ -495,6 +513,10 @@ def routine_rows(
         issues = []
         if memory_errors:
             issues.append(f"{memory_errors} memory sink")
+        if outage_retries:
+            issues.append(f"{outage_retries} memory outage retries")
+        if memory_parked:
+            issues.append(f"{memory_parked} memory parked")
         if expansion_fallbacks:
             issues.append(f"{expansion_fallbacks} source expansion")
         if pending_actions:

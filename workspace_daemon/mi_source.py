@@ -628,7 +628,8 @@ def _done(processed, candidate_id):
     from . import slack_mcp
     entry = processed.get(candidate_id) if processed is not None else None
     return slack_mcp._already_done(processed, candidate_id) \
-        and not (entry or {}).get("memory_held")
+        and not (entry or {}).get("memory_held") \
+        and (entry or {}).get("memory") != "memory_error_parked"
 
 
 def _reconcile(sessions, processed, now, retry):

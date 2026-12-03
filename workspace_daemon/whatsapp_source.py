@@ -1534,8 +1534,10 @@ class _Ingest:
             if meta.get("expired") or meta.get("date", "9999") >= cutoff:
                 continue
             entry = processed.get(f"{key}@{meta.get('digest')}")
-            if not _settled(entry):
-                continue  # never delete a day whose content is not captured
+            if not _settled(entry) or entry.get("memory") == _PARKED:
+                # never delete a day whose content is not captured (a parked
+                # one is settled in the ledger but was never written)
+                continue
             day = self.day(meta["chat"], meta["date"])
             for record in day["messages"].values():
                 if not record.get("stored_path"):
@@ -1732,6 +1734,10 @@ def ingest(source):
 
 
 # --- listing ---------------------------------------------------------------------
+
+# Ledger outcome of a capture the runner gave up on (runner.MEMORY_PARKED).
+_PARKED = "memory_error_parked"
+
 
 def _settled(entry):
     return isinstance(entry, dict) and not (

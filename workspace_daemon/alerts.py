@@ -103,12 +103,13 @@ _REVIEW_ISSUE = re.compile(r"^\d+ meeting match$")
 _MEMORY_SINK_LINE = re.compile(r"^routine=\S+ memory ERROR\b")
 _MEMORY_SINK_ISSUE = re.compile(r"^\d+ memory sink$")
 _UNCAPTURED_ISSUE = re.compile(r"^\d+ meeting not captured$")
+_PARKED_ISSUE = re.compile(r"^\d+ memory parked$")
 
 LOG_TAIL_BYTES = 256 * 1024
 LAST_ERROR_CHARS = 160
 MAX_REMEDY_CHARS = 300
 CAUSES = ("connector_auth", "connector_down", "tool_error", "memory_duplicate",
-          "meeting_match", "budget", "run_state", "unknown")
+          "memory_parked", "meeting_match", "budget", "run_state", "unknown")
 # Generic advice; `{server}` is the connector name taken from the data.
 REMEDIES = {
     "connector_auth": ("Sign in to the {server} connector again (in Claude "
@@ -121,6 +122,9 @@ REMEDIES = {
                    "(/mcp) and its access"),
     "memory_duplicate": ("The memory store skipped a near-duplicate entry; "
                          "nothing to fix"),
+    "memory_parked": ("A capture was parked after the memory store kept "
+                      "refusing it; it is not retried. Log it by hand or "
+                      "fix the cause, then delete its ledger row to retry"),
     "meeting_match": ("A recording matched no calendar meeting; review it, "
                       "nothing to fix in the daemon"),
     "budget": ("Raise the daily cap in state/budget.yaml (or the routine's "
@@ -469,9 +473,13 @@ def _ledger_facts(base_dir, now):
                               status.MEMORY_ERROR_WINDOW_SECONDS):
             continue
         row = facts.setdefault(entry.get("rule_id"),
-                               {"memory_errors": [], "uncaptured": 0})
+                               {"memory_errors": [], "uncaptured": 0,
+                                "parked": []})
         if entry.get("memory_error"):
             row["memory_errors"].append(str(entry["memory_error"]))
+        if entry.get("memory") == "memory_error_parked":
+            row["parked"].append((str(entry.get("processed_at") or ""),
+                                  str(entry.get("memory_parked_error") or "")))
         if (entry.get("calendar_match_rejected")
                 and entry.get("calendar_match_final")):
             row["uncaptured"] += 1
@@ -524,6 +532,11 @@ def _diagnose(lines, rid, streak, issues, failing, now, failures, facts):
             # "no usable result" hides why; the usage log may know.
             if _outcome_cause(failures[server][2]) == "connector_auth":
                 cause = "connector_auth"
+    elif any(_PARKED_ISSUE.match(i) for i in issues):
+        cause = "memory_parked"
+        newest = max(facts.get("parked") or [("", "")])  # newest by stamp
+        if newest[1]:
+            details["last_error"] = clean_error(newest[1], rid)
     elif all(_UNCAPTURED_ISSUE.match(i) for i in issues):
         cause = "meeting_match"
     details["cause"] = cause

@@ -452,16 +452,34 @@ class CaptureValidationTest(unittest.TestCase):
 
     def test_follows_restricted_to_offered_related_entries(self):
         self.item["frontmatter"]["related_memory_entries"] = [
-            {"id": "2026-08-03-provide-bullets", "type": "todo",
-             "date": "2026-08-03", "title": "Provide bullets"},
+            {"id": "2026-07-03-provide-bullets", "type": "todo",
+             "date": "2026-07-03", "title": "Provide bullets"},
         ]
         out, calls = self._run_capture(
             {"worthy": True, "type": "achievement", "title": "T",
              "people": [], "tags": ["x"],
-             "follows": ["2026-08-03-provide-bullets", "invented-entry"],
+             "follows": ["2026-07-03-provide-bullets", "invented-entry"],
              "body": "b"})
         idx = calls["args"].index("--follows")
-        self.assertEqual(calls["args"][idx + 1], "2026-08-03-provide-bullets")
+        self.assertEqual(calls["args"][idx + 1], "2026-07-03-provide-bullets")
+        self.assertEqual(out["memory"], "created")
+
+    def test_follows_target_dated_after_the_item_is_dropped(self):
+        # The store refuses a --follows target newer than the entry (the
+        # item is dated 2026-07-27), so an offered one is dropped up front.
+        self.item["frontmatter"]["related_memory_entries"] = [
+            {"id": "2026-08-03-later-todo", "type": "todo",
+             "date": "2026-08-03", "title": "Later"},
+            {"id": "2026-07-27-same-day", "type": "todo",
+             "date": "2026-07-27", "title": "Same day"},
+        ]
+        out, calls = self._run_capture(
+            {"worthy": True, "type": "achievement", "title": "T",
+             "people": [], "tags": ["x"],
+             "follows": ["2026-08-03-later-todo", "2026-07-27-same-day"],
+             "body": "b"})
+        idx = calls["args"].index("--follows")
+        self.assertEqual(calls["args"][idx + 1], "2026-07-27-same-day")
         self.assertEqual(out["memory"], "created")
 
     def test_follows_dropped_entirely_without_related_context(self):

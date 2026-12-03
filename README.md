@@ -2518,6 +2518,48 @@ finished transcript or a newly stored copy update the same entry. Earlier
 days of the same chat are offered to the model as related memories, like
 Google Chat.
 
+**Open todos.** When the first capture of a chat-day stored
+an open todo and later messages the same day settle it, the store refuses to
+retype that todo under the chat-day's id and asks for the outcome as a new
+entry that follows it. The sink then adds the outcome once more, as a new entry
+with `--follows <todo id>`, under `whatsapp:<archive chat
+id>:<YYYY-MM-DD>:<digest>` (`<digest>` is the part of the candidate id after
+`@`) and its own `--id` (`<date>-<title slug>-<digest>`, so it can never equal
+the todo's id). The source id is distinct from the chat-day's and stable for
+that version of the day.
+
+Once an outcome follows the todo, the store counts the todo resolved, and an
+add under the chat-day's id would rewrite that todo in place. So the sink looks
+in the **store** (not the ledger, which may be missing a row after a crash or an
+operator edit) before every capture of a chat-day: when the chat-day id (or its
+derived `:auto` id) anchors a todo / pending decision that an entry follows, the
+capture goes down the `follows` chain to its **leaf**, an entry that nothing
+follows (never to an entry that is itself resolved, such as an outcome that was
+retyped to a todo and then followed). The newest leaf (by `updated`, then
+`date`) that carries `<chat-day>:<suffix>` is refreshed in place under its own
+source id, so a day stays one entry across versions. A refresh **replaces that
+entry's type, title and body** with the new whole-day capture, as any
+re-capture of an entry does; earlier text is not kept. When the chain ends in
+an entry logged some other way (a hand-logged follower), the capture is created
+under the candidate's versioned id, following that leaf (or the deepest entry
+dated no later than the capture, since the store refuses a newer `--follows`
+target). The walk is cheap: one store scan finds the anchored todos (the plain
+and the `:auto` id together), one finds their followers and each further level
+costs one more; an entry dated after the capture counts as a follower but is
+not walked past (and is never refreshed); and a chain deeper than 10 levels
+creates a versioned entry following the deepest entry seen, with a log line.
+The ledger row's `memory_thread_source_id` stays the chat-day id. If
+the store refuses the outcome add as well, the candidate is parked (see
+`memory.max_error_attempts`) instead of retrying forever.
+
+Slack takes the same two steps for a reply (`slack:<root>:<reply ts>`, without
+`--id`): the re-add on the open-todo refusal, and the same chain walk once the
+thread's todo is resolved. Each Slack reply stays its own entry: a reply that
+arrives after the outcome is created under `slack:<root>:<reply ts>` following
+the chain's leaf (and refreshed in place when that id exists already, for a
+retry), so it never rewrites the resolved todo. A candidate that is the root
+message itself is not routed.
+
 **Quiet period.** The forwarder writes every few minutes; a chat-day is
 analyzed once nothing in it changed for `quiet_minutes` (default 60) and no
 media text is still pending, or once its oldest change since the last
@@ -2761,7 +2803,7 @@ Every alert's `details` may also say why. All of these fields are optional:
 
 | field | meaning |
 |---|---|
-| `cause` | `connector_auth` (sign-in expired, or an auth error), `connector_down`, `tool_error`, `memory_duplicate`, `meeting_match`, `budget`, `run_state` (sleep or offline) or `unknown` |
+| `cause` | `connector_auth` (sign-in expired, or an auth error), `connector_down`, `tool_error`, `memory_duplicate`, `memory_parked` (a capture was parked after repeated or deterministic memory refusals, `status` shows `N memory parked`; see `memory.max_error_attempts`), `meeting_match`, `budget`, `run_state` (sleep or offline) or `unknown` |
 | `last_error` | the newest ERROR/FATAL `logs/run.log` line of the routine since its streak began, at most 160 characters, with digit runs, long id-like tokens, addresses and URLs replaced (only the last 256 KB of the log are read). A connector alert carries the newest failed call's outcome instead |
 | `since` | when the streak began (UTC); for a connector, its first failure since the last success |
 | `remedy` | one short generic sentence, such as `Sign in to the <server> connector again (in Claude Code: /mcp), then the routine retries on its next run` |
@@ -2924,6 +2966,61 @@ model. Three config-driven guards, all safe by default:
   valid date stays. It also puts the week convention in the date reference.
   Owner todos get `--due` too, with the code date only when `work_week` is
   set. Turn it on only when the store's `add` supports `--due`.
+- **`memory.max_error_attempts`** (default `5`, a whole number of at least 1).
+  A failed memory capture is retried on the next run, with a model call each
+  time. After this many failed attempts of the same candidate version, spread
+  over at least 30 minutes between the first and the last, the candidate is
+  **parked**: the ledger records `memory: memory_error_parked` (with
+  `memory_attempts`, `memory_first_attempt_at`, `memory_parked_reason` and
+  `memory_parked_error`) in place of `memory_error`, so it is settled and
+  never retried, and `status` lists it as `N memory parked` for 24 hours,
+  which raises the `attention:<routine>` alert (cause `memory_parked`, naming
+  the newest parked error). The log shows `memory PARKED id=... (attempts, N
+  attempts); not retried`. This applies to **every** source, Slack included:
+  before it, any memory failure of any source was retried without limit.
+  - **Per version.** The count is kept per candidate id, so a source that puts
+    a version in its candidate ids (WhatsApp chat-days, Slack replies, Chat
+    batches) starts again at 0 for a new version, and a success clears it. A
+    budget or pause hold keeps the count.
+  - **Named refusals park at once**, whatever the cap, because the store
+    named a reason that cannot change: a `--follows` target dated after the
+    entry (`follows_newer`), a self link (`follows_self`), a loop
+    (`follows_loop`), a target the store does not hold (`follows_missing`),
+    and an open-todo anchor naming the outcome entry's own id after the
+    outcome re-add (`outcome_refused`). The store prints `✗
+    <message>` for every error, so any other failure (drifted graph copies, a
+    taken id, an embedder, git or disk error) is **not** a named refusal: it
+    only counts toward the cap. Offered `follows` targets dated after the item
+    are dropped before the add, as unoffered ones are; the refusal is a
+    backstop.
+  - **Outages are not counted, within a bound.** A failure that names a
+    shared dependency (network, rate limit, sign-in; the markers that open the
+    dependency circuit), a store that cannot run (a `FileNotFoundError` naming
+    `npx`, `tsx`, `node`, the store CLI or the store folder, or a missing
+    `npx`), no output besides embedder warnings, a full disk, and the same
+    error (entry ids, paths, source ids, dates and numbers stripped) on two or
+    more candidates in one run (a store-wide outage). Whether a failure parks
+    is decided at the end of the run, once that is known. Each such run counts
+    as an **exempt run** of that candidate (`memory_outage_runs`). A candidate
+    is parked with the reason `repeated outage` only when it has had at least
+    `max_error_attempts` exempt runs **and** its first exempt run is 24 hours
+    or more old, so an afternoon off the network parks nothing, while an error
+    that merely looks like an outage cannot burn model calls forever. While
+    exempt runs pile up, `status` lists the candidate as a `memory sink` issue
+    and, from 3 exempt runs, as `N memory outage retries`, so the routine's
+    `attention:` alert stays visible. A `FileNotFoundError` that names any
+    other file is the candidate's own error and counts normally. A single
+    candidate's failures still need the 30-minute span described above.
+  - A near-duplicate refusal is not an error at all (it is settled as
+    `duplicate_skipped`).
+  - **Parked is not captured.** Gmail actions stay withheld; Mila does not
+    count a parked recording as its meeting's capture (a copy no longer waits
+    for it); the WhatsApp archive and media of a parked day are kept (never
+    expired); an MI session with a parked row is not done. An
+    operator-confirmed Gmail thread (`operator_confirmed_source_ids`) is
+    re-driven from a parked row, counting from 0. To retry any other parked
+    candidate after fixing the cause, delete its row from
+    `state/processed.json`.
 - **Extraction retry and fallback.** A schema or JSON failure is retried once
   with `Your previous JSON failed: <error>. Return corrected JSON only.`
   appended. If both answers are invalid and the item is a borderline chat item

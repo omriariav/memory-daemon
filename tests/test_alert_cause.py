@@ -354,6 +354,50 @@ class ReviewItemTest(CauseBase):
         self.assertEqual(len(self.emitted()), 1)  # one alert, never cleared
         self.assertEqual(self.run_check(), [])
 
+    def test_parked_capture_alerts_with_its_own_cause(self):
+        state.save(self.base, {"a": {
+            "rule_id": "slack-direct", "processed_at": stamp(START),
+            "memory": "memory_error_parked",
+            "memory_parked_reason": "follows_newer",
+            "memory_parked_error": "memory add failed (exit 1): ✗ "
+                                   "--follows: target 'x' must not be newer"}})
+        self.assertEqual(self.run_check(), ["attention:slack-direct"])
+        [event] = self.emitted()
+        self.assertEqual(event["details"]["issues"], ["1 memory parked"])
+        self.assertEqual(event["details"]["cause"], "memory_parked")
+        self.assertIn("must not be newer", event["details"]["last_error"])
+        self.assertIn("not retried", event["details"]["remedy"])
+        self.assertEqual(event["title"],
+                         "slack-direct needs attention: 1 memory parked")
+
+    def test_piled_up_outage_retries_keep_the_alert_visible(self):
+        state.save(self.base, {"a": {
+            "rule_id": "slack-direct", "processed_at": stamp(START),
+            "memory_error": "memory add failed (exit 1): no output",
+            "memory_outage_runs": 3}})
+        self.assertEqual(self.run_check(), ["attention:slack-direct"])
+        [event] = self.emitted()
+        self.assertIn("1 memory outage retries", event["details"]["issues"])
+
+    def test_parked_alert_names_the_newest_parked_error(self):
+        state.save(self.base, {
+            "newer": {"rule_id": "slack-direct", "processed_at": stamp(START + 5),
+                      "memory": "memory_error_parked",
+                      "memory_parked_error": "newest parked failure"},
+            "older": {"rule_id": "slack-direct", "processed_at": stamp(START),
+                      "memory": "memory_error_parked",
+                      "memory_parked_error": "oldest parked failure"}})
+        self.assertEqual(self.run_check(), ["attention:slack-direct"])
+        [event] = self.emitted()
+        self.assertEqual(event["details"]["issues"], ["2 memory parked"])
+        self.assertIn("newest parked failure", event["details"]["last_error"])
+
+    def test_parked_capture_older_than_a_day_is_dropped(self):
+        state.save(self.base, {"a": {
+            "rule_id": "slack-direct", "processed_at": stamp(START - 90000),
+            "memory": "memory_error_parked"}})
+        self.assertEqual(self.run_check(), [])
+
     def test_memory_error_title_keeps_needs_attention(self):
         self.sink_errors(self.REAL)
         self.run_check()

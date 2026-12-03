@@ -1884,6 +1884,31 @@ class RetentionTest(Base):
         self.assertTrue(any("expired=1" in line for line in self.logs))
 
 
+class ParkedRetentionTest(Base):
+    def test_a_parked_day_keeps_its_archive_and_media(self):
+        old, files = self.spool.media_message(
+            "old", iso(8, 0, day=10), "image", b"jpg", ".jpg")
+        self.spool.batch(iso(9, 0, day=10), [old], files)
+        found = self.listing()
+        key = found[0]["raw"]["source_id"]
+        processed = {found[0]["id"]: {
+            "source_kind": "whatsapp", "source_id": key,
+            "processed_at": "2026-11-10T12:00:00Z",
+            "memory": "memory_error_parked"}}
+        # Parked is settled (never retried) but was never written to memory,
+        # so the source material must stay.
+        found = self.listing(processed=processed, archive_keep_days=3)
+        self.assertEqual(found, [])
+        self.assertTrue((self.archive / "chats" / local() /
+                         "2026-11-10.json").exists())
+        self.assertTrue((self.archive / "media" / "2026-11-10").exists())
+        # The same row, written, lets the day expire as before.
+        processed[next(iter(processed))]["memory"] = "created"
+        self.listing(processed=processed, archive_keep_days=3)
+        self.assertFalse((self.archive / "chats" / local() /
+                          "2026-11-10.json").exists())
+
+
 class IdentityKeyTest(Base):
     """A lost or foreign chat-id key degrades the source; it never re-mints."""
 
