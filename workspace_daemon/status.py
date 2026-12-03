@@ -458,9 +458,17 @@ def routine_rows(
         # which refreshes processed_at; an item the source dropped keeps its
         # old row forever. Count only recent failures so one transient
         # rejection does not flag the routine indefinitely.
+        # A row `retry-parked` reset is waiting for its next retry, not a
+        # fresh failure: counted apart below, whatever its age.
         memory_errors = sum(
             bool(entry.get("memory_error"))
+            and not entry.get("memory_retry_requested_at")
             and _within(entry.get("processed_at"), now, MEMORY_ERROR_WINDOW_SECONDS)
+            for entry in entries
+        )
+        retry_pending = sum(
+            bool(entry.get("memory_error"))
+            and bool(entry.get("memory_retry_requested_at"))
             for entry in entries
         )
         # Seen-but-judged-non-durable is a distinct outcome from "never
@@ -488,6 +496,7 @@ def routine_rows(
             bool(entry.get("memory_error"))
             and isinstance(entry.get("memory_outage_runs"), int)
             and entry["memory_outage_runs"] >= 3
+            and not entry.get("memory_retry_requested_at")
             and _within(entry.get("processed_at"), now,
                         MEMORY_ERROR_WINDOW_SECONDS)
             for entry in entries
@@ -605,6 +614,7 @@ def routine_rows(
             "issues": ", ".join(issues) or "-",
             "extract_failed": extract_failed,
             "near_duplicates": near_duplicates,
+            "retry_pending": retry_pending,
         })
     return rows
 
@@ -765,6 +775,13 @@ def render(base_dir, routines, label=DEFAULT_LAUNCHD_LABEL, now=None):
             lines.append(
                 f"Info: {row['routine']}: {row['extract_failed']} item(s) "
                 "not stored after extraction failed twice (last 24h)"
+            )
+    for row in rows:
+        if row.get("retry_pending"):
+            lines.append(
+                f"Info: {row['routine']}: {row['retry_pending']} item(s) "
+                "retry pending (reset by `daemon.py retry-parked`, not "
+                "tried again yet)"
             )
     for row in rows:
         if row.get("near_duplicates"):

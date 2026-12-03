@@ -3018,9 +3018,35 @@ model. Three config-driven guards, all safe by default:
     for it); the WhatsApp archive and media of a parked day are kept (never
     expired); an MI session with a parked row is not done. An
     operator-confirmed Gmail thread (`operator_confirmed_source_ids`) is
-    re-driven from a parked row, counting from 0. To retry any other parked
-    candidate after fixing the cause, delete its row from
-    `state/processed.json`.
+    re-driven from a parked row, counting from 0.
+  - **Retrying a parked candidate.** After fixing the cause, run
+    `python3 daemon.py retry-parked`. It lists the parked rows per routine
+    (id, source, when parked, attempts, the stored error, the kind `error` or
+    `outage`, and whether a retry would happen), then the rows reset and not
+    tried again yet (`retry pending`; `status` counts them as `retry pending`
+    whatever their age, not as new failures).
+    `retry-parked <candidate-id> [--routine ID]` retries one row;
+    `retry-parked --all [--routine ID] --yes` retries every parked row it can
+    (without `--yes` it only prints them). `--dry-run` previews either form.
+    It takes the run lock and rewrites only the chosen rows, turning each
+    back into an ordinary failed capture with its counters cleared (an MI
+    session's own attempts too), so the next run retries it from 0; a cause
+    that is still there parks it again.
+  - A retry only helps where the source offers the item again, so a row is
+    retried only for `gmail` (the run replays failed rows), `whatsapp` (while
+    the parked chat-day version is still the archive's current one), `mila`,
+    and `mi` (while its session is not terminal or past `retry_hours`). Any
+    other source moves a cursor past the item (`gmail_mcp`, `slack`,
+    `slack_mcp`, `gchat`, ...): its rows are refused with "does not replay
+    past its cursor; re-capture it by hand or wait for new activity". A row a
+    later settled capture of the same source has superseded is refused too,
+    as are an unknown id, a row that is not parked (saying what it is) and a
+    row of another routine; `--all` skips refused rows and says why. For
+    `gmail` any newer row of the same thread counts as superseding (retry the
+    newest). A reset row its source never lists again (a Mila recording later
+    excluded, a WhatsApp chat dropped by the filter, an MI reset just before
+    `retry_hours`) stays visible as `retry pending` and clears only through a
+    capture. Do not delete rows by hand.
 - **Extraction retry and fallback.** A schema or JSON failure is retried once
   with `Your previous JSON failed: <error>. Return corrected JSON only.`
   appended. If both answers are invalid and the item is a borderline chat item

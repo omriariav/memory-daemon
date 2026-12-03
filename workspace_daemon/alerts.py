@@ -124,7 +124,7 @@ REMEDIES = {
                          "nothing to fix"),
     "memory_parked": ("A capture was parked after the memory store kept "
                       "refusing it; it is not retried. Log it by hand or "
-                      "fix the cause, then delete its ledger row to retry"),
+                      "fix the cause, then run `daemon.py retry-parked`"),
     "meeting_match": ("A recording matched no calendar meeting; review it, "
                       "nothing to fix in the daemon"),
     "budget": ("Raise the daily cap in state/budget.yaml (or the routine's "
@@ -475,7 +475,10 @@ def _ledger_facts(base_dir, now):
         row = facts.setdefault(entry.get("rule_id"),
                                {"memory_errors": [], "uncaptured": 0,
                                 "parked": []})
-        if entry.get("memory_error"):
+        # A row `retry-parked` reset carries the old error until a run tries
+        # it again: not a fresh failure.
+        if (entry.get("memory_error")
+                and not entry.get("memory_retry_requested_at")):
             row["memory_errors"].append(str(entry["memory_error"]))
         if entry.get("memory") == "memory_error_parked":
             row["parked"].append((str(entry.get("processed_at") or ""),
