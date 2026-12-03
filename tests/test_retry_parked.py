@@ -355,15 +355,29 @@ class SupersededTest(Case):
         self.assertIn(f"skipped {GMAIL}: it is superseded by", out)
         self.assert_unchanged_except(OUTAGE, WHATSAPP)
 
-    def test_a_failing_or_older_or_foreign_row_does_not_supersede(self):
-        self.newer(memory_error="still failing")
-        self.assertEqual(self.run_cli(GMAIL, "--dry-run")[0], 0)
+    def test_for_gmail_a_newer_parked_or_failing_row_supersedes_too(self):
+        # The Gmail replay looks at the newest row of a source only.
         self.newer(memory=runner.MEMORY_PARKED)
-        self.assertEqual(self.run_cli(GMAIL, "--dry-run")[0], 0)
+        self.assertEqual(self.run_cli(GMAIL, "--dry-run")[0], 1)
+        self.newer(memory_error="still failing", memory=None)
+        self.assertEqual(self.run_cli(GMAIL, "--dry-run")[0], 1)
+
+    def test_an_older_or_foreign_row_does_not_supersede(self):
         self.newer(processed_at="2026-01-01T00:00:00Z")
         self.assertEqual(self.run_cli(GMAIL, "--dry-run")[0], 0)
         self.newer(rule_id="routine-b")
         self.assertEqual(self.run_cli(GMAIL, "--dry-run")[0], 0)
+
+    def test_other_sources_ignore_a_newer_parked_or_failing_row(self):
+        row = {"rule_id": "routine-b", "source_kind": "mila",
+               "source_id": "mila:rec-0001", "processed_at":
+               "2026-01-09T00:00:00Z"}
+        self.put({"mila:rec-0001@hash-two": dict(
+            row, memory=runner.MEMORY_PARKED)})
+        self.assertEqual(self.run_cli(OUTAGE, "--dry-run")[0], 0)
+        self.put({"mila:rec-0001@hash-two": dict(
+            row, memory_error="still failing")})
+        self.assertEqual(self.run_cli(OUTAGE, "--dry-run")[0], 0)
 
 
 class RetryAllTest(Case):

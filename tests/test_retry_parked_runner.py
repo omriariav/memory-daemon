@@ -22,10 +22,10 @@ class GmailReplayTest(unittest.TestCase):
     tearDown = wiring.RunnerWiringTest.tearDown
     ledger = wiring.RunnerWiringTest.ledger
 
-    def run_replay(self):
+    def run_replay(self, message_id="m1"):
         gmail.search = lambda query, max_results=20: []
         gmail.read_thread = lambda thread_id: {"messages": [{
-            "id": "m1",
+            "id": message_id,
             "headers": {"subject": "Durable meeting record",
                         "from": "notes@example.com",
                         "date": "Sat, 1 Aug 2026 08:00:00 +0000"},
@@ -68,6 +68,35 @@ class GmailReplayTest(unittest.TestCase):
         for key in ("memory_error", "memory_retry_requested_at",
                     "memory_attempts", "memory_parked_reason"):
             self.assertNotIn(key, row)
+
+
+    def test_an_older_parked_version_defers_to_the_newest_row(self):
+        # The replay looks at the newest row of a thread only, so a reset
+        # older row would be retry pending for ever: the newest one is retried.
+        for row_id, stamp in (("m1", "2026-08-01T08:00:00Z"),
+                              ("m2", "2026-08-01T09:00:00Z")):
+            state.Store(self.base).record(row_id, {
+                "rule_id": "wiring", "source_kind": "gmail",
+                "source_id": "gmail:thread-1",
+                "memory_source_id": "gmail:thread-1",
+                "processed_at": stamp, "memory": runner.MEMORY_PARKED,
+                "memory_attempts": 5,
+                "memory_first_attempt_at": "2026-07-30T08:00:00Z",
+                "memory_parked_reason": "attempts",
+                "memory_parked_error": "store locked"})
+        before = self.ledger()
+        with self.assertRaises(retry_parked.RetryRefused) as caught:
+            retry_parked.retry(self.base, "m1")
+        self.assertIn("superseded by m2", str(caught.exception))
+        ids, skipped = retry_parked.retry(self.base, everything=True)
+        self.assertEqual(ids, ["m2"])
+        self.assertEqual([i for i, _reason in skipped], ["m1"])
+        self.assertEqual(self.ledger()["m1"], before["m1"])
+        totals, capture = self.run_replay("m2")
+        self.assertEqual(totals["errors"], 0)
+        self.assertEqual(capture.call_count, 1)
+        self.assertEqual(self.ledger()["m2"]["memory"], "created")
+        self.assertEqual(self.ledger()["m1"], before["m1"])
 
 
 class SourceThatListsTest(unittest.TestCase):

@@ -88,12 +88,18 @@ def _source_ids(entry):
 
 
 def superseded_by(entries, item_id, entry):
-    """The id of a later settled capture of the same source in the same
-    routine (a newer version of the item), or None."""
+    """The id of a later capture of the same source in the same routine (a
+    newer version of the item), or None.
+
+    Usually only a settled one counts. For gmail any later row does, parked or
+    failing too: the replay of failed Gmail rows looks at the newest row of a
+    source only, so an older reset row would never be retried (retry the
+    newest one instead)."""
     mine = _source_ids(entry)
     at = str(entry.get("processed_at") or "")
     if not mine:
         return None
+    gmail = entry.get("source_kind") == "gmail"
     newest = None
     for other_id, other in entries.items():
         if other_id == item_id or not isinstance(other, dict):
@@ -101,11 +107,12 @@ def superseded_by(entries, item_id, entry):
         if (other.get("rule_id") != entry.get("rule_id")
                 or not mine & _source_ids(other)):
             continue
-        if (other.get("memory_error") or other.get("memory_held")
-                or is_parked(other)):
+        if not gmail and (other.get("memory_error")
+                          or other.get("memory_held") or is_parked(other)):
             continue
         stamp = str(other.get("processed_at") or "")
-        if stamp >= at and (newest is None or stamp >= newest[0]):
+        later = ((stamp, other_id) > (at, item_id)) if gmail else stamp >= at
+        if later and (newest is None or (stamp, other_id) >= newest):
             newest = (stamp, other_id)
     return newest[1] if newest else None
 
