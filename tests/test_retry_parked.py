@@ -8,20 +8,25 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import daemon as daemon_cli
-from workspace_daemon import retry_parked, runner, slack_mcp, state
+from workspace_daemon import alerts, retry_parked, runner, slack_mcp, state, status
 
 GMAIL = "gmail:0a1b2c3d4e5f6071@0a1b2c3d4e5f6072"
+GMAIL_SOURCE = "gmail:0a1b2c3d4e5f6071"
 OUTAGE = "mila:rec-0001@hash-one"
-WHATSAPP = "whatsapp:chat-one:2026-01-05@digest-one"
+WHATSAPP_KEY = "whatsapp:chat-one:2026-01-05"
+WHATSAPP = f"{WHATSAPP_KEY}@digest-one"
+CURSOR = "slack_mcp:channel-one:1700000000.000200"
 OTHER = "slack_mcp:channel-one:1700000000.000100"
 FAILING = "gmail:1111111111111111@2222222222222222"
 HELD = "gmail:3333333333333333@4444444444444444"
 DONE = "gmail:5555555555555555@6666666666666666"
+PENDING = "gmail:7777777777777777@8888888888888888"
 LONG_ERROR = "store refused the add: " + "x" * 400
 
 
@@ -41,16 +46,21 @@ def ledger():
     return {
         GMAIL: parked("routine-a", "gmail", "attempts", 5,
                       "2026-01-03T10:00:00Z", LONG_ERROR,
-                      memory_operator_confirmed=True),
+                      source_id=GMAIL_SOURCE, memory_operator_confirmed=True),
         OUTAGE: parked("routine-b", "mila", "repeated outage", 5,
                        "2026-01-02T09:00:00Z", "network unreachable",
-                       memory_outage_runs=9,
+                       source_id="mila:rec-0001", memory_outage_runs=9,
                        memory_outage_first_at="2025-12-30T00:00:00Z"),
         WHATSAPP: parked("routine-a", "whatsapp", "follows_newer", 1,
-                         "2026-01-04T08:00:00Z", "target dated after entry"),
+                         "2026-01-04T08:00:00Z", "target dated after entry",
+                         source_id=WHATSAPP_KEY),
+        CURSOR: parked("routine-a", "slack_mcp", "attempts", 5,
+                       "2026-01-04T09:00:00Z", "store locked",
+                       source_id="slack_mcp:channel-one"),
         OTHER: {"rule_id": "routine-a", "source_kind": "slack_mcp",
                 "processed_at": "2026-01-01T00:00:00Z",
-                "memory": "stored", "memory_entry_id": "entry-one"},
+                "memory": "stored", "memory_entry_id": "entry-one",
+                "source_id": "slack_mcp:other"},
         FAILING: {"rule_id": "routine-a", "source_kind": "gmail",
                   "processed_at": "2026-01-03T00:00:00Z",
                   "memory_error": "embedder failed", "memory_attempts": 2,
@@ -59,6 +69,10 @@ def ledger():
                "processed_at": "2026-01-03T00:00:00Z", "memory_held": True},
         DONE: {"rule_id": "routine-b", "source_kind": "gmail",
                "processed_at": "2026-01-03T00:00:00Z"},
+        PENDING: {"rule_id": "routine-a", "source_kind": "gmail",
+                  "processed_at": "2025-06-01T00:00:00Z",
+                  "memory_error": "old parked error",
+                  "memory_retry_requested_at": "2026-01-05T00:00:00Z"},
     }
 
 
@@ -67,11 +81,23 @@ class Case(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
+        self.archive = self.base / "wa"
+        self.set_whatsapp_digest("digest-one")
         self.before = ledger()
         state.save(self.base, copy.deepcopy(self.before))
-        patcher = mock.patch("daemon.BASE_DIR", self.base)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.routines = {"routine-a": {
+            "id": "routine-a",
+            "source": {"kind": "whatsapp", "archive_dir": str(self.archive)}}}
+        for patcher in (mock.patch("daemon.BASE_DIR", self.base),
+                        mock.patch.object(daemon_cli, "_routines_by_id",
+                                          lambda: self.routines)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def set_whatsapp_digest(self, digest):
+        (self.archive / "chats").mkdir(parents=True, exist_ok=True)
+        (self.archive / "chats" / "index.json").write_text(json.dumps(
+            {"days": {WHATSAPP_KEY: {"digest": digest}}}))
 
     def run_cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -81,6 +107,11 @@ class Case(unittest.TestCase):
 
     def ledger(self):
         return json.loads(state.state_file(self.base).read_text())
+
+    def put(self, rows):
+        """Add rows to the ledger on disk (and to the expected copy)."""
+        self.before.update(rows)
+        state.save(self.base, copy.deepcopy(self.before))
 
     def assert_unchanged_except(self, *changed):
         after = self.ledger()
@@ -94,9 +125,9 @@ class ListTest(Case):
     def test_default_lists_parked_rows_per_routine(self):
         code, out, _ = self.run_cli()
         self.assertEqual(code, 0)
-        self.assertIn("routine-a: 2 parked", out)
+        self.assertIn("routine-a: 3 parked", out)
         self.assertIn("routine-b: 1 parked", out)
-        for item_id in (GMAIL, OUTAGE, WHATSAPP):
+        for item_id in (GMAIL, OUTAGE, WHATSAPP, CURSOR):
             self.assertIn(item_id, out)
         for item_id in (OTHER, FAILING, HELD, DONE):
             self.assertNotIn(item_id, out)
@@ -106,6 +137,31 @@ class ListTest(Case):
         self.assertIn("9 outage run(s)", out)
         self.assertIn("error: network unreachable", out)
         self.assertEqual(self.ledger(), self.before)
+
+    def test_it_says_whether_a_retry_would_happen(self):
+        _, out, _ = self.run_cli("--list")
+        lines = out.splitlines()
+
+        def retry_line(item_id):
+            return lines[lines.index(f"  {item_id}") + 3]
+
+        self.assertEqual(retry_line(GMAIL), "    retry: yes")
+        self.assertEqual(retry_line(OUTAGE), "    retry: yes")
+        self.assertEqual(retry_line(WHATSAPP), "    retry: yes")
+        self.assertEqual(
+            retry_line(CURSOR),
+            "    retry: no, slack_mcp does not replay past its cursor; "
+            "re-capture it by hand or wait for new activity")
+
+    def test_reset_rows_not_tried_again_are_listed_as_retry_pending(self):
+        _, out, _ = self.run_cli()
+        self.assertIn("retry pending: 1", out)
+        self.assertIn(f"  {PENDING}", out)
+        self.assertIn("reset=2026-01-05T00:00:00Z", out)
+        self.run_cli(GMAIL)
+        _, out, _ = self.run_cli()
+        self.assertIn("retry pending: 2", out)
+        self.assertNotIn("routine-a: 3 parked", out)
 
     def test_error_is_truncated_to_one_line(self):
         _, out, _ = self.run_cli("--list")
@@ -156,7 +212,6 @@ class RetryOneTest(Case):
             {"count": 0, "first": None, "outage": 0, "outage_first": None})
         self.assertNotIn("memory_outage_runs", row)
         self.assertNotIn("memory_outage_first_at", row)
-        # The retry paths of every source treat it as not yet captured.
         self.assertFalse(slack_mcp._already_done(processed, OUTAGE))
         self.assertIn("memory_error", row)
 
@@ -168,7 +223,7 @@ class RetryOneTest(Case):
         self.assert_unchanged_except(WHATSAPP)
 
     def test_unknown_id(self):
-        code, out, err = self.run_cli("gmail:nothing")
+        code, _, err = self.run_cli("gmail:nothing")
         self.assertEqual(code, 1)
         self.assertIn("refused: no ledger row with id gmail:nothing", err)
         self.assertEqual(self.ledger(), self.before)
@@ -185,6 +240,7 @@ class RetryOneTest(Case):
             HELD: "held by a budget or pause stop",
             OTHER: "settled (memory: stored)",
             DONE: "settled (no memory outcome)",
+            PENDING: "already reset, and waiting for its next retry",
         }
         for item_id, words in expected.items():
             code, _, err = self.run_cli(item_id)
@@ -197,7 +253,117 @@ class RetryOneTest(Case):
         self.assertEqual(self.run_cli(GMAIL)[0], 0)
         code, _, err = self.run_cli(GMAIL)
         self.assertEqual(code, 1)
-        self.assertIn("failing", err)
+        self.assertIn("already reset", err)
+
+
+class SourceAllowlistTest(Case):
+    def test_a_cursor_source_is_refused_up_front(self):
+        code, _, err = self.run_cli(CURSOR)
+        self.assertEqual(code, 1)
+        self.assertIn("slack_mcp does not replay past its cursor; "
+                      "re-capture it by hand or wait for new activity", err)
+        self.assertEqual(self.ledger(), self.before)
+
+    def test_every_source_outside_the_allowlist_is_refused(self):
+        for kind in ("gmail_mcp", "slack", "slack_mcp", "gchat", "zoom",
+                     "drive_docs", "whisper"):
+            row = parked("routine-a", kind, "attempts", 5,
+                         "2026-01-04T09:00:00Z", "boom",
+                         source_id=f"{kind}:thing")
+            self.put({f"{kind}:thing@v1": row})
+            code, _, err = self.run_cli(f"{kind}:thing@v1")
+            self.assertEqual(code, 1, kind)
+            self.assertIn(f"{kind} does not replay past its cursor", err)
+        self.assertEqual(self.ledger(), self.before)
+
+    def test_a_row_without_a_source_kind_is_refused(self):
+        row = parked("routine-a", None, "attempts", 5,
+                     "2026-01-04T09:00:00Z", "boom")
+        row.pop("source_kind")
+        self.put({"thing@v1": row})
+        code, _, err = self.run_cli("thing@v1")
+        self.assertEqual(code, 1)
+        self.assertIn("does not replay past its cursor", err)
+
+    def test_whatsapp_needs_the_parked_version_to_be_current(self):
+        self.set_whatsapp_digest("digest-two")
+        code, _, err = self.run_cli(WHATSAPP)
+        self.assertEqual(code, 1)
+        self.assertIn("the chat-day has changed since", err)
+        self.assertEqual(self.ledger(), self.before)
+
+    def test_whatsapp_day_missing_or_expired_is_refused(self):
+        (self.archive / "chats" / "index.json").write_text(json.dumps(
+            {"days": {WHATSAPP_KEY: {"digest": "digest-one",
+                                     "expired": True}}}))
+        self.assertIn("no longer in the archive", self.run_cli(WHATSAPP)[2])
+        (self.archive / "chats" / "index.json").unlink()
+        self.assertIn("no longer in the archive", self.run_cli(WHATSAPP)[2])
+
+    def test_whatsapp_without_routine_config_is_refused(self):
+        self.routines = {}
+        code, _, err = self.run_cli(WHATSAPP)
+        self.assertEqual(code, 1)
+        self.assertIn("archive is not known here", err)
+
+    def test_all_skips_refused_rows_and_says_why(self):
+        self.set_whatsapp_digest("digest-two")
+        code, out, _ = self.run_cli("--all", "--yes")
+        self.assertEqual(code, 0)
+        self.assertIn("retrying 2 parked capture(s)", out)
+        self.assertIn(f"skipped {CURSOR}: slack_mcp does not replay", out)
+        self.assertIn(f"skipped {WHATSAPP}: the chat-day has changed", out)
+        self.assert_unchanged_except(GMAIL, OUTAGE)
+
+    def test_all_without_routine_config_skips_whatsapp(self):
+        self.routines = {}
+        code, out, _ = self.run_cli("--all", "--yes", "--routine", "routine-a")
+        self.assertEqual(code, 0)
+        self.assertIn("retrying 1 parked capture(s)", out)  # gmail only
+        self.assertIn(f"skipped {WHATSAPP}: the routine's WhatsApp archive",
+                      out)
+        self.assert_unchanged_except(GMAIL)
+
+    def test_dry_run_reports_skips_too(self):
+        code, out, _ = self.run_cli("--all", "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("would retry 3 parked capture(s)", out)
+        self.assertIn(f"skipped {CURSOR}", out)
+        self.assertEqual(self.ledger(), self.before)
+
+
+class SupersededTest(Case):
+    def newer(self, **over):
+        row = {"rule_id": "routine-a", "source_kind": "gmail",
+               "source_id": GMAIL_SOURCE, "memory": "stored",
+               "processed_at": "2026-01-09T00:00:00Z"}
+        row.update(over)
+        self.put({"gmail:0a1b2c3d4e5f6071@0a1b2c3d4e5f6099": row})
+
+    def test_a_newer_settled_version_supersedes_the_parked_row(self):
+        self.newer()
+        code, _, err = self.run_cli(GMAIL)
+        self.assertEqual(code, 1)
+        self.assertIn("superseded by gmail:0a1b2c3d4e5f6071@0a1b2c3d4e5f6099",
+                      err)
+        self.assertEqual(self.ledger(), self.before)
+
+    def test_all_skips_it_and_says_why(self):
+        self.newer()
+        code, out, _ = self.run_cli("--all", "--yes")
+        self.assertEqual(code, 0)
+        self.assertIn(f"skipped {GMAIL}: it is superseded by", out)
+        self.assert_unchanged_except(OUTAGE, WHATSAPP)
+
+    def test_a_failing_or_older_or_foreign_row_does_not_supersede(self):
+        self.newer(memory_error="still failing")
+        self.assertEqual(self.run_cli(GMAIL, "--dry-run")[0], 0)
+        self.newer(memory=runner.MEMORY_PARKED)
+        self.assertEqual(self.run_cli(GMAIL, "--dry-run")[0], 0)
+        self.newer(processed_at="2026-01-01T00:00:00Z")
+        self.assertEqual(self.run_cli(GMAIL, "--dry-run")[0], 0)
+        self.newer(rule_id="routine-b")
+        self.assertEqual(self.run_cli(GMAIL, "--dry-run")[0], 0)
 
 
 class RetryAllTest(Case):
@@ -207,17 +373,18 @@ class RetryAllTest(Case):
         self.assertEqual(out, "")
         for item_id in (GMAIL, OUTAGE, WHATSAPP):
             self.assertIn(item_id, err)
+        self.assertIn(f"skipped {CURSOR}", err)
         self.assertIn("add --yes", err)
         self.assertEqual(self.ledger(), self.before)
 
-    def test_all_yes_retries_every_parked_row_only(self):
+    def test_all_yes_retries_every_retryable_parked_row_only(self):
         code, out, _ = self.run_cli("--all", "--yes")
         self.assertEqual(code, 0)
         self.assertIn("retrying 3 parked capture(s)", out)
         self.assert_unchanged_except(GMAIL, OUTAGE, WHATSAPP)
         for item_id in (GMAIL, OUTAGE, WHATSAPP):
             self.assertFalse(retry_parked.is_parked(self.ledger()[item_id]))
-        self.assertEqual(retry_parked.parked_rows(self.ledger()), [])
+        self.assertTrue(retry_parked.is_parked(self.ledger()[CURSOR]))
 
     def test_all_with_routine_only_touches_that_routine(self):
         code, _, _ = self.run_cli("--all", "--routine", "routine-b", "--yes")
@@ -260,6 +427,9 @@ class DryRunTest(Case):
         code, _, err = self.run_cli(DONE, "--dry-run")
         self.assertEqual(code, 1)
         self.assertIn("is not parked", err)
+        code, _, err = self.run_cli(CURSOR, "--dry-run")
+        self.assertEqual(code, 1)
+        self.assertIn("does not replay past its cursor", err)
 
     def test_dry_run_takes_no_lock(self):
         with mock.patch.object(state, "RunLock") as lock:
@@ -328,9 +498,9 @@ class LockAndWriteTest(Case):
 
         class Writes(real):
             def __enter__(self):
-                state.save(self.path.parent.parent, {
-                    **json.loads(state.state_file(
-                        self.path.parent.parent).read_text()),
+                base = self.path.parent.parent
+                state.save(base, {
+                    **json.loads(state.state_file(base).read_text()),
                     "gmail:late": newer})
                 return super().__enter__()
 
@@ -339,7 +509,7 @@ class LockAndWriteTest(Case):
         self.assertEqual(self.ledger()["gmail:late"], newer)
         self.assertFalse(retry_parked.is_parked(self.ledger()[GMAIL]))
 
-    def test_a_row_that_stopped_being_parked_is_refused_inside_the_lock(self):
+    def test_a_row_that_stopped_being_parked_is_not_touched(self):
         real = state.RunLock
 
         class Settles(real):
@@ -351,8 +521,8 @@ class LockAndWriteTest(Case):
                 return super().__enter__()
 
         with mock.patch.object(state, "RunLock", Settles):
-            code, _, err = self.run_cli("--all", "--yes", "--routine",
-                                        "routine-a")
+            code, _, _ = self.run_cli("--all", "--yes", "--routine",
+                                      "routine-a")
         self.assertEqual(code, 0)
         rows = self.ledger()
         self.assertEqual(rows[GMAIL], {"rule_id": "routine-a",
@@ -360,16 +530,60 @@ class LockAndWriteTest(Case):
         self.assertIn("memory_error", rows[WHATSAPP])
 
 
-class SourceNotesTest(Case):
-    def test_whatsapp_day_keeps_its_archive_and_is_listed_again(self):
-        from workspace_daemon import whatsapp_source
-        before = state.Store(self.base, dry_run=True)
-        self.assertTrue(whatsapp_source._settled(before.get(WHATSAPP)))
-        self.run_cli(WHATSAPP)
-        after = state.Store(self.base, dry_run=True)
-        # No longer settled: the day is captured again, and the archive,
-        # which is only expired for a settled non-parked day, is kept.
-        self.assertFalse(whatsapp_source._settled(after.get(WHATSAPP)))
+class StatusTest(Case):
+    """A reset row is `retry pending`, not a fresh failure."""
+
+    NOW = time.mktime((2026, 1, 5, 12, 0, 0, 0, 0, 0))
+
+    def rows(self, ledger_rows):
+        state.save(self.base, ledger_rows)
+        return status.routine_rows(
+            self.base, [{"id": "routine-a", "enabled": True,
+                         "source": {"kind": "gmail"}}],
+            {}, now=self.NOW)[0]
+
+    def test_counts_retry_pending_whatever_the_age_and_not_as_a_failure(self):
+        old = {"rule_id": "routine-a", "source_kind": "gmail",
+               "memory_error": "boom", "memory_outage_runs": 9,
+               "processed_at": "2025-01-01T00:00:00Z",
+               "memory_retry_requested_at": "2026-01-05T00:00:00Z"}
+        fresh = dict(old, processed_at="2026-01-05T11:00:00Z")
+        row = self.rows({"a": old, "b": fresh})
+        self.assertEqual(row["retry_pending"], 2)
+        self.assertNotIn("memory sink", row["issues"])
+        self.assertNotIn("outage", row["issues"])
+        self.assertEqual(row["issues"], "-")
+
+    def test_a_plain_recent_failure_still_counts_as_one(self):
+        failing = {"rule_id": "routine-a", "source_kind": "gmail",
+                   "memory_error": "boom",
+                   "processed_at": "2026-01-05T11:00:00Z"}
+        row = self.rows({"a": failing})
+        self.assertEqual(row["retry_pending"], 0)
+        self.assertEqual(row["issues"], "1 memory sink")
+
+    def test_alert_facts_do_not_re_raise_the_old_error(self):
+        state.save(self.base, {"a": {
+            "rule_id": "routine-a", "source_kind": "gmail",
+            "memory_error": "old parked error",
+            "processed_at": "2026-01-05T11:00:00Z",
+            "memory_retry_requested_at": "2026-01-05T11:30:00Z"}})
+        facts = alerts._ledger_facts(self.base, self.NOW)
+        self.assertEqual(
+            facts.get("routine-a", {}).get("memory_errors", []), [])
+
+    def test_status_text_names_them(self):
+        old = {"rule_id": "routine-a", "source_kind": "gmail",
+               "memory_error": "boom", "processed_at": "2025-01-01T00:00:00Z",
+               "memory_retry_requested_at": "2026-01-05T00:00:00Z"}
+        state.save(self.base, {"a": old})
+        with mock.patch.object(status, "probe_launchd",
+                               return_value={"loaded": False,
+                                             "detail": "test"}):
+            text, _healthy = status.render(
+                self.base, [{"id": "routine-a", "enabled": True,
+                             "source": {"kind": "gmail"}}], now=self.NOW)
+        self.assertIn("Info: routine-a: 1 item(s) retry pending", text)
 
 
 if __name__ == "__main__":

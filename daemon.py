@@ -328,14 +328,24 @@ def cmd_retry_parked(args):
     if args.yes and not args.all:
         print("--yes only goes with --all", file=sys.stderr)
         return 2
+    routines = _routines_by_id()
     if not args.candidate_id and not args.all:
         entries = state.Store(BASE_DIR, dry_run=True).entries
-        print(retry_parked.render(retry_parked.parked_rows(entries, args.routine)))
+        checker = retry_parked.Checker(BASE_DIR, routines)
+        print(retry_parked.render(
+            retry_parked.parked_rows(entries, args.routine, checker),
+            retry_parked.pending_rows(entries, args.routine), checked=True))
         return 0
+
+    def show_skipped(skipped, stream):
+        for item_id, reason in skipped:
+            print(f"  skipped {item_id}: {reason}", file=stream)
+
     try:
-        ids = retry_parked.retry(
-            BASE_DIR, args.candidate_id, args.routine, args.all, dry_run=True)
-        if not ids:
+        ids, skipped = retry_parked.retry(
+            BASE_DIR, args.candidate_id, args.routine, args.all, dry_run=True,
+            routines=routines)
+        if not ids and not skipped:
             print("no parked captures"
                   + (f" for routine {args.routine}" if args.routine else ""))
             return 0
@@ -343,28 +353,44 @@ def cmd_retry_parked(args):
             print(f"would retry {len(ids)} parked capture(s), counting from 0:")
             for item_id in ids:
                 print(f"  {item_id}")
+            show_skipped(skipped, sys.stdout)
             return 0
         if args.all and not args.yes:
             print(f"{len(ids)} parked capture(s) would be retried:",
                   file=sys.stderr)
             for item_id in ids:
                 print(f"  {item_id}", file=sys.stderr)
+            show_skipped(skipped, sys.stderr)
             print("nothing changed; add --yes to retry them all (or --dry-run "
                   "to preview)", file=sys.stderr)
             return 1
-        ids = retry_parked.retry(
-            BASE_DIR, args.candidate_id, args.routine, args.all)
+        ids, skipped = retry_parked.retry(
+            BASE_DIR, args.candidate_id, args.routine, args.all,
+            routines=routines)
     except retry_parked.RetryRefused as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1
     except state.AlreadyRunning as exc:
         print(f"{exc}; retry later", file=sys.stderr)
         return 1
-    print(f"retrying {len(ids)} parked capture(s) on the next run, counting "
-          "from 0:")
-    for item_id in ids:
-        print(f"  {item_id}")
+    if ids:
+        print(f"retrying {len(ids)} parked capture(s) on the next run, "
+              "counting from 0:")
+        for item_id in ids:
+            print(f"  {item_id}")
+    else:
+        print("no parked capture can be retried; nothing changed")
+    show_skipped(skipped, sys.stdout)
     return 0
+
+
+def _routines_by_id():
+    """The discovered routines by id; none when the config cannot be read
+    (the checks that need a routine's settings then refuse their rows)."""
+    try:
+        return {r["id"]: r for r in config.discover(BASE_DIR)}
+    except config.RoutineError:
+        return {}
 
 
 # --- triage-report ----------------------------------------------------------

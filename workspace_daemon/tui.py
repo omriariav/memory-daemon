@@ -366,6 +366,8 @@ class Collector:
             flags = [] if row["issues"] == "-" else [row["issues"]]
             if row.get("extract_failed"):
                 flags.append(f"{row['extract_failed']} extract-failed")
+            if row.get("retry_pending"):
+                flags.append(f"{row['retry_pending']} retry pending")
             status_name = row["status"]
             if status_name not in ("disabled", "in-tick"):
                 if pause:

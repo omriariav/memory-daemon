@@ -1644,6 +1644,21 @@ def _check_runtime_paths(cfg, dry_run):
         state.ensure_private_dir(archive)
 
 
+def current_digest(archive_dir, key):
+    """The digest the archive's index holds for chat-day `key`, or None when
+    the day is unknown or expired (a candidate id is `key@digest`)."""
+    path = Path(archive_dir).expanduser() / "chats" / "index.json"
+    try:
+        index = _read_json(path, None)
+    except (OSError, ValueError):
+        return None
+    days = index.get("days") if isinstance(index, dict) else None
+    meta = days.get(key) if isinstance(days, dict) else None
+    if not isinstance(meta, dict) or meta.get("expired"):
+        return None
+    return meta.get("digest")
+
+
 def _archive_has_data(archive):
     index = _read_json(Path(archive) / "chats" / "index.json", None) \
         if (Path(archive) / "chats" / "index.json").exists() else None
