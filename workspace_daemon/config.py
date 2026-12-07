@@ -1737,12 +1737,13 @@ def _validate_calendar_cache(rid, cfg):
             f"{rid}: maintenance.events_window_days must be a number "
             "from 0 (no event diff) to 31"
         )
-    if "timezone" in cfg:
+    if "timezone" in cfg and cfg["timezone"] != "local":
         try:
             ZoneInfo(cfg["timezone"])
         except (TypeError, ValueError, ZoneInfoNotFoundError):
             problems.append(
-                f"{rid}: maintenance.timezone must be a valid IANA timezone"
+                f"{rid}: maintenance.timezone must be a valid IANA timezone "
+                "or 'local'"
             )
     domains = cfg.get("internal_domains", [])
     if not _str_list(domains) or any(

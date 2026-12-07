@@ -1,6 +1,8 @@
 """Calendar cache maintenance: parsing, rendering, fetch, config, lock groups."""
 import datetime
 import json
+import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -221,8 +223,9 @@ class NormalizeAndRenderTest(unittest.TestCase):
             "# Calendar next 48h (refreshed 2026-10-20 17:30 JST)\n"
         ))
         # 12:00+03:00 == 18:00 Tokyo
-        self.assertIn("Tue 20 Oct 18:00-19:00 | Weekly sync | my RSVP: accepted", text)
-        self.assertIn("Wed 21 Oct 00:00-00:30 | Vendor demo", text)
+        self.assertIn(
+            "Tue 20 Oct 18:00-19:00 JST | Weekly sync | my RSVP: accepted", text)
+        self.assertIn("Wed 21 Oct 00:00-00:30 JST | Vendor demo", text)
 
     def test_overnight_event_marks_end_day(self):
         raw = (
@@ -230,7 +233,7 @@ class NormalizeAndRenderTest(unittest.TestCase):
             "2026-10-20T16:00:00Z\n  ID: late1\n"
         )
         _, events = build(raw)
-        self.assertIn("Tue 20 Oct 23:00-01:00+1d | Late",
+        self.assertIn("Tue 20 Oct 23:00-01:00+1d JST | Late",
                       calendar_cache.render_event(events[0]))
 
     def test_sorted_with_blank_line_between_events(self):
@@ -245,7 +248,7 @@ class NormalizeAndRenderTest(unittest.TestCase):
             events, "1abcdefrecurring_20261020T090000Z"
         ))
         self.assertEqual(block, "\n".join([
-            "Tue 20 Oct 18:00-19:00 | Weekly sync | my RSVP: accepted",
+            "Tue 20 Oct 18:00-19:00 JST | Weekly sync | my RSVP: accepted",
             "  organizer: Alice Smith | where: Room 1 (8) (room accepted); "
             "https://zoom.example.com/j/123",
             "  attendees (4): accepted: Alice Smith (organizer), Me; tentative: Carol Wu; "
@@ -1747,10 +1750,11 @@ class LookbackTest(unittest.TestCase):
     def test_a_render_failure_of_past_events_does_not_fail_the_refresh(self):
         real = calendar_cache.render_json
 
-        def render(events, cfg, now, recent=None, recent_fetched_at=None):
+        def render(events, cfg, now, recent=None, recent_fetched_at=None,
+                   zone=None):
             if recent:
                 raise KeyError("title")
-            return real(events, cfg, now, recent, recent_fetched_at)
+            return real(events, cfg, now, recent, recent_fetched_at, zone)
 
         with mock.patch.object(calendar_cache, "render_json", render):
             self.run_cache()
@@ -1771,7 +1775,8 @@ class LookbackTest(unittest.TestCase):
             calendar_cache.claude_bridge, "call_tools", return_value=results,
         ):
             calendar_cache.run(self.cfg, self.base, now=NOW)
-        # Both fixtures were rendered by the code before lookback_hours existed.
+        # Both fixtures were rendered before lookback_hours existed; only the
+        # text fixture gained the zone token on timed lines since.
         self.assertEqual(
             self.twin.read_text(),
             (fixtures / "calendar_cache_no_lookback.json").read_text())
@@ -1875,12 +1880,244 @@ def routine(**over):
     }
 
 
+class LocalTimezoneTest(unittest.TestCase):
+    """`timezone: local` follows the machine; IANA values and UTC stay put."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        # No /etc/localtime of the test machine leaks into a case.
+        patcher = mock.patch.object(
+            calendar_cache, "_LOCALTIME_PATH", str(self.tmp / "absent"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def with_tz(self, value):
+        env = {k: v for k, v in os.environ.items() if k != "TZ"}
+        if value is not None:
+            env["TZ"] = value
+        return mock.patch.dict("os.environ", env, clear=True)
+
+    def build_full(self, **over):
+        """Events normalized the way run() does: in the resolved zone."""
+        config_ = cfg(**over)
+        tz, _ = calendar_cache.resolve_timezone(config_)
+        listed = calendar_cache.parse_list(LIST_TEXT, tz)
+        parsed = {
+            "1abcdefrecurring_20261020T090000Z":
+                calendar_cache.parse_event(DETAIL_TEXT),
+            "vendor1": calendar_cache.parse_event(VENDOR_DETAIL),
+        }
+        return config_, calendar_cache.normalize(listed, parsed, config_, tz)
+
+    def render(self, **over):
+        config_, built = self.build_full(**over)
+        text = calendar_cache.render_text(built, config_, NOW)
+        return config_, built, text
+
+    def test_local_resolves_from_tz_env_to_an_iana_zone(self):
+        with self.with_tz("Europe/Berlin"):
+            tz, name = calendar_cache.resolve_timezone({"timezone": "local"})
+        self.assertEqual(name, "Europe/Berlin")
+        self.assertEqual(tz.key, "Europe/Berlin")
+
+    def test_tz_env_leading_colon_is_accepted(self):
+        with self.with_tz(":Asia/Tokyo"):
+            self.assertEqual(
+                calendar_cache.local_zone()[1], "Asia/Tokyo")
+
+    def test_local_follows_dst(self):
+        with self.with_tz("Europe/Berlin"):
+            tz, _ = calendar_cache.resolve_timezone({"timezone": "local"})
+        winter = datetime.datetime(2026, 12, 7, 11, 0, tzinfo=datetime.timezone.utc)
+        summer = datetime.datetime(2026, 7, 7, 11, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(winter.astimezone(tz).tzname(), "CET")
+        self.assertEqual(summer.astimezone(tz).tzname(), "CEST")
+
+    def test_local_uses_localtime_symlink_when_tz_unset(self):
+        # Link texts as found on Linux and macOS; the targets need not exist.
+        for text in ("/usr/share/zoneinfo/Asia/Tokyo",
+                     "/var/db/timezone/zoneinfo/Asia/Tokyo",
+                     "../usr/share/zoneinfo.default/Asia/Tokyo"):
+            link = self.tmp / "localtime"
+            if link.is_symlink():
+                link.unlink()
+            link.symlink_to(text)
+            with mock.patch.object(
+                calendar_cache, "_LOCALTIME_PATH", str(link)
+            ), self.with_tz(None):
+                tz, name = calendar_cache.local_zone()
+            self.assertEqual((tz.key, name), ("Asia/Tokyo", "Asia/Tokyo"), text)
+
+    def test_localtime_link_outside_zoneinfo_falls_back(self):
+        link = self.tmp / "localtime"
+        link.symlink_to("/somewhere/else/Tokyo")
+        with mock.patch.object(
+            calendar_cache, "_LOCALTIME_PATH", str(link)
+        ), self.with_tz(None):
+            tz, name = calendar_cache.local_zone()
+        self.assertRegex(name, r"^UTC[+-]\d{4}$")
+
+    def test_local_falls_back_to_fixed_offset(self):
+        with self.with_tz(None):
+            tz, name = calendar_cache.resolve_timezone({"timezone": "local"})
+        self.assertNotIsInstance(tz, ZoneInfo)
+        self.assertRegex(name, r"^UTC[+-]\d{4}$")
+        self.assertIsNotNone(datetime.datetime.now(tz).utcoffset())
+
+    def test_bad_tz_env_falls_through(self):
+        with self.with_tz("Not/AZone"):
+            tz, name = calendar_cache.local_zone()
+        self.assertNotEqual(name, "Not/AZone")
+
+    def test_local_is_resolved_on_every_call(self):
+        with self.with_tz("Asia/Tokyo"):
+            first = calendar_cache.resolve_timezone({"timezone": "local"})[1]
+        with self.with_tz("Europe/Berlin"):
+            second = calendar_cache.resolve_timezone({"timezone": "local"})[1]
+        self.assertEqual((first, second), ("Asia/Tokyo", "Europe/Berlin"))
+
+    def test_iana_value_unchanged_and_ignores_tz_env(self):
+        with self.with_tz("Europe/Berlin"):
+            tz, name = calendar_cache.resolve_timezone({"timezone": "Asia/Tokyo"})
+        self.assertEqual((tz.key, name), ("Asia/Tokyo", "Asia/Tokyo"))
+
+    def test_default_is_utc(self):
+        tz, name = calendar_cache.resolve_timezone({})
+        self.assertEqual((tz.key, name), ("UTC", "UTC"))
+
+    def test_text_shows_resolved_local_zone_on_timed_lines(self):
+        with self.with_tz("Europe/Berlin"):
+            _, _, text = self.render(timezone="local")
+        # 12:00+03:00 on 20 Oct is 11:00 CEST in Berlin.
+        self.assertIn(
+            "Tue 20 Oct 11:00-12:00 CEST | Weekly sync | my RSVP: accepted", text)
+        self.assertIn("(refreshed 2026-10-20 10:30 CEST)", text)
+
+    def test_every_timed_line_carries_a_zone_token(self):
+        _, events, text = self.render()
+        timed = [line for line in text.splitlines()
+                 if re.match(r"^\w{3} \d\d \w{3} \d\d:\d\d-", line)]
+        self.assertEqual(len(timed), 2)
+        for line in timed:
+            self.assertRegex(
+                line, r"^\w{3} \d\d \w{3} \d\d:\d\d-\d\d:\d\d(\+\d+d)? JST \| ")
+
+    def test_all_day_line_has_no_zone_token(self):
+        config_, events = self.build_full(skip_titles=[])
+        text = calendar_cache.render_text(events, config_, NOW)
+        self.assertIn("Tue 20 Oct all-day | Office | my RSVP: organizer", text)
+
+    def test_header_format_unchanged(self):
+        with self.with_tz("Europe/Berlin"):
+            _, _, text = self.render(timezone="local")
+        self.assertRegex(
+            text.splitlines()[0],
+            r"^# Calendar next 48h \(refreshed \d{4}-\d\d-\d\d \d\d:\d\d \w+\)$")
+
+    def test_json_timezone_field_is_the_resolved_name(self):
+        config_, events, _ = self.render(timezone="local")
+        with self.with_tz("Europe/Berlin"):
+            doc = json.loads(calendar_cache.render_json(events, config_, NOW))
+        self.assertEqual(doc["timezone"], "Europe/Berlin")
+        self.assertTrue(doc["refreshed_at"].endswith("+02:00"))
+
+    def test_json_timezone_field_for_iana_and_default(self):
+        config_, events, _ = self.render()
+        doc = json.loads(calendar_cache.render_json(events, config_, NOW))
+        self.assertEqual(doc["timezone"], "Asia/Tokyo")
+        no_tz = dict(config_)
+        del no_tz["timezone"]
+        doc = json.loads(calendar_cache.render_json(events, no_tz, NOW))
+        self.assertEqual(doc["timezone"], "UTC")
+
+    def test_zone_token_follows_dst_across_the_change(self):
+        # Clocks go back on Sun 25 Oct 2026 (CEST to CET).
+        raw = (
+            "Found 2 event(s):\n\n"
+            "- Before\n  Time: 2026-10-24T10:00:00Z - 2026-10-24T11:00:00Z\n"
+            "  ID: before1\n\n"
+            "- After\n  Time: 2026-10-26T10:00:00Z - 2026-10-26T11:00:00Z\n"
+            "  ID: after1\n"
+        )
+        with self.with_tz("Europe/Berlin"):
+            config_ = cfg(timezone="local")
+            tz, _ = calendar_cache.resolve_timezone(config_)
+            events = calendar_cache.normalize(
+                calendar_cache.parse_list(raw, tz), {}, config_, tz)
+            self.assertEqual(
+                calendar_cache.render_event(by_id(events, "before1")).splitlines()[0],
+                "Sat 24 Oct 12:00-13:00 CEST | Before")
+            self.assertEqual(
+                calendar_cache.render_event(by_id(events, "after1")).splitlines()[0],
+                "Mon 26 Oct 11:00-12:00 CET | After")
+            text = calendar_cache.render_text(events, config_, NOW)
+        self.assertIn("12:00-13:00 CEST | Before", text)
+        self.assertIn("11:00-12:00 CET | After", text)
+
+    def test_mark_stale_with_local_keeps_the_zone_token(self):
+        out = self.tmp / "out" / "next48h.txt"
+        base = self.tmp / "base"
+        base.mkdir()
+        config_ = cfg(output=str(out), timezone="local")
+        with self.with_tz("Europe/Berlin"), mock.patch.object(
+            calendar_cache.claude_bridge, "call_tools",
+            return_value=[list_call(LIST_TEXT)],
+        ):
+            calendar_cache.run(config_, base, now=NOW)
+        twin = out.with_suffix(".json")
+        good_twin = twin.read_text()
+        later = NOW + datetime.timedelta(hours=3)  # past stale_after (2h)
+        with self.with_tz("Europe/Berlin"), mock.patch.object(
+            calendar_cache.claude_bridge, "call_tools",
+            side_effect=claude_bridge.BridgeError("boom"),
+        ):
+            with self.assertRaises(claude_bridge.BridgeError):
+                calendar_cache.run(config_, base, now=later)
+        text = out.read_text()
+        self.assertTrue(text.startswith(
+            "# Calendar STALE: last refreshed 2026-10-20 10:30 CEST"))
+        self.assertIn(
+            "Tue 20 Oct 17:00-17:30 CEST | Vendor demo | my RSVP: declined", text)
+        self.assertEqual(twin.read_text(), good_twin)
+        # The same stale cache read after the machine moved to another zone.
+        calendar_cache.state.write_atomic(out, "old\n")
+        with self.with_tz("Asia/Tokyo"):
+            self.assertTrue(calendar_cache.mark_stale(config_, out, twin, later))
+        text = out.read_text()
+        self.assertIn("last refreshed 2026-10-20 17:30 JST", text)
+        self.assertIn(
+            "Wed 21 Oct 00:00-00:30 JST | Vendor demo | my RSVP: declined", text)
+
+    def test_run_with_local_uses_the_current_zone(self):
+        out = self.tmp / "out" / "next48h.txt"
+        base = self.tmp / "base"
+        base.mkdir()
+        config_ = cfg(output=str(out), timezone="local")
+        with self.with_tz("Asia/Tokyo"), mock.patch.object(
+            calendar_cache.claude_bridge, "call_tools",
+            return_value=[list_call(LIST_TEXT)],
+        ):
+            calendar_cache.run(config_, base, now=NOW)
+        self.assertIn("(refreshed 2026-10-20 17:30 JST)", out.read_text())
+        self.assertEqual(
+            json.loads(out.with_suffix(".json").read_text())["timezone"],
+            "Asia/Tokyo")
+
+
 class ConfigTest(unittest.TestCase):
     def problems(self, **over):
         return config.validate(routine(**over))
 
     def test_valid_example(self):
         self.assertEqual(self.problems(), [])
+
+    def test_timezone_local_is_valid_and_junk_still_is_not(self):
+        self.assertEqual(self.problems(timezone="local"), [])
+        self.assertEqual(self.problems(timezone="Europe/Berlin"), [])
+        for bad in ("Local", "", "Not/AZone", 5, None):
+            self.assertTrue(self.problems(timezone=bad), bad)
 
     def test_checkpoint_not_required_but_allowed_keys_are_per_kind(self):
         r = routine()
