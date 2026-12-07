@@ -2201,6 +2201,13 @@ def capture(routine, item, summary, dry_run=False):
 
     # --- validate everything the model returned -----------------------------
     etype = entry.get("type") if entry.get("type") in MEMORY_TYPES else cfg.get("type", "note")
+    if etype == "summary":
+        # Summaries are digests the store keeps in summaries/, never captures.
+        # An update that turned an existing note into one would relocate its
+        # file and orphan the original (#69), so a capture is a note.
+        log(f"routine={rid} memory: type summary is not a capture type; "
+            "using note")
+        etype = "note"
     has_no_owner_marker = _has_no_owner_action_marker(summary)
     # A save reaction is the owner affirming attention themselves.
     owner_attention_denied = has_no_owner_marker or (

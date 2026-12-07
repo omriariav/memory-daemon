@@ -450,6 +450,31 @@ class CaptureValidationTest(unittest.TestCase):
         self.assertIn(memory_sink.AUTO_TAG, tags)
         self.assertEqual(out["memory"], "created")
 
+    def test_summary_is_never_sent_as_a_capture_type(self):
+        # A summary lives in summaries/, so an update that turned a note into
+        # one relocated its file and orphaned the original (#69).
+        out, calls = self._run_capture(
+            {"worthy": True, "type": "summary", "title": "T",
+             "people": [], "tags": ["x"], "body": "b"})
+        self.assertEqual(
+            calls["args"][calls["args"].index("--type") + 1], "note")
+        self.assertEqual(out["memory"], "created")
+
+    def test_configured_summary_type_is_also_a_note(self):
+        # Extraction off: the routine's memory.type is the capture type.
+        self.routine["memory"]["type"] = "summary"
+        out, calls = self._run_capture()
+        self.assertEqual(
+            calls["args"][calls["args"].index("--type") + 1], "note")
+
+    def test_other_extracted_types_are_unchanged(self):
+        for kind in ("decision", "note", "meeting", "event"):
+            out, calls = self._run_capture(
+                {"worthy": True, "type": kind, "title": "T",
+                 "people": [], "tags": ["x"], "body": "b"})
+            self.assertEqual(
+                calls["args"][calls["args"].index("--type") + 1], kind)
+
     def test_follows_restricted_to_offered_related_entries(self):
         self.item["frontmatter"]["related_memory_entries"] = [
             {"id": "2026-07-03-provide-bullets", "type": "todo",
