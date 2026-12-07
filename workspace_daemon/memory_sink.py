@@ -51,6 +51,10 @@ MEMORY_TYPES = {
     "event", "decision", "todo", "pending-decision", "1on1", "hiring",
     "incident", "achievement", "feedback", "meeting", "note", "summary",
 }
+# What a routine may be configured to capture as. "summary" is a digest the
+# store files apart, never a capture; a model that answers it is coerced to
+# "note" in capture() (see #69), so MEMORY_TYPES still lists it.
+CAPTURE_TYPES = MEMORY_TYPES - {"summary"}
 AUTO_TAG = "auto-captured"
 # The CLI never rewrites these in place (it refuses and asks for a linked
 # outcome entry), so the hand-logged guard leaves them on the regular path.
@@ -93,7 +97,7 @@ other text, with exactly these keys:
             If the note contains the standalone line
             "{no_owner_action_marker}", set this false.
   "type": one of: event, decision, todo, pending-decision, 1on1, hiring,
-          incident, achievement, feedback, meeting, note, summary
+          incident, achievement, feedback, meeting, note
           (use "meeting" only for an actual meeting record; an email report or
           channel discussion is a "note", "decision", or "event"; use "todo"
           or "pending-decision" only when owner_attention is true)
@@ -406,10 +410,11 @@ def validate(routine):
     if not store or not str(store).startswith("/"):
         problems.append(f"{rid}: memory.store must be an absolute path to the store instance")
     etype = cfg.get("type", "note")
-    if etype not in MEMORY_TYPES:
+    if etype not in CAPTURE_TYPES:
         problems.append(
-            f"{rid}: memory.type {etype!r} is not a known entry type "
-            f"({', '.join(sorted(MEMORY_TYPES))})"
+            f"{rid}: memory.type {etype!r} is not a known capture type "
+            f"({', '.join(sorted(CAPTURE_TYPES))}); summaries are digests, "
+            "not captures"
         )
     tags = cfg.get("tags")
     if tags is not None and not isinstance(tags, list):
@@ -446,7 +451,7 @@ def validate(routine):
     problems.extend(owner_todos.validate(cfg, rid))
     problems.extend(person_resolver.validate(cfg, rid))
     from . import person_briefs  # late import: person_briefs imports this module
-    problems.extend(person_briefs.validate(cfg, rid, MEMORY_TYPES))
+    problems.extend(person_briefs.validate(cfg, rid, CAPTURE_TYPES))
     confirmed = cfg.get("operator_confirmed_source_ids")
     if confirmed is not None and (
         not isinstance(confirmed, list)
@@ -2247,6 +2252,13 @@ def capture(routine, item, summary, dry_run=False):
 
     # --- validate everything the model returned -----------------------------
     etype = entry.get("type") if entry.get("type") in MEMORY_TYPES else cfg.get("type", "note")
+    if etype == "summary":
+        # Summaries are digests the store keeps in summaries/, never captures.
+        # An update that turned an existing note into one would relocate its
+        # file and orphan the original (#69), so a capture is a note.
+        log(f"routine={rid} memory: type summary is not a capture type; "
+            "using note")
+        etype = "note"
     has_no_owner_marker = _has_no_owner_action_marker(summary)
     # A save reaction is the owner affirming attention themselves.
     owner_attention_denied = has_no_owner_marker or (

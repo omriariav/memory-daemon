@@ -30,7 +30,7 @@
     <string>/dev/null</string>
 
     <key>StandardErrorPath</key>
-    <string>/dev/null</string>
+    <string>__REPO_DIR__/logs/launchd.calendar.err.log</string>
 
     <key>EnvironmentVariables</key>
     <dict>
