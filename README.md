@@ -2585,10 +2585,10 @@ todo gets its outcome as a new entry that follows the todo, under
 `gmail:<thread id>:<message id>` (`gmail:<thread id>:auto:<message id>` on the
 derived id) and its own `--id` (`<date>-<title slug>-<message id>`). The
 message id is the one the capture is built on
-(`frontmatter.gmail_message_id`, 16 hex characters): the newest message of the
-thread as the source read it, which on the connector source is the listed
-version message and not necessarily the newest by date, or the listed message
-when a source does not read the thread. Later captures of the thread are
+(`frontmatter.gmail_message_id`, 16 hex characters). On the connector source
+it is the thread's version message (not necessarily the newest by date); on the
+runner's own Gmail source it is the listed message, or the thread's newest
+message when the capture replays a thread. Later captures of the thread are
 routed down the chain to its leaf and refresh the entry carrying a
 `gmail:<thread id>:<message id>` id in place; when that entry is itself an open
 todo (it was retyped) and the new capture is refused, the outcome is created

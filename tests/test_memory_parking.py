@@ -908,6 +908,47 @@ class GmailOutcomeTest(unittest.TestCase):
                          [todo["memory_entry_id"]])
         self.assertEqual(len(self.ids()), 3)
 
+    def test_a_store_change_during_the_model_call_is_seen(self):
+        # The offer filter reads the store before the model call. An entry
+        # written during that call (one that settles the open todo) must be
+        # seen by the routing after it: reusing the earlier reads would let
+        # the add rewrite the now resolved todo in place.
+        todo = self.capture(THREAD, MSG_1, "todo", "Send the quote")
+        tid = todo["memory_entry_id"]
+        before = self.entry(tid)["_path"].read_text()
+        extraction = {"worthy": True, "type": "todo", "title": "Resend quote",
+                      "owner_attention": True, "people": [], "tags": ["x"],
+                      "follows": [], "body": "b"}
+
+        def slow_extract(*args, **kwargs):
+            self.store.seed("2026-07-27-hand-done", "note", ["manual:q"],
+                            follows=[tid], tags=["manual"])
+            return extraction
+
+        item = {"id": f"gmail:{THREAD}@{MSG_2}", "source_id": f"gmail:{THREAD}",
+                "title": "x", "date": DAY, "frontmatter": {
+                    "gmail_thread_id": THREAD, "gmail_message_id": MSG_2,
+                    "related_memory_entries": [
+                        {"id": tid, "type": "todo", "date": DAY,
+                         "title": "t"}]}}
+        with mock.patch.object(memory_sink, "_extract",
+                               side_effect=slow_extract), \
+                mock.patch.object(memory_sink, "_cli",
+                                  side_effect=self.store.cli), \
+                mock.patch.object(
+                    memory_sink, "_authenticated_identity",
+                    return_value={"email": None, "person": None,
+                                  "safe": False}), \
+                mock.patch.object(memory_sink.subprocess, "run",
+                                  return_value=FakeResult()), \
+                mock.patch.object(memory_sink, "log"):
+            out = memory_sink.capture(self.routine, item, "s")
+        self.assertEqual(out["memory"], "created")
+        self.assertEqual(out["memory_source_id"], f"gmail:{THREAD}:{MSG_2}")
+        self.assertEqual(self.entry(out["memory_entry_id"])["follows"],
+                         ["2026-07-27-hand-done"])
+        self.assertEqual(self.entry(tid)["_path"].read_text(), before)
+
     def test_the_outcome_goes_on_the_derived_id_too(self):
         # A hand-logged note carries the thread id, so the daemon captures
         # under gmail:<thread>:auto; its outcome is gmail:<thread>:auto:<msg>.

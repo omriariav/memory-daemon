@@ -2193,8 +2193,9 @@ def capture(routine, item, summary, dry_run=False):
         item, rid, identity, provider, canon=canon
     )
     # One cache for the store reads that precede this capture's own write: a
-    # file is read and parsed once however many of them look at it (the offer
-    # filter before the extraction, the guard and the routing after it).
+    # file is read and parsed once however many of them look at it. It is
+    # emptied once the extraction is over (see the `finally` below), so reads
+    # made before the model call are never reused after it.
     scan_cache = {}
     if extract:
         try:
@@ -2241,6 +2242,11 @@ def capture(routine, item, summary, dry_run=False):
                 return {"memory": "skipped_extract_failed", "memory_warn": 1}
             # Never title a plain note with the raw message text.
             entry["title"] = _summary_title(summary)
+        finally:
+            # The model call can take long and the store can change meanwhile
+            # (an entry that settles a todo, say): what the offer filter read
+            # before it must not be reused by the guard and the routing after.
+            scan_cache.clear()
 
     if (
         not entry.get("worthy", True)
