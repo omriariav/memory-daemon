@@ -801,6 +801,72 @@ def linkable_extra_source_ids(store, source_id, extra_ids, etype, rid=None):
     return accepted
 
 
+def _refreshed_entry_ids(store, source_ids, etype, cache=None):
+    """Ids of the entry an `add --type <etype> --source-ids <source_ids>`
+    rewrites in place, as the store resolves it (see `_simulated_target`): a
+    same-type refresh or a lone note retyped. Empty when the add writes a new
+    entry, would be refused, or the store cannot be read.
+
+    Such an entry must never be its own `--follows` target: the store refuses
+    a self link. An OPEN todo / pending decision is not rewritten in place
+    when the add names it in `--follows` (the store checks the open-item
+    anchor first and refuses, and the outcome re-add then creates a new entry
+    that follows it), so it is not counted here: its follows link stays.
+    """
+    wanted = [value for value in source_ids if isinstance(value, str) and value]
+    if not wanted:
+        return set()
+    try:
+        carriers = []
+        for frontmatter, _ in _store_entries(
+                store, needles=wanted, cache=cache):
+            entry_id = frontmatter.get("id")
+            ids = frontmatter.get("source_ids") or []
+            if (not isinstance(entry_id, str) or not isinstance(ids, list)
+                    or not all(isinstance(value, str) for value in ids)
+                    or not set(ids).intersection(wanted)):
+                continue
+            kind = frontmatter.get("type")
+            carriers.append(
+                (str(frontmatter.get("date") or ""), entry_id,
+                 kind if isinstance(kind, str) else "", set(ids)))
+        candidates = [entry_id for _, entry_id, kind, _ in carriers
+                      if kind in OPEN_ITEM_TYPES]
+        open_ids = (set(candidates) - _followed_ids(
+                        store, candidates, cache=cache)
+                    if candidates else set())
+    except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+        return set()
+    target = _simulated_target(carriers, open_ids, etype)
+    if target[0] == "write" and target[1] not in open_ids:
+        return {target[1]}
+    return set()
+
+
+def _refreshed_outcome_ids(store, item, source_id, rid=None, cache=None):
+    """Ids of the outcome entry the next capture of this chat-day (or thread)
+    refreshes in place (see `_route_to_outcome`) whatever type the model
+    answers, as a set. Only a plain note qualifies: the store rewrites a lone
+    note in place for any type. An open todo / pending decision (a follows
+    link to it is a legitimate outcome) or an entry of another type (a
+    different type splits off a new entry) is left offered; the follows guard
+    at the add decides those once the type is known. Empty when the capture
+    is not routed to an entry, or creates a new one."""
+    routed = _route_to_outcome(store, item, source_id, rid, cache=cache)
+    if not routed or routed[2]:
+        return set()
+    try:
+        carriers = [
+            frontmatter for frontmatter, _ in _store_entries(
+                store, needles=(routed[0],), cache=cache)
+            if _carries_source_id(frontmatter, routed[0])]
+    except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+        return set()
+    if carriers and all(f.get("type") == "note" for f in carriers):
+        return {f["id"] for f in carriers if isinstance(f.get("id"), str)}
+    return set()
+
+
 def auto_source_id_for(source_id):
     """Stable source id for a daemon capture of a thread that a hand-logged
     entry already carries, so the capture never rewrites that entry. Same
@@ -1602,10 +1668,12 @@ class ExtractionInvalid(ValueError):
 class MemoryRefused(RuntimeError):
     """The store refused an add for a reason that retrying cannot change.
 
-    `kind` names the refusal: `follows_newer` (a `--follows` target dated
-    after the entry) or `outcome_refused` (the outcome re-add that follows an
-    open todo was refused too). The runner parks the candidate at once
-    instead of retrying it every run.
+    `kind` names the refusal: `follows_newer`, `follows_self`,
+    `follows_loop`, `follows_missing` (the `--follows` validation),
+    `outcome_refused` (the outcome re-add that follows an open todo was
+    refused too) or `open_todo_anchor` (the source id anchors an open todo
+    and no outcome re-add exists for this source or candidate). The runner
+    parks the candidate at once instead of retrying it every run.
     """
 
     def __init__(self, message, kind):
@@ -2146,6 +2214,11 @@ def capture(routine, item, summary, dry_run=False):
     verified_owners, unresolved_owners = _verified_owner_people(
         item, rid, identity, provider, canon=canon
     )
+    # One cache for the store reads that precede this capture's own write: a
+    # file is read and parsed once however many of them look at it. It is
+    # emptied once the extraction is over (see the `finally` below), so reads
+    # made before the model call are never reused after it.
+    scan_cache = {}
     if extract:
         try:
             todo_names, todo_titles = (), ()
@@ -2162,7 +2235,10 @@ def capture(routine, item, summary, dry_run=False):
                 invitees_only=invitees_only, saved=saved_request,
             )
             entry.update(_extract(
-                routine, item, summary, store, **extract_args
+                routine, _without_refreshed_outcome(
+                    store, item, source_id, rid, active_chat_followup,
+                    scan_cache),
+                summary, store, **extract_args
             ))
             extraction_succeeded = True
         except claude_bridge.GUARD_STOPS:
@@ -2188,6 +2264,11 @@ def capture(routine, item, summary, dry_run=False):
                 return {"memory": "skipped_extract_failed", "memory_warn": 1}
             # Never title a plain note with the raw message text.
             entry["title"] = _summary_title(summary)
+        finally:
+            # The model call can take long and the store can change meanwhile
+            # (an entry that settles a todo, say): what the offer filter read
+            # before it must not be reused by the guard and the routing after.
+            scan_cache.clear()
 
     if (
         not entry.get("worthy", True)
@@ -2507,9 +2588,6 @@ def capture(routine, item, summary, dry_run=False):
             "memory_duplicate_of": model_duplicate,
         }
 
-    # One cache for the store reads that precede this capture's own write: a
-    # file is read and parsed once however many of them look at it.
-    scan_cache = {}
     use_auto, hand_logged = capture_guard(
         store, source_id, etype, rid, cache=scan_cache)
     original_source_id = None
@@ -2620,6 +2698,20 @@ def capture(routine, item, summary, dry_run=False):
             )
         if routed_follow and routed_follow not in follows:
             follows.append(routed_follow)
+        if follows:
+            # The add rewrites an existing entry in place when one carries the
+            # source id (a refresh of the current outcome entry, say): that
+            # entry can never follow itself, so it never goes in `--follows`.
+            own = _refreshed_entry_ids(
+                store, [source_id, *linked_extras], etype, scan_cache
+            ) if source_id else set()
+            self_links = [value for value in follows if value in own]
+            if self_links:
+                log(
+                    f"routine={rid} memory: dropped follows targets that are "
+                    f"the entry being refreshed {self_links}"
+                )
+                follows = [value for value in follows if value not in own]
         if follows:
             args += ["--follows", ",".join(follows)]
             log(
@@ -2852,6 +2944,29 @@ def capture(routine, item, summary, dry_run=False):
     return outcome
 
 
+def _without_refreshed_outcome(store, item, source_id, rid, skip=False,
+                               cache=None):
+    """The item as the extraction should see it: the outcome entry that this
+    capture certainly refreshes in place (see `_refreshed_outcome_ids`) is not
+    offered among the related entries, so the model cannot name it in
+    `follows` (a self link, which the store refuses). Other related entries
+    stay. `item` itself when nothing is removed."""
+    meta = item.get("frontmatter") or {}
+    related = meta.get("related_memory_entries")
+    if skip or not source_id or not isinstance(related, list) or not related:
+        return item
+    refreshed = _refreshed_outcome_ids(store, item, source_id, rid, cache)
+    if not refreshed:
+        return item
+    kept = [entry for entry in related
+            if not (isinstance(entry, dict) and entry.get("id") in refreshed)]
+    if len(kept) == len(related):
+        return item
+    log(f"routine={rid} memory: not offering {sorted(refreshed)} as a "
+        "follows target (this capture refreshes it)")
+    return dict(item, frontmatter=dict(meta, related_memory_entries=kept))
+
+
 def _accepted_duplicate_of(entry, meta, etype, extraction_succeeded,
                            explicit_intent, rid, source_id, store):
     """The open item id a Slack capture restates, when the model named one
@@ -2933,6 +3048,9 @@ _REPLY_TS_RE = re.compile(r"@(\d+\.\d+)")
 # The part of a WhatsApp candidate id after "@": a digest of the chat-day's
 # content (whatsapp_source._content_digest), the candidate's version.
 _CONTENT_DIGEST_RE = re.compile(r"[0-9a-f]{16}")
+# A Gmail message id (16 hex characters, as gmail_mcp checks them): the
+# suffix of a Gmail outcome's own source id.
+_GMAIL_MESSAGE_ID_RE = re.compile(r"[0-9a-f]{16}")
 # The store CLI prints `✗ <message>` for EVERY error, transient ones too (a
 # lock, drifted graph copies, a taken id, git or disk trouble), so only these
 # named refusals count as deterministic. They come from the CLI's follows
@@ -2954,7 +3072,9 @@ def _outcome_source_id(item, source_id):
     digest (whatsapp:<chat>:<date>:<digest>). A new capture of a day is a new
     version, so the id differs from the chat-day's and is stable for that
     version (a retry of the same version finds the same entry; a later
-    version is routed to it, see _route_to_outcome).
+    version is routed to it, see _route_to_outcome). Gmail: the thread's id
+    plus the newest message's id (gmail:<thread>:<message id>); None without
+    a message id.
     """
     item_id = str(item.get("id", ""))
     if source_id.startswith("slack:"):
@@ -2967,7 +3087,38 @@ def _outcome_source_id(item, source_id):
         if not _CONTENT_DIGEST_RE.fullmatch(digest):
             return None
         return f"{source_id}:{digest}"
+    if source_id.startswith("gmail:"):
+        # gmail:<thread id>:<message id>, on the thread's plain id or its
+        # derived `:auto` id (gmail:<thread id>:auto:<message id>). A source
+        # id that already carries a message id (the outcome entry being
+        # refreshed or followed) is rebuilt on its base with this capture's
+        # message id; the same message gives None (no further id to try).
+        # The follow-up id (`:followup-open`) is not a thread's: None.
+        parsed = _GMAIL_SOURCE_ID_RE.fullmatch(source_id)
+        message = _gmail_message_id(item)
+        if parsed is None or message is None or parsed.group("message") == message:
+            return None
+        return f"gmail:{parsed.group('base')}:{message}"
     return None
+
+
+# gmail:<thread id>[:auto][:<message id>]
+_GMAIL_SOURCE_ID_RE = re.compile(
+    r"gmail:(?P<base>[^:@\s,|]+(?::auto)?)(?::(?P<message>[0-9a-f]{16}))?")
+
+
+def _gmail_message_id(item):
+    """The id of the message a Gmail capture is built on, or None.
+
+    Both Gmail sources put it in `frontmatter.gmail_message_id`: the newest
+    message of the thread as the source read it, or the listed message when
+    the source does not read the thread. The item id carries it after `@` for
+    the connector source.
+    """
+    value = (item.get("frontmatter") or {}).get("gmail_message_id")
+    if not isinstance(value, str):
+        value = str(item.get("id", "")).rpartition("@")[2]
+    return value if _GMAIL_MESSAGE_ID_RE.fullmatch(value) else None
 
 
 def _deterministic_refusal(out, outcome_id=None):
@@ -2975,11 +3126,14 @@ def _deterministic_refusal(out, outcome_id=None):
 
     Only these count: the `--follows` validation refusals (a target dated
     after the entry, a self link, a loop, a target the store does not hold)
-    and, after the outcome re-add, an
-    open-todo anchor naming the outcome id itself (`outcome_id`). Every other
-    failure, including other `✗` lines (drifted graph copies, a taken id, an
-    embedder, git or disk error), may pass on its own: it stays an ordinary
-    error that the runner counts toward `memory.max_error_attempts`.
+    and the open-todo anchor refusal: `outcome_refused` when it names the
+    outcome id itself after the outcome re-add (`outcome_id`),
+    `open_todo_anchor` otherwise (any source: the sink got here because no
+    outcome re-add was possible or the refusal names another id). It names
+    one candidate's own todo, so two of them are never a store outage. Every
+    other failure, including other `✗` lines (drifted graph copies, a taken
+    id, an embedder, git or disk error), may pass on its own: it stays an
+    ordinary error that the runner counts toward `memory.max_error_attempts`.
     """
     if _FOLLOWS_NEWER_RE.search(out):
         return "follows_newer"
@@ -2989,22 +3143,24 @@ def _deterministic_refusal(out, outcome_id=None):
         return "follows_loop"
     if _FOLLOWS_MISSING_RE.search(out):
         return "follows_missing"
-    if outcome_id:
-        anchor = _OPEN_ANCHOR_RE.search(out)
-        if anchor and anchor.group(1) == outcome_id:
+    anchor = _OPEN_ANCHOR_RE.search(out)
+    if anchor:
+        if outcome_id and anchor.group(1) == outcome_id:
             return "outcome_refused"
+        return "open_todo_anchor"
     return None
 
 
 def _outcome_entry_id(args, outcome_source_id):
-    """`--id` for a WhatsApp outcome entry: <date>-<slug>-<digest>, or None.
+    """`--id` for a WhatsApp or Gmail outcome entry: <date>-<slug>-<digest>,
+    or None (the digest is a Gmail outcome's message id).
 
     The store derives a new entry's id from its date and title alone, which
     can equal the open todo's id; the digest (the outcome source id's last
     part) makes a collision with the todo impossible. The slug follows the
     store's (lowercase, runs of other characters to one dash, 60 characters).
     """
-    if not str(outcome_source_id).startswith("whatsapp:"):
+    if not str(outcome_source_id).startswith(("whatsapp:", "gmail:")):
         return None
     try:
         title = args[args.index("--title") + 1]
@@ -3040,6 +3196,9 @@ def _resolved_chat_day(store, source_id, rid=None, item_date="", cache=None):
     the own source id of the newest leaf that carries one (None when the
     chain ends in an entry logged some other way); `leaf` is the newest leaf.
     "Newest" is by `updated`, then `date`; the id only breaks a full tie.
+    A Gmail Chat follow-up entry (a source id ending `:followup-open`) is the
+    owner's own reminder: it still settles the todo it follows, but it is
+    neither a member nor a leaf, so no capture refreshes or follows it.
 
     Cost: ONE scan finds the anchored todos (the plain and the `:auto` id
     together), one more finds their followers, and each further level of the
@@ -3138,15 +3297,24 @@ def _resolved_chat_day(store, source_id, rid=None, item_date="", cache=None):
                 if isinstance(value, str)
                 and value.startswith(f"{anchor}:")
                 and not (value == derived
-                         or value.startswith(f"{anchor}:auto"))]
+                         or value.startswith(f"{anchor}:auto")
+                         or value == f"{anchor}:followup-open")]
+
+    def follow_up(frontmatter):
+        # The owner's own Chat follow-up reminder (`<anchor>:followup-open`):
+        # it settles the todo it follows, but an ordinary capture never
+        # becomes its leaf, refreshes it or follows it (that would close it).
+        return any(isinstance(value, str) and value.endswith(":followup-open")
+                   for value in frontmatter.get("source_ids") or [])
 
     # (updated, date, id, depth below the todo, own source ids)
     members = [_recency(todos[todo]) + (0, own_ids(todos[todo]))]
     members += [_recency(f) + (depth[f["id"]], own_ids(f))
-                for f in chain.values()]
+                for f in chain.values() if not follow_up(f)]
     leaves = [] if truncated else [
         f for entry_id, f in chain.items()
-        if entry_id not in followed and not after_item(f)]
+        if entry_id not in followed and not after_item(f)
+        and not follow_up(f)]
     own_leaves = [f for f in leaves if own_ids(f)]
     newest_own = max(own_leaves, key=_recency, default=None)
     newest = max(leaves, key=_recency, default=None)
@@ -3179,7 +3347,8 @@ def _route_to_outcome(store, item, source_id, rid=None, cache=None):
     can be missing (a crash between the write and the ledger, or an operator
     deleting a row), the store cannot.
 
-    WhatsApp: a leaf that carries `<chat-day>:<suffix>` is refreshed in place
+    WhatsApp and Gmail: a leaf that carries `<chat-day>:<suffix>` (Gmail:
+    `gmail:<thread>:<message id>`) is refreshed in place
     under its own source id (one entry per day, no `--follows` needed). With
     no such leaf (the chain ends in an entry logged some other way) the
     capture is created under the candidate's versioned id, following the
@@ -3190,14 +3359,14 @@ def _route_to_outcome(store, item, source_id, rid=None, cache=None):
     distinct from the root is not routed.
     """
     source_id = str(source_id or "")
-    if not source_id.startswith(("whatsapp:", "slack:")):
+    if not source_id.startswith(("whatsapp:", "slack:", "gmail:")):
         return None
     item_date = str(item.get("date") or "")[:10]
     found = _resolved_chat_day(store, source_id, rid, item_date, cache)
     if not found:
         return None
     versioned = _outcome_source_id(item, found["anchor"])
-    if source_id.startswith("whatsapp:"):
+    if source_id.startswith(("whatsapp:", "gmail:")):
         if found["leaf_sid"]:
             return found["leaf_sid"], None, False
     elif versioned and any(versioned in own
@@ -3236,7 +3405,7 @@ def _open_todo_outcome_retry(args, result, item, source_id):
     candidate has no id of its own distinct from the anchor's.
     """
     if result.returncode == 0 or not str(source_id or "").startswith(
-            ("slack:", "whatsapp:")):
+            ("slack:", "whatsapp:", "gmail:")):
         return None
     refusal = _OPEN_ANCHOR_RE.search((result.stdout or "") + (result.stderr or ""))
     if not refusal or refusal.group(1) != source_id:
