@@ -3014,6 +3014,22 @@ model. Three config-driven guards, all safe by default:
   valid date stays. It also puts the week convention in the date reference.
   Owner todos get `--due` too, with the code date only when `work_week` is
   set. Turn it on only when the store's `add` supports `--due`.
+- **`memory.extraction_may_veto`** (default `true`, true or false). A capture
+  makes two model calls: the summary (shaped by `analyze.instruction`, which
+  may answer `NOT MEMORY-WORTHY`) and the extraction (fixed prompt, which does
+  not see the instruction and may answer `"worthy": false`, ledger value
+  `skipped_not_worthy`). With `false`, an item the summary step kept is kept:
+  the extraction still supplies title, type, people and tags, but its
+  `"worthy": false` is ignored, the same as for a saved request or an operator
+  confirmation, and the log shows `extraction veto ignored`. A title worded as
+  the verdict is replaced by the summary's first sentence (or a neutral
+  title from the source kind and date), and the stored body is the summary,
+  not the extraction's verdict text. A summary of
+  exactly `NOT MEMORY-WORTHY` is still skipped. An item the extraction judged
+  "already captured" may now be stored; the near-duplicate check still
+  applies. Use it when the instruction
+  names kinds of item to keep that look thin on their own (for example a
+  picture with no readable text). Absent or `true` changes nothing.
 - **`memory.max_error_attempts`** (default `5`, a whole number of at least 1).
   A failed memory capture is retried on the next run, with a model call each
   time. After this many failed attempts of the same candidate version, spread
