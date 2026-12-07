@@ -1,5 +1,6 @@
 """Read-only health reporting for the scheduler and its routines."""
 import datetime
+import hashlib
 import os
 import re
 import subprocess
@@ -974,7 +975,9 @@ def memory_add_streaks(base_dir, routines, now, threshold=None):
     streak has `threshold` (ADD_FAILURE_STREAK) failures and the newest one
     is within MEMORY_ERROR_WINDOW_SECONDS, so an old, abandoned streak goes
     quiet. Each dict has `store` (the folder's name, never its path),
-    `failures`, `since` (the first failure's stamp, ISO 8601) and `routines`.
+    `id` (that name plus a short hash of the real path), `failures`, `since`
+    (the first failure's stamp, ISO 8601) and `routines`. Stores are grouped
+    by realpath(expanduser(store)).
     An unreadable ledger reports nothing (routine_rows says why).
     """
     threshold = ADD_FAILURE_STREAK if threshold is None else threshold
@@ -983,7 +986,9 @@ def memory_add_streaks(base_dir, routines, now, threshold=None):
         cfg = routine.get("memory")
         store = cfg.get("store") if isinstance(cfg, dict) else None
         if store:
-            stores.setdefault(str(store), set()).add(routine.get("id"))
+            # One store, however its path is spelled (~, .., a symlink).
+            real = os.path.realpath(os.path.expanduser(str(store)))
+            stores.setdefault(real, set()).add(routine.get("id"))
     if not stores:
         return []
     try:
@@ -1007,8 +1012,13 @@ def memory_add_streaks(base_dir, routines, now, threshold=None):
                 failures.append((epoch, entry))
         if (len(failures) >= threshold
                 and now - failures[-1][0] <= MEMORY_ERROR_WINDOW_SECONDS):
+            name = os.path.basename(store.rstrip("/")) or "store"
             found.append({
-                "store": os.path.basename(store.rstrip("/")) or "store",
+                "store": name,
+                # Unique per real path, without showing it: two stores that
+                # share a folder name stay two alerts.
+                "id": f"{name}-"
+                      f"{hashlib.sha1(store.encode()).hexdigest()[:6]}",
                 "failures": len(failures),
                 "since": failures[0][1].get("processed_at"),
                 "routines": sorted(

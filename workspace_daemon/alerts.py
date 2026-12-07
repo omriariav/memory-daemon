@@ -37,8 +37,10 @@ Conditions (`key` in the event's details):
   AWAKE_WINDOW_SECONDS of awake time passed since the first. A tick the budget held
   neither counts nor resets anything.
 - `interrupted:<routine>`: the safety net for outages (see `attention:`).
-- `memory-adds:<store>`: the newest ADD_FAILURE_STREAK (5) or more memory adds
-  of the routines that write to one store all failed (or were parked), with
+- `memory-adds:<store>-<hash>`: the newest ADD_FAILURE_STREAK (5) or more
+  memory adds of the routines that write to one store (grouped by real path;
+  `<hash>` is 6 hex digits of it, so two stores with one folder name stay two
+  alerts) all failed (or were parked), with
   no successful add between them, and the newest failure is under a day old
   (see `status.memory_add_streaks`). `status` shows the same line and exits
   non-zero. It is the store-wide view of what `attention:` shows per routine.
@@ -611,7 +613,7 @@ def health_conditions(base_dir, routines, entries, now):
                 {"routine": rid, "issues": issues, **details},
             )
     for streak in status.memory_add_streaks(base_dir, routines, now):
-        found[f"memory-adds:{streak['store']}"] = (
+        found[f"memory-adds:{streak['id']}"] = (
             status.add_streak_text(streak),
             {"routines": streak["routines"], "since": streak["since"],
              "failures": streak["failures"], "cause": "memory_add_streak",

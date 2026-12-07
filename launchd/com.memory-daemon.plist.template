@@ -33,12 +33,12 @@
     <key>RunAtLoad</key>
     <false/>
 
-    <!-- Output from before run.log opens (a crash on import, a missing
-         binary) lands here instead of being lost. launchd does not create the
-         folder: run.sh and the README create logs/. The daemon rotates
-         logs/launchd.*.log. -->
+    <!-- stdout repeats logs/run.log, so it is discarded. stderr (a crash
+         before run.log opens, a missing binary) goes to logs/launchd.*.err.log
+         and the daemon rotates it. launchd cannot start a job whose log
+         folder is missing, so logs/ ships in the checkout (logs/.gitkeep). -->
     <key>StandardOutPath</key>
-    <string>__REPO_DIR__/logs/launchd.capture.out.log</string>
+    <string>/dev/null</string>
 
     <key>StandardErrorPath</key>
     <string>__REPO_DIR__/logs/launchd.capture.err.log</string>

@@ -39,7 +39,7 @@
     <false/>
 
     <key>StandardOutPath</key>
-    <string>__REPO_DIR__/logs/launchd.mila.out.log</string>
+    <string>/dev/null</string>
 
     <key>StandardErrorPath</key>
     <string>__REPO_DIR__/logs/launchd.mila.err.log</string>

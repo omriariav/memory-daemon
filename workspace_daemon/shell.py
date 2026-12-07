@@ -154,22 +154,27 @@ def set_log_file(path):
         _rotate_log(_log_file)
         if _log_file.exists():
             os.chmod(_log_file, 0o600)
-    rotate_launchd_logs(_log_file.parent)
+        # Under the same lock: concurrent jobs rotate the same files.
+        rotate_launchd_logs(_log_file.parent)
 
 
 def rotate_launchd_logs(directory):
-    """Rotate logs/launchd.*.log, the stdout/stderr files of the LaunchAgents.
+    """Rotate logs/launchd.*.log, the stderr files of the LaunchAgents.
 
-    launchd never rotates what it writes, and it opens the file again for each
-    job run, so a rename between runs is safe. Same size cap and backups as
-    run.log. Best effort: it never raises.
+    launchd never rotates what it writes and opens the file again for each job
+    spawn. The rename is therefore right: a job that is running keeps writing
+    to the renamed `.1` file until its next spawn. Same size cap and backups as
+    run.log. Only regular files are touched (a symlink is skipped). Best
+    effort: it never raises.
     """
     try:
-        paths = [p for p in Path(directory).glob("launchd.*.log")]
+        paths = list(Path(directory).glob("launchd.*.log"))
     except OSError:
         return
     for path in paths:
         try:
+            if path.is_symlink() or not path.is_file():
+                continue
             os.chmod(path, 0o600)
         except OSError:
             continue

@@ -58,6 +58,37 @@ class StreakTest(unittest.TestCase):
         self.assertEqual(streak["routines"], ["alpha"])
         self.assertNotIn("/srv", repr(streak))
 
+    def test_one_real_path_is_one_store_however_it_is_spelled(self):
+        real = self.base / "stores" / "example-store"
+        real.mkdir(parents=True)
+        link = self.base / "link-to-store"
+        link.symlink_to(real)
+        a = {"id": "alpha", "memory": {"store": str(real)}}
+        b = {"id": "beta", "memory": {"store": str(link)}}
+        c = {"id": "gamma", "memory": {"store": f"{real}/../example-store"}}
+        rows = [failed("alpha", 50 - n) for n in range(2)]
+        rows += [failed("beta", 40 - n) for n in range(2)]
+        rows += [failed("gamma", 30)]
+        self.ledger(rows)
+        [streak] = self.streaks(routines=(a, b, c))
+        self.assertEqual(streak["failures"], 5)
+        self.assertEqual(streak["routines"], ["alpha", "beta", "gamma"])
+        self.assertNotIn(str(self.base), repr(streak))
+
+    def test_same_folder_name_in_two_places_is_two_streaks_and_keys(self):
+        one = {"id": "alpha",
+               "memory": {"store": "/srv/one/example-store"}}
+        two = {"id": "beta",
+               "memory": {"store": "/srv/two/example-store"}}
+        rows = [failed("alpha", 50 - n) for n in range(5)]
+        rows += [failed("beta", 40 - n) for n in range(5)]
+        self.ledger(rows)
+        streaks = self.streaks(routines=(one, two))
+        self.assertEqual(len(streaks), 2)
+        self.assertEqual({s["store"] for s in streaks}, {"example-store"})
+        self.assertEqual(len({s["id"] for s in streaks}), 2)
+        self.assertNotIn("/srv", repr(streaks))
+
     def test_four_failures_are_not_enough(self):
         self.ledger([failed("alpha", 50 - n) for n in range(4)])
         self.assertEqual(self.streaks(), [])
@@ -185,12 +216,13 @@ class StatusAndAlertTest(unittest.TestCase):
                                    return_value=[HEALTHY_ROW]):
                 return alerts.check(self.base, [A], now=NOW)
 
-        self.assertEqual(run(), ["memory-adds:example-store"])
+        [key] = run()
+        self.assertRegex(key, r"^memory-adds:example-store-[0-9a-f]{6}$")
         self.assertEqual(run(), [])
         path = self.base / "state" / events.FILE_NAME
         [event] = [json.loads(line) for line in path.read_text().splitlines()]
         details = event["details"]
-        self.assertEqual(details["key"], "memory-adds:example-store")
+        self.assertEqual(details["key"], key)
         self.assertEqual(details["cause"], "memory_add_streak")
         self.assertEqual(details["since"], stamp(50))
         self.assertEqual(details["failures"], 5)
@@ -202,12 +234,12 @@ class StatusAndAlertTest(unittest.TestCase):
     def test_the_alert_clears_when_an_add_succeeds(self):
         with mock.patch.object(alerts.status, "routine_rows",
                                return_value=[HEALTHY_ROW]):
-            alerts.check(self.base, [A], now=NOW)
+            [key] = alerts.check(self.base, [A], now=NOW)
             state.save(self.base, {"x": ok("alpha", 1)})
             self.assertEqual(alerts.check(self.base, [A], now=NOW), [])
             saved = json.loads(
                 (self.base / "state" / alerts.ALERT_FILE).read_text())
-        self.assertNotIn("memory-adds:example-store", saved)
+        self.assertNotIn(key, saved)
 
 
 if __name__ == "__main__":

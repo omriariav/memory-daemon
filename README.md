@@ -2809,14 +2809,14 @@ only after it clears.
 | `hold:<routine>:<day>` | a routine reached its own `budget.daily_usd` |
 | `attention:<routine>` | `status` shows the routine as attention, ignoring `meeting match` (a recording still being matched to a calendar meeting: a review task; `status` counts only the last 24 hours), a `memory sink` issue whose every memory error of the last 24 hours is a near-duplicate (one real error beside them still alerts), `incomplete` and `overlap` (a tick running in another group) and `interrupted` (every failure line of the tick names a measured sleep or a dead network such as an unresolvable host; timeouts, refused connections, rate-limit, quota and auth failures stay errors, and one real error makes the tick an error). Last-run errors alert only on a streak: the last 3 ticks in a row failed (interrupted ticks neither count nor break the streak, a clean tick resets it), or the routine has had no clean tick for 2 hours of awake time since the streak's first error. Awake time adds up the gaps between consecutive daemon ticks of any group; a gap over 30 minutes is sleep and adds nothing. Other issue kinds alert at once |
 | `interrupted:<routine>` | safety net for outages: at least 3 ticks in a row were interrupted (no clean or error tick between) and 2 hours of awake time passed since the first. A routine that is merely off schedule does not trigger it. It has its own key, so a change from outages to errors alerts again |
-| `memory-adds:<store>` | the newest 5 or more `memory add`s of the routines writing to one store folder all failed or were parked, with no successful add between them, and the newest failure is under a day old. Rows that never reached an add (not worthy, skipped, a benign near-duplicate) neither extend nor end the streak. `status` prints the same `ATTENTION: memory sink: N consecutive add failures since <time>` line and exits non-zero. The key and details carry the store folder's name, never its path |
+| `memory-adds:<store>-<hash>` | the newest 5 or more `memory add`s of the routines writing to one store (grouped by real path) all failed or were parked, with no successful add between them, and the newest failure is under a day old. Rows that never reached an add (not worthy, skipped, a benign near-duplicate) neither extend nor end the streak. `status` prints the same `ATTENTION: memory sink: N consecutive add failures since <time>` line and exits non-zero. The key carries the store folder's name plus 6 hex digits of a hash of its real path (two stores with one folder name stay two alerts); the path itself is never shown |
 | `connector:<server>` | a connector's last error has been newer than its last success for over an hour, counted from the first error since that success |
 
 Every alert's `details` may also say why. All of these fields are optional:
 
 | field | meaning |
 |---|---|
-| `cause` | `connector_auth` (sign-in expired, or an auth error), `connector_down`, `tool_error`, `memory_duplicate`, `memory_parked` (a capture was parked after repeated or deterministic memory refusals, `status` shows `N memory parked`; see `memory.max_error_attempts`), `memory_add_streak` (see `memory-adds:<store>`), `meeting_match`, `budget`, `run_state` (sleep or offline) or `unknown` |
+| `cause` | `connector_auth` (sign-in expired, or an auth error), `connector_down`, `tool_error`, `memory_duplicate`, `memory_parked` (a capture was parked after repeated or deterministic memory refusals, `status` shows `N memory parked`; see `memory.max_error_attempts`), `memory_add_streak` (see `memory-adds:<store>-<hash>`), `meeting_match`, `budget`, `run_state` (sleep or offline) or `unknown` |
 | `last_error` | the newest ERROR/FATAL `logs/run.log` line of the routine since its streak began, at most 160 characters, with digit runs, long id-like tokens, addresses and URLs replaced (only the last 256 KB of the log are read). A connector alert carries the newest failed call's outcome instead |
 | `since` | when the streak began (UTC); for a connector, its first failure since the last success |
 | `remedy` | one short generic sentence, such as `Sign in to the <server> connector again (in Claude Code: /mcp), then the routine retries on its next run` |
@@ -4348,9 +4348,10 @@ provider key only to the capture plist, and leave activation to the explicit
 mkdir -p ~/.local
 ln -sfn "$(dirname "$(dirname "$(command -v node)")")" ~/.local/node-current
 
-# The templates send launchd's own stdout/stderr to logs/launchd.<job>.out.log
-# and .err.log, so a crash before logs/run.log opens is not lost. launchd does
-# not create the folder (run.sh also does).
+# The templates send launchd's stderr to logs/launchd.<job>.err.log, so a crash
+# before logs/run.log opens is not lost. launchd cannot start a job whose log
+# folder is missing: logs/ ships in the checkout (logs/.gitkeep), and this
+# keeps it owner-only (run.sh does the same).
 mkdir -p -m 700 logs
 
 sed "s|__REPO_DIR__|$PWD|g; s|__PYTHON__|$(command -v python3)|g; s|__HOME__|$HOME|g" \
@@ -4478,14 +4479,18 @@ launchctl bootout gui/$(id -u)/com.memory-daemon-calendar 2>/dev/null || true
 The rendered plist holds an API key and absolute paths, so `launchd/*.plist` is
 gitignored — only the template is tracked.
 
-**launchd output.** Each template sets `StandardOutPath` and
-`StandardErrorPath` to `logs/launchd.<job>.out.log` and `.err.log`
-(`capture`, `maintenance`, `calendar`, `mila`). They catch what happens before
-`logs/run.log` opens (an import error, a missing binary). The daemon rotates
-them like `run.log` (20 MB, 5 backups, owner-only) each time it starts a run.
-A plist you rendered before this change still points at `/dev/null`: render it
-again from the template (keep your API key), or set the two keys by hand, then
-`./run.sh`. `launchd` does not create `logs/`; without it the job cannot start.
+**launchd output.** Each template sets `StandardErrorPath` to
+`logs/launchd.<job>.err.log` (`capture`, `maintenance`, `calendar`, `mila`). It
+catches what happens before `logs/run.log` opens (an import error, a missing
+binary). `StandardOutPath` stays `/dev/null`: stdout only repeats `run.log`.
+The daemon rotates the `.err.log` files like `run.log` (20 MB, 5 backups,
+owner-only, regular files only) each time it starts a run; a job that is still
+running keeps writing to the renamed `.1` file until its next spawn. launchd
+cannot start a job whose log folder is missing (exit 78, nothing alerts), so
+`logs/` ships in the checkout (`logs/.gitkeep`; the rest of `logs/` is
+ignored). A plist you rendered before this change still points at `/dev/null`
+for both: render it again from the template (keep your API key), or set
+`StandardErrorPath` by hand, then `./run.sh`.
 
 ### Laptop sleep and lid close
 

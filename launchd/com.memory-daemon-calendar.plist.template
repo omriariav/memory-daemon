@@ -27,7 +27,7 @@
     <false/>
 
     <key>StandardOutPath</key>
-    <string>__REPO_DIR__/logs/launchd.calendar.out.log</string>
+    <string>/dev/null</string>
 
     <key>StandardErrorPath</key>
     <string>__REPO_DIR__/logs/launchd.calendar.err.log</string>

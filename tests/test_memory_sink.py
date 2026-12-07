@@ -257,6 +257,23 @@ class ValidateTest(unittest.TestCase):
         probs = memory_sink.validate({"id": "r", "memory": {"store": "/s", "type": "diary"}})
         self.assertTrue(any("diary" in p for p in probs))
 
+    def test_summary_type_rejected_for_captures_and_person_briefs(self):
+        probs = memory_sink.validate(
+            {"id": "r", "memory": {"store": "/s", "type": "summary"}})
+        self.assertTrue(any("memory.type" in p and "summary" in p
+                            for p in probs), probs)
+        probs = memory_sink.validate({"id": "r", "memory": {
+            "store": "/s", "type": "note",
+            "owner_todos": {"owner_slug": "me-example"},
+            "person_briefs": {"type": "summary", "sources": ["mila"]}}})
+        self.assertTrue(any("person_briefs.type" in p for p in probs), probs)
+        self.assertFalse(any("summary" in t for t in
+                             memory_sink.CAPTURE_TYPES))
+
+    def test_extraction_prompt_does_not_offer_summary(self):
+        self.assertNotIn("summary", memory_sink.EXTRACT_PROMPT.split(
+            '"type": one of:')[1].split('"title"')[0])
+
     def test_valid_block_passes(self):
         self.assertEqual(
             memory_sink.validate({"id": "r", "memory": {"store": "/s", "type": "note",
