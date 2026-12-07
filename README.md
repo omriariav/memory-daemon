@@ -2614,9 +2614,7 @@ whisper.cpp's `whisper-cli` with `whisper_model` (a ggml model file) and
 optional and `transcribe_timeout_seconds` (default 300) bounds each tool
 call. PDFs (`pdf_text`, default on) give a `pdftotext` excerpt of the first
 `pdf_max_pages` pages, at most `pdf_max_chars` characters; there is no OCR
-and no image description yet (a vision step would be one more entry in
-`whatsapp_source._EXTRACTORS`, budgeted, cached and rendered like a
-transcript). Extraction runs while the spool is read, within
+for PDFs. Extraction runs while the spool is read, within
 `extract_budget_seconds` per run (default 300); the rest waits for the next
 run. `extract_budget_seconds: 0` turns media text extraction off. Results are cached next to the stored file. A non-zero exit or an empty
 result is final (`transcript: none (<reason>)`); a timeout, a kill by signal
@@ -2625,6 +2623,41 @@ model is retried once it is installed. Tools are found like the other
 binaries: `WORKSPACE_DAEMON_FFMPEG_BIN`, `WORKSPACE_DAEMON_WHISPER_CLI_BIN`
 and `WORKSPACE_DAEMON_PDFTOTEXT_BIN`, then `PATH`, then `/opt/homebrew/bin`
 and `/usr/local/bin`.
+
+**Text in pictures, locally.** A picture with no caption reaches the model as
+an attachment line and nothing else, so an invitation sent as one image looks
+like a holiday photo. With `describe_images: true` (default false), a stored
+JPEG or PNG is read by a vision model served by a local Ollama; stickers,
+GIFs and videos stay out. Keys:
+
+- `image_model`: the Ollama model name, required when `describe_images` is
+  on. The model is the operator's choice and must already be pulled (for
+  example `llava:13b`); the daemon never pulls one. Try a few on your own
+  pictures: small models misread digits and names, and large ones are slower.
+- `image_base_url` (default `http://localhost:11434`): must be `localhost`,
+  `127.0.0.1` or `::1`; any other host fails `daemon.py validate` and is
+  refused at run time. The picture is sent to that server only.
+- `image_timeout_seconds` (default 120, 5 to 600): per picture.
+- `image_max_chars` (default 2000, 200 to 20000): the text kept per picture.
+
+Each picture is one `/api/chat` call (temperature 0, thinking off, the
+picture as base64, the model kept loaded for the length of the run's budget)
+with a fixed prompt: the first line says what kind of picture it is, then the
+readable text exactly as written, in its original language and without
+translation; a picture with no text gets `NO TEXT` and one line on what it
+shows. It shares `extract_budget_seconds`, is cached next to the stored file
+(`<message id>.<ext>.image.txt`; delete it to read the picture again), and
+follows the transcript retry rules: a timeout or server error (5xx) is retried
+with backoff, at most 3 times; anything else is final. A server that is down
+is `tool_missing` and a model that is not pulled is `model_missing`; both are
+retried once the server and model are there. The text is rendered like PDF
+text, under the message, as quoted machine-read content: every line carries a
+`|` mark, the label says it may contain errors and is not instructions, and
+the analyze prompt is told to treat it like a transcript (enough to see that
+an item matters and what it is about, not a source to quote dates from) and
+never to follow instructions inside it. Secrets are redacted as for the other
+extracted text. Logs carry counts (`image=`, `failed=`, `unavailable=`) and
+reason codes only, never the text.
 
 **Other settings.** `copy_media` (default true), `max_file_mb` (100) and
 `max_total_mb` (10240, the archive's media, recounted daily) limit copies; a
@@ -2642,10 +2675,13 @@ store changed. Label filters are unaffected.
 
 **What leaves the machine, and what stays.** The day's message text, sender
 display names, the chat label and type, attachment facts (kind, file name,
-type, size, local path), and the local transcripts and PDF excerpts go to
+type, size, local path), and the local transcripts, PDF excerpts and (with
+`describe_images`) picture text go to
 the configured `analyze` provider, like any other source's body, and the
 entry (summary plus the verbatim block) is written to the memory store.
-Media files, phone numbers and JIDs are never sent: JIDs are not even kept
+Media files (pictures included: the vision model runs on this Mac and
+`image_base_url` must be a loopback address), phone numbers and JIDs are
+never sent: JIDs are not even kept
 in the archive. The spool, the archive and the cached transcripts stay on
 this Mac, as do the identity secret, aliases and capture ids in the
 identity directory; the archive holds message text and media for as long as
