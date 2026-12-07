@@ -4348,6 +4348,11 @@ provider key only to the capture plist, and leave activation to the explicit
 mkdir -p ~/.local
 ln -sfn "$(dirname "$(dirname "$(command -v node)")")" ~/.local/node-current
 
+# The templates send launchd's own stdout/stderr to logs/launchd.<job>.out.log
+# and .err.log, so a crash before logs/run.log opens is not lost. launchd does
+# not create the folder (run.sh also does).
+mkdir -p -m 700 logs
+
 sed "s|__REPO_DIR__|$PWD|g; s|__PYTHON__|$(command -v python3)|g; s|__HOME__|$HOME|g" \
   launchd/com.memory-daemon.plist.template \
   > ~/Library/LaunchAgents/com.memory-daemon.plist
@@ -4472,6 +4477,15 @@ launchctl bootout gui/$(id -u)/com.memory-daemon-calendar 2>/dev/null || true
 
 The rendered plist holds an API key and absolute paths, so `launchd/*.plist` is
 gitignored — only the template is tracked.
+
+**launchd output.** Each template sets `StandardOutPath` and
+`StandardErrorPath` to `logs/launchd.<job>.out.log` and `.err.log`
+(`capture`, `maintenance`, `calendar`, `mila`). They catch what happens before
+`logs/run.log` opens (an import error, a missing binary). The daemon rotates
+them like `run.log` (20 MB, 5 backups, owner-only) each time it starts a run.
+A plist you rendered before this change still points at `/dev/null`: render it
+again from the template (keep your API key), or set the two keys by hand, then
+`./run.sh`. `launchd` does not create `logs/`; without it the job cannot start.
 
 ### Laptop sleep and lid close
 

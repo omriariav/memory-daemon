@@ -26,10 +26,10 @@
     <false/>
 
     <key>StandardOutPath</key>
-    <string>/dev/null</string>
+    <string>__REPO_DIR__/logs/launchd.maintenance.out.log</string>
 
     <key>StandardErrorPath</key>
-    <string>/dev/null</string>
+    <string>__REPO_DIR__/logs/launchd.maintenance.err.log</string>
 
     <key>EnvironmentVariables</key>
     <dict>

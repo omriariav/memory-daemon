@@ -33,11 +33,15 @@
     <key>RunAtLoad</key>
     <false/>
 
+    <!-- Output from before run.log opens (a crash on import, a missing
+         binary) lands here instead of being lost. launchd does not create the
+         folder: run.sh and the README create logs/. The daemon rotates
+         logs/launchd.*.log. -->
     <key>StandardOutPath</key>
-    <string>/dev/null</string>
+    <string>__REPO_DIR__/logs/launchd.capture.out.log</string>
 
     <key>StandardErrorPath</key>
-    <string>/dev/null</string>
+    <string>__REPO_DIR__/logs/launchd.capture.err.log</string>
 
     <!-- launchd does not inherit a login shell's PATH, so Node (used by the
          memory sink), gws, yoetz and the optional ada mentions helper must be

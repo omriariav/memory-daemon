@@ -25,6 +25,10 @@ if [[ ! -f "$REPO_DIR/daemon.py" ]]; then
   exit 1
 fi
 
+# The plists send launchd's stdout/stderr to logs/launchd.*.log, and launchd
+# does not create the folder.
+mkdir -p -m 700 "$REPO_DIR/logs"
+
 echo "Validating memory-daemon configuration..."
 "$PYTHON" "$REPO_DIR/daemon.py" validate
 
