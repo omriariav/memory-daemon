@@ -51,6 +51,10 @@ MEMORY_TYPES = {
     "event", "decision", "todo", "pending-decision", "1on1", "hiring",
     "incident", "achievement", "feedback", "meeting", "note", "summary",
 }
+# What a routine may be configured to capture as. "summary" is a digest the
+# store files apart, never a capture; a model that answers it is coerced to
+# "note" in capture() (see #69), so MEMORY_TYPES still lists it.
+CAPTURE_TYPES = MEMORY_TYPES - {"summary"}
 AUTO_TAG = "auto-captured"
 # The CLI never rewrites these in place (it refuses and asks for a linked
 # outcome entry), so the hand-logged guard leaves them on the regular path.
@@ -93,7 +97,7 @@ other text, with exactly these keys:
             If the note contains the standalone line
             "{no_owner_action_marker}", set this false.
   "type": one of: event, decision, todo, pending-decision, 1on1, hiring,
-          incident, achievement, feedback, meeting, note, summary
+          incident, achievement, feedback, meeting, note
           (use "meeting" only for an actual meeting record; an email report or
           channel discussion is a "note", "decision", or "event"; use "todo"
           or "pending-decision" only when owner_attention is true)
@@ -396,7 +400,7 @@ def validate(routine):
         "extract_model", "owner_todos", "person_briefs",
         "person_resolver", "person_resolver_timeout", "internal_domains",
         "person_alias_lookup", "work_week", "due_dates",
-        "max_error_attempts",
+        "max_error_attempts", "extraction_may_veto",
     }
     if unknown:
         problems.append(
@@ -406,10 +410,11 @@ def validate(routine):
     if not store or not str(store).startswith("/"):
         problems.append(f"{rid}: memory.store must be an absolute path to the store instance")
     etype = cfg.get("type", "note")
-    if etype not in MEMORY_TYPES:
+    if etype not in CAPTURE_TYPES:
         problems.append(
-            f"{rid}: memory.type {etype!r} is not a known entry type "
-            f"({', '.join(sorted(MEMORY_TYPES))})"
+            f"{rid}: memory.type {etype!r} is not a known capture type "
+            f"({', '.join(sorted(CAPTURE_TYPES))}); summaries are digests, "
+            "not captures"
         )
     tags = cfg.get("tags")
     if tags is not None and not isinstance(tags, list):
@@ -425,6 +430,12 @@ def validate(routine):
         problems.append(f"{rid}: memory.person_alias_lookup must be true or false")
     if "due_dates" in cfg and not isinstance(cfg["due_dates"], bool):
         problems.append(f"{rid}: memory.due_dates must be true or false")
+    if "extraction_may_veto" in cfg and not isinstance(
+        cfg["extraction_may_veto"], bool
+    ):
+        problems.append(
+            f"{rid}: memory.extraction_may_veto must be true or false"
+        )
     attempts = cfg.get("max_error_attempts")
     if "max_error_attempts" in cfg and (
         not isinstance(attempts, int) or isinstance(attempts, bool)
@@ -440,7 +451,7 @@ def validate(routine):
     problems.extend(owner_todos.validate(cfg, rid))
     problems.extend(person_resolver.validate(cfg, rid))
     from . import person_briefs  # late import: person_briefs imports this module
-    problems.extend(person_briefs.validate(cfg, rid, MEMORY_TYPES))
+    problems.extend(person_briefs.validate(cfg, rid, CAPTURE_TYPES))
     confirmed = cfg.get("operator_confirmed_source_ids")
     if confirmed is not None and (
         not isinstance(confirmed, list)
@@ -1844,12 +1855,23 @@ def _saved_title_fallback(item, summary):
     The summary's first sentence when it is a real one; else a neutral title
     from the source kind and date; else "Saved item".
     """
-    candidate = _summary_title(summary)
-    if candidate != "untitled" and not says_not_worth_keeping(candidate):
-        return candidate
     meta = item.get("frontmatter") or {}
-    day = str(item.get("date") or "").strip()[:10]
     base = "Saved Slack message" if meta.get("slack_channel") else "Saved item"
+    return _summary_or_neutral_title(
+        item, summary, base, says_not_worth_keeping
+    )
+
+
+def _summary_or_neutral_title(item, summary, base, is_verdict):
+    """The summary's first sentence unless it is empty or a verdict.
+
+    Otherwise `base` plus the item date (or `base` alone). Never raw message
+    text.
+    """
+    candidate = _summary_title(summary)
+    if candidate != "untitled" and not is_verdict(candidate):
+        return candidate
+    day = str(item.get("date") or "").strip()[:10]
     return f"{base} {day}" if day else base
 
 
@@ -2268,6 +2290,35 @@ def capture(routine, item, summary, dry_run=False):
             "saved request overrode extraction veto"
         )
         entry["worthy"] = True
+    if (
+        not entry.get("worthy", True)
+        and cfg.get("extraction_may_veto", True) is False
+        and not active_chat_followup
+    ):
+        # The summary step kept the item (a "NOT MEMORY-WORTHY" summary has
+        # already returned above), and the routine says its instruction
+        # decides: the extraction still supplies title, type, people and tags.
+        log(
+            f"routine={rid} memory source_id={source_id}: "
+            "extraction veto ignored (memory.extraction_may_veto is false)"
+        )
+        entry["worthy"] = True
+        # A vetoing answer words its body (and often its title) as the
+        # verdict; the summary step decided to keep the item, so it is the
+        # body.
+        entry["body"] = summary
+        title = entry.get("title")
+        if (
+            not isinstance(title, str)
+            or not title.strip()
+            or body_says_not_worth_keeping(title)
+        ):
+            kind = str(item.get("source_kind") or "").strip()
+            entry["title"] = _summary_or_neutral_title(
+                item, summary,
+                f"{kind.capitalize()} item" if kind else "Captured item",
+                body_says_not_worth_keeping,
+            )
     if not entry.get("worthy", True) and not active_chat_followup:
         log(
             f"routine={rid} memory source_id={source_id}: "
@@ -2282,6 +2333,13 @@ def capture(routine, item, summary, dry_run=False):
 
     # --- validate everything the model returned -----------------------------
     etype = entry.get("type") if entry.get("type") in MEMORY_TYPES else cfg.get("type", "note")
+    if etype == "summary":
+        # Summaries are digests the store keeps in summaries/, never captures.
+        # An update that turned an existing note into one would relocate its
+        # file and orphan the original (#69), so a capture is a note.
+        log(f"routine={rid} memory: type summary is not a capture type; "
+            "using note")
+        etype = "note"
     has_no_owner_marker = _has_no_owner_action_marker(summary)
     # A save reaction is the owner affirming attention themselves.
     owner_attention_denied = has_no_owner_marker or (

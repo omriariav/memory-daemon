@@ -25,6 +25,10 @@ if [[ ! -f "$REPO_DIR/daemon.py" ]]; then
   exit 1
 fi
 
+# The plists send launchd's stderr to logs/launchd.*.err.log, and launchd
+# cannot start a job without the folder (it also ships as logs/.gitkeep).
+mkdir -p -m 700 "$REPO_DIR/logs"
+
 echo "Validating memory-daemon configuration..."
 "$PYTHON" "$REPO_DIR/daemon.py" validate
 

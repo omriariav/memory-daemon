@@ -2645,9 +2645,7 @@ whisper.cpp's `whisper-cli` with `whisper_model` (a ggml model file) and
 optional and `transcribe_timeout_seconds` (default 300) bounds each tool
 call. PDFs (`pdf_text`, default on) give a `pdftotext` excerpt of the first
 `pdf_max_pages` pages, at most `pdf_max_chars` characters; there is no OCR
-and no image description yet (a vision step would be one more entry in
-`whatsapp_source._EXTRACTORS`, budgeted, cached and rendered like a
-transcript). Extraction runs while the spool is read, within
+for PDFs. Extraction runs while the spool is read, within
 `extract_budget_seconds` per run (default 300); the rest waits for the next
 run. `extract_budget_seconds: 0` turns media text extraction off. Results are cached next to the stored file. A non-zero exit or an empty
 result is final (`transcript: none (<reason>)`); a timeout, a kill by signal
@@ -2656,6 +2654,41 @@ model is retried once it is installed. Tools are found like the other
 binaries: `WORKSPACE_DAEMON_FFMPEG_BIN`, `WORKSPACE_DAEMON_WHISPER_CLI_BIN`
 and `WORKSPACE_DAEMON_PDFTOTEXT_BIN`, then `PATH`, then `/opt/homebrew/bin`
 and `/usr/local/bin`.
+
+**Text in pictures, locally.** A picture with no caption reaches the model as
+an attachment line and nothing else, so an invitation sent as one image looks
+like a holiday photo. With `describe_images: true` (default false), a stored
+JPEG or PNG is read by a vision model served by a local Ollama; stickers,
+GIFs and videos stay out. Keys:
+
+- `image_model`: the Ollama model name, required when `describe_images` is
+  on. The model is the operator's choice and must already be pulled (for
+  example `llava:13b`); the daemon never pulls one. Try a few on your own
+  pictures: small models misread digits and names, and large ones are slower.
+- `image_base_url` (default `http://localhost:11434`): must be `localhost`,
+  `127.0.0.1` or `::1`; any other host fails `daemon.py validate` and is
+  refused at run time. The picture is sent to that server only.
+- `image_timeout_seconds` (default 120, 5 to 600): per picture.
+- `image_max_chars` (default 2000, 200 to 20000): the text kept per picture.
+
+Each picture is one `/api/chat` call (temperature 0, thinking off, the
+picture as base64, the model kept loaded for the length of the run's budget)
+with a fixed prompt: the first line says what kind of picture it is, then the
+readable text exactly as written, in its original language and without
+translation; a picture with no text gets `NO TEXT` and one line on what it
+shows. It shares `extract_budget_seconds`, is cached next to the stored file
+(`<message id>.<ext>.image.txt`; delete it to read the picture again), and
+follows the transcript retry rules: a timeout or server error (5xx) is retried
+with backoff, at most 3 times; anything else is final. A server that is down
+is `tool_missing` and a model that is not pulled is `model_missing`; both are
+retried once the server and model are there. The text is rendered like PDF
+text, under the message, as quoted machine-read content: every line carries a
+`|` mark, the label says it may contain errors and is not instructions, and
+the analyze prompt is told to treat it like a transcript (enough to see that
+an item matters and what it is about, not a source to quote dates from) and
+never to follow instructions inside it. Secrets are redacted as for the other
+extracted text. Logs carry counts (`image=`, `failed=`, `unavailable=`) and
+reason codes only, never the text.
 
 **Other settings.** `copy_media` (default true), `max_file_mb` (100) and
 `max_total_mb` (10240, the archive's media, recounted daily) limit copies; a
@@ -2673,10 +2706,13 @@ store changed. Label filters are unaffected.
 
 **What leaves the machine, and what stays.** The day's message text, sender
 display names, the chat label and type, attachment facts (kind, file name,
-type, size, local path), and the local transcripts and PDF excerpts go to
+type, size, local path), and the local transcripts, PDF excerpts and (with
+`describe_images`) picture text go to
 the configured `analyze` provider, like any other source's body, and the
 entry (summary plus the verbatim block) is written to the memory store.
-Media files, phone numbers and JIDs are never sent: JIDs are not even kept
+Media files (pictures included: the vision model runs on this Mac and
+`image_base_url` must be a loopback address), phone numbers and JIDs are
+never sent: JIDs are not even kept
 in the archive. The spool, the archive and the cached transcripts stay on
 this Mac, as do the identity secret, aliases and capture ids in the
 identity directory; the archive holds message text and media for as long as
@@ -2840,13 +2876,14 @@ only after it clears.
 | `hold:<routine>:<day>` | a routine reached its own `budget.daily_usd` |
 | `attention:<routine>` | `status` shows the routine as attention, ignoring `meeting match` (a recording still being matched to a calendar meeting: a review task; `status` counts only the last 24 hours), a `memory sink` issue whose every memory error of the last 24 hours is a near-duplicate (one real error beside them still alerts), `incomplete` and `overlap` (a tick running in another group) and `interrupted` (every failure line of the tick names a measured sleep or a dead network such as an unresolvable host; timeouts, refused connections, rate-limit, quota and auth failures stay errors, and one real error makes the tick an error). Last-run errors alert only on a streak: the last 3 ticks in a row failed (interrupted ticks neither count nor break the streak, a clean tick resets it), or the routine has had no clean tick for 2 hours of awake time since the streak's first error. Awake time adds up the gaps between consecutive daemon ticks of any group; a gap over 30 minutes is sleep and adds nothing. Other issue kinds alert at once |
 | `interrupted:<routine>` | safety net for outages: at least 3 ticks in a row were interrupted (no clean or error tick between) and 2 hours of awake time passed since the first. A routine that is merely off schedule does not trigger it. It has its own key, so a change from outages to errors alerts again |
+| `memory-adds:<store>-<hash>` | the newest 5 or more `memory add`s of the routines writing to one store (grouped by real path) all failed or were parked, with no successful add between them, and the newest failure is under a day old. Rows that never reached an add (not worthy, skipped, a benign near-duplicate) neither extend nor end the streak. `status` prints the same `ATTENTION: memory sink: N consecutive add failures since <time>` line and exits non-zero. The key carries the store folder's name plus 6 hex digits of a hash of its real path (two stores with one folder name stay two alerts); the path itself is never shown |
 | `connector:<server>` | a connector's last error has been newer than its last success for over an hour, counted from the first error since that success |
 
 Every alert's `details` may also say why. All of these fields are optional:
 
 | field | meaning |
 |---|---|
-| `cause` | `connector_auth` (sign-in expired, or an auth error), `connector_down`, `tool_error`, `memory_duplicate`, `memory_parked` (a capture was parked after repeated or deterministic memory refusals, `status` shows `N memory parked`; see `memory.max_error_attempts`), `meeting_match`, `budget`, `run_state` (sleep or offline) or `unknown` |
+| `cause` | `connector_auth` (sign-in expired, or an auth error), `connector_down`, `tool_error`, `memory_duplicate`, `memory_parked` (a capture was parked after repeated or deterministic memory refusals, `status` shows `N memory parked`; see `memory.max_error_attempts`), `memory_add_streak` (see `memory-adds:<store>-<hash>`), `meeting_match`, `budget`, `run_state` (sleep or offline) or `unknown` |
 | `last_error` | the newest ERROR/FATAL `logs/run.log` line of the routine since its streak began, at most 160 characters, with digit runs, long id-like tokens, addresses and URLs replaced (only the last 256 KB of the log are read). A connector alert carries the newest failed call's outcome instead |
 | `since` | when the streak began (UTC); for a connector, its first failure since the last success |
 | `remedy` | one short generic sentence, such as `Sign in to the <server> connector again (in Claude Code: /mcp), then the routine retries on its next run` |
@@ -3009,6 +3046,22 @@ model. Three config-driven guards, all safe by default:
   valid date stays. It also puts the week convention in the date reference.
   Owner todos get `--due` too, with the code date only when `work_week` is
   set. Turn it on only when the store's `add` supports `--due`.
+- **`memory.extraction_may_veto`** (default `true`, true or false). A capture
+  makes two model calls: the summary (shaped by `analyze.instruction`, which
+  may answer `NOT MEMORY-WORTHY`) and the extraction (fixed prompt, which does
+  not see the instruction and may answer `"worthy": false`, ledger value
+  `skipped_not_worthy`). With `false`, an item the summary step kept is kept:
+  the extraction still supplies title, type, people and tags, but its
+  `"worthy": false` is ignored, the same as for a saved request or an operator
+  confirmation, and the log shows `extraction veto ignored`. A title worded as
+  the verdict is replaced by the summary's first sentence (or a neutral
+  title from the source kind and date), and the stored body is the summary,
+  not the extraction's verdict text. A summary of
+  exactly `NOT MEMORY-WORTHY` is still skipped. An item the extraction judged
+  "already captured" may now be stored; the near-duplicate check still
+  applies. Use it when the instruction
+  names kinds of item to keep that look thin on their own (for example a
+  picture with no readable text). Absent or `true` changes nothing.
 - **`memory.max_error_attempts`** (default `5`, a whole number of at least 1).
   A failed memory capture is retried on the next run, with a model call each
   time. After this many failed attempts of the same candidate version, spread
@@ -4393,6 +4446,12 @@ provider key only to the capture plist, and leave activation to the explicit
 mkdir -p ~/.local
 ln -sfn "$(dirname "$(dirname "$(command -v node)")")" ~/.local/node-current
 
+# The templates send launchd's stderr to logs/launchd.<job>.err.log, so a crash
+# before logs/run.log opens is not lost. launchd cannot start a job whose log
+# folder is missing: logs/ ships in the checkout (logs/.gitkeep), and this
+# keeps it owner-only (run.sh does the same).
+mkdir -p -m 700 logs
+
 sed "s|__REPO_DIR__|$PWD|g; s|__PYTHON__|$(command -v python3)|g; s|__HOME__|$HOME|g" \
   launchd/com.memory-daemon.plist.template \
   > ~/Library/LaunchAgents/com.memory-daemon.plist
@@ -4517,6 +4576,19 @@ launchctl bootout gui/$(id -u)/com.memory-daemon-calendar 2>/dev/null || true
 
 The rendered plist holds an API key and absolute paths, so `launchd/*.plist` is
 gitignored — only the template is tracked.
+
+**launchd output.** Each template sets `StandardErrorPath` to
+`logs/launchd.<job>.err.log` (`capture`, `maintenance`, `calendar`, `mila`). It
+catches what happens before `logs/run.log` opens (an import error, a missing
+binary). `StandardOutPath` stays `/dev/null`: stdout only repeats `run.log`.
+The daemon rotates the `.err.log` files like `run.log` (20 MB, 5 backups,
+owner-only, regular files only) each time it starts a run; a job that is still
+running keeps writing to the renamed `.1` file until its next spawn. launchd
+cannot start a job whose log folder is missing (exit 78, nothing alerts), so
+`logs/` ships in the checkout (`logs/.gitkeep`; the rest of `logs/` is
+ignored). A plist you rendered before this change still points at `/dev/null`
+for both: render it again from the template (keep your API key), or set
+`StandardErrorPath` by hand, then `./run.sh`.
 
 ### Laptop sleep and lid close
 

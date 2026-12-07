@@ -1,6 +1,8 @@
 # Runtime state and logs
 state/
-logs/
+# logs/ itself ships (launchd cannot start a job whose log folder is missing).
+logs/*
+!logs/.gitkeep
 
 # Routines are personal config: queries, addresses, vault paths.
 # Only the documented template and examples ship with the repo.

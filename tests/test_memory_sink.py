@@ -257,6 +257,23 @@ class ValidateTest(unittest.TestCase):
         probs = memory_sink.validate({"id": "r", "memory": {"store": "/s", "type": "diary"}})
         self.assertTrue(any("diary" in p for p in probs))
 
+    def test_summary_type_rejected_for_captures_and_person_briefs(self):
+        probs = memory_sink.validate(
+            {"id": "r", "memory": {"store": "/s", "type": "summary"}})
+        self.assertTrue(any("memory.type" in p and "summary" in p
+                            for p in probs), probs)
+        probs = memory_sink.validate({"id": "r", "memory": {
+            "store": "/s", "type": "note",
+            "owner_todos": {"owner_slug": "me-example"},
+            "person_briefs": {"type": "summary", "sources": ["mila"]}}})
+        self.assertTrue(any("person_briefs.type" in p for p in probs), probs)
+        self.assertFalse(any("summary" in t for t in
+                             memory_sink.CAPTURE_TYPES))
+
+    def test_extraction_prompt_does_not_offer_summary(self):
+        self.assertNotIn("summary", memory_sink.EXTRACT_PROMPT.split(
+            '"type": one of:')[1].split('"title"')[0])
+
     def test_valid_block_passes(self):
         self.assertEqual(
             memory_sink.validate({"id": "r", "memory": {"store": "/s", "type": "note",
@@ -297,6 +314,21 @@ class ValidateTest(unittest.TestCase):
             }),
             [],
         )
+
+    def test_extraction_may_veto_must_be_a_bool(self):
+        for invalid in ("false", 0, 1, None, []):
+            with self.subTest(value=invalid):
+                probs = memory_sink.validate({
+                    "id": "r",
+                    "memory": {"store": "/s", "extraction_may_veto": invalid},
+                })
+                self.assertTrue(
+                    any("extraction_may_veto" in p for p in probs), probs)
+        for valid in (True, False):
+            self.assertEqual(memory_sink.validate({
+                "id": "r",
+                "memory": {"store": "/s", "extraction_may_veto": valid},
+            }), [])
 
     def test_no_memory_block_is_fine(self):
         self.assertEqual(memory_sink.validate({"id": "r"}), [])
@@ -449,6 +481,31 @@ class CaptureValidationTest(unittest.TestCase):
         self.assertIn("people-unmapped", tags)
         self.assertIn(memory_sink.AUTO_TAG, tags)
         self.assertEqual(out["memory"], "created")
+
+    def test_summary_is_never_sent_as_a_capture_type(self):
+        # A summary lives in summaries/, so an update that turned a note into
+        # one relocated its file and orphaned the original (#69).
+        out, calls = self._run_capture(
+            {"worthy": True, "type": "summary", "title": "T",
+             "people": [], "tags": ["x"], "body": "b"})
+        self.assertEqual(
+            calls["args"][calls["args"].index("--type") + 1], "note")
+        self.assertEqual(out["memory"], "created")
+
+    def test_configured_summary_type_is_also_a_note(self):
+        # Extraction off: the routine's memory.type is the capture type.
+        self.routine["memory"]["type"] = "summary"
+        out, calls = self._run_capture()
+        self.assertEqual(
+            calls["args"][calls["args"].index("--type") + 1], "note")
+
+    def test_other_extracted_types_are_unchanged(self):
+        for kind in ("decision", "note", "meeting", "event"):
+            out, calls = self._run_capture(
+                {"worthy": True, "type": kind, "title": "T",
+                 "people": [], "tags": ["x"], "body": "b"})
+            self.assertEqual(
+                calls["args"][calls["args"].index("--type") + 1], kind)
 
     def test_follows_restricted_to_offered_related_entries(self):
         self.item["frontmatter"]["related_memory_entries"] = [
@@ -1140,6 +1197,158 @@ class CaptureValidationTest(unittest.TestCase):
             "title": "t", "people": [], "tags": [], "body": "b",
         })
         self.assertEqual(outcome, {"memory": "skipped_not_worthy"})
+
+    VETO = {
+        "worthy": False, "owner_attention": False, "type": "decision",
+        "title": "Venue booked", "people": ["jane-doe"], "tags": ["venue"],
+        "body": "b",
+    }
+
+    def test_may_veto_false_ignores_an_extraction_veto(self):
+        self.routine["memory"]["extraction_may_veto"] = False
+        outcome, calls = self._run_capture(dict(self.VETO))
+        self.assertEqual(outcome["memory"], "created")
+        args = calls["args"]
+        self.assertEqual(args[args.index("--type") + 1], "decision")
+        self.assertEqual(args[args.index("--title") + 1], "Venue booked")
+        self.assertEqual(args[args.index("--people") + 1], "jane-doe")
+        self.assertIn("venue", self.tags(calls))
+
+    def _capture_logged(self, extraction, summary):
+        """Run capture with the log lines collected: (outcome, stdin, lines)."""
+        lines, seen = [], {}
+
+        def fake_cli(store, args, stdin_text=None, timeout=120):
+            seen["stdin"] = stdin_text
+            return FakeResult("✓ created 2026-07-27-t\n")
+
+        self.routine["memory"]["extract"] = True
+        with mock.patch.object(memory_sink, "_extract",
+                               return_value=dict(extraction)), \
+                mock.patch.object(memory_sink, "_cli", side_effect=fake_cli), \
+                mock.patch.object(
+                    memory_sink, "_authenticated_identity",
+                    return_value={"email": None, "person": None,
+                                  "safe": False}), \
+                mock.patch.object(memory_sink.subprocess, "run",
+                                  return_value=FakeResult()), \
+                mock.patch.object(memory_sink, "log", side_effect=lines.append):
+            outcome = memory_sink.capture(self.routine, self.item, summary)
+        return outcome, seen["stdin"], lines
+
+    def test_may_veto_false_logs_the_ignored_veto_without_content(self):
+        self.routine["memory"]["extraction_may_veto"] = False
+        _, _, lines = self._capture_logged(self.VETO, "secret summary text")
+        veto = [l for l in lines if "extraction veto ignored" in l]
+        self.assertEqual(len(veto), 1)
+        self.assertNotIn("secret summary text", veto[0])
+        self.assertNotIn("Venue booked", veto[0])
+
+    def test_may_veto_false_stores_the_summary_not_a_verdict_body(self):
+        self.routine["memory"]["extraction_may_veto"] = False
+        veto = dict(
+            self.VETO,
+            body="No durable content: a picture with no readable text.")
+        outcome, calls = self._run_capture(
+            veto, summary="Picture sent in the chat; its content is not "
+            "visible. It may be an invitation.")
+        self.assertEqual(outcome["memory"], "created")
+        self.assertEqual(
+            calls["stdin"],
+            "Picture sent in the chat; its content is not visible. It may "
+            "be an invitation.")
+
+    def test_may_veto_false_replaces_a_verdict_title(self):
+        self.routine["memory"]["extraction_may_veto"] = False
+        for title in ("Nothing durable here",
+                      "No durable information in this chat-day",
+                      "  "):
+            with self.subTest(title=title):
+                veto = dict(self.VETO, title=title)
+                outcome, calls = self._run_capture(
+                    veto, summary="Invitation to a family event on Friday.")
+                self.assertEqual(outcome["memory"], "created")
+                self.assertEqual(
+                    calls["args"][calls["args"].index("--title") + 1],
+                    "Invitation to a family event on Friday.")
+
+    def test_may_veto_false_keeps_a_real_extraction_title(self):
+        self.routine["memory"]["extraction_may_veto"] = False
+        _, calls = self._run_capture(
+            dict(self.VETO), summary="Some other first sentence.")
+        self.assertEqual(
+            calls["args"][calls["args"].index("--title") + 1], "Venue booked")
+
+    def test_may_veto_false_neutral_title_when_summary_gives_none(self):
+        self.routine["memory"]["extraction_may_veto"] = False
+        self.item["source_kind"] = "whatsapp"
+        for summary in ("No durable content.", "   \n"):
+            with self.subTest(summary=summary):
+                _, calls = self._run_capture(
+                    dict(self.VETO, title="Nothing durable"),
+                    summary=summary)
+                self.assertEqual(
+                    calls["args"][calls["args"].index("--title") + 1],
+                    "Whatsapp item 2026-07-27")
+
+    def test_may_veto_false_defers_to_a_saved_request(self):
+        self.routine["memory"]["extraction_may_veto"] = False
+        self.saved()
+        outcome, stdin, lines = self._capture_logged(
+            self.VETO, "Summary of the thread.")
+        self.assertEqual(outcome["memory"], "created")
+        self.assertEqual(stdin, "b")
+        self.assertEqual(
+            len([l for l in lines if "saved request overrode" in l]), 1)
+        self.assertEqual(
+            [l for l in lines if "extraction veto ignored" in l], [])
+
+    def test_may_veto_false_defers_to_an_operator_confirmation(self):
+        self.routine["memory"]["extraction_may_veto"] = False
+        self.routine["memory"]["operator_confirmed_source_ids"] = [
+            "slack:C1:1.0"
+        ]
+        outcome, stdin, lines = self._capture_logged(
+            self.VETO, "Summary of the thread.")
+        self.assertEqual(outcome["memory"], "created")
+        self.assertEqual(stdin, "b")
+        self.assertEqual(
+            len([l for l in lines if "operator confirmation overrode" in l]),
+            1)
+        self.assertEqual(
+            [l for l in lines if "extraction veto ignored" in l], [])
+
+    def test_may_veto_true_or_absent_still_honours_the_veto(self):
+        for cfg in ({}, {"extraction_may_veto": True}):
+            with self.subTest(cfg=cfg):
+                self.routine["memory"].pop("extraction_may_veto", None)
+                self.routine["memory"].update(cfg)
+                outcome, _ = self._run_capture(dict(self.VETO))
+                self.assertEqual(outcome, {"memory": "skipped_not_worthy"})
+
+    def test_not_memory_worthy_summary_is_skipped_in_both_settings(self):
+        for setting in (False, True, None):
+            with self.subTest(setting=setting):
+                self.routine["memory"].pop("extraction_may_veto", None)
+                if setting is not None:
+                    self.routine["memory"]["extraction_may_veto"] = setting
+                outcome, _ = self._run_capture(
+                    dict(self.VETO, worthy=True),
+                    summary="NOT MEMORY-WORTHY")
+                self.assertEqual(outcome, {"memory": "skipped_not_worthy"})
+                self.extract.assert_not_called()
+
+    def test_may_veto_does_not_change_a_worthy_extraction(self):
+        worthy = dict(self.VETO, worthy=True)
+        results = []
+        for setting in (None, True, False):
+            self.routine["memory"].pop("extraction_may_veto", None)
+            if setting is not None:
+                self.routine["memory"]["extraction_may_veto"] = setting
+            results.append(self._run_capture(dict(worthy)))
+        self.assertTrue(all(r[0] == results[0][0] for r in results))
+        self.assertTrue(all(r[1]["args"] == results[0][1]["args"]
+                            for r in results))
 
     def test_saved_thread_overrides_a_not_worthy_source_analysis(self):
         self.saved()
