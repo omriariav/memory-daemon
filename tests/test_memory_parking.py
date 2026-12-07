@@ -539,6 +539,50 @@ class ChatDayRoutingTest(unittest.TestCase):
         self.assertEqual(self.entry(out["memory_entry_id"])["follows"],
                          ["2026-07-20-open-todo"])
 
+    def test_a_same_type_successor_of_an_open_todo_gets_a_new_outcome(self):
+        # A later version is a todo that supersedes the open todo and names
+        # it in `follows`. The store refuses to rewrite an open todo that is
+        # named, so the outcome is added as a new entry that follows it; the
+        # follows link must not be dropped as a self link.
+        todo = self.capture("a" * 16, "todo", "Pay invoice")["memory_entry_id"]
+        out = self.capture(
+            DIGEST, "todo", "Pay the corrected invoice",
+            related=[self.offered(todo, "todo")], follows=[todo])
+        self.assertEqual(out["memory"], "created")
+        self.assertEqual(out["memory_source_id"], f"{ROOT}:{DIGEST}")
+        self.assertEqual(self.entry(out["memory_entry_id"])["follows"], [todo])
+        self.assertEqual(self.entry(todo)["title"], "Pay invoice")
+        self.assertEqual(len(self.ids()), 2)
+
+    def test_a_same_type_slack_reply_of_an_open_todo_gets_a_new_outcome(self):
+        root = "slack:C1:1.0"
+        todo = self.capture("x", "todo", "Pay invoice", item_id=f"{root}@1.0",
+                            source_id=root)["memory_entry_id"]
+        out = self.capture(
+            "y", "todo", "Pay the corrected invoice", item_id=f"{root}@2.0",
+            source_id=root, related=[self.offered(todo, "todo")],
+            follows=[todo])
+        self.assertEqual(out["memory"], "created")
+        self.assertEqual(out["memory_source_id"], f"{root}:2.0")
+        self.assertEqual(self.entry(out["memory_entry_id"])["follows"], [todo])
+        self.assertEqual(self.entry(todo)["title"], "Pay invoice")
+
+    def test_the_offer_filter_keeps_an_open_outcome_offered(self):
+        # An outcome that is itself an open todo can be settled by a follows
+        # link, so it stays among the related entries.
+        todo, outcome = self.settle_with_outcome()
+        self.capture(LATER, "todo", "Chase receipt")
+        self.assertEqual(self.entry(outcome)["type"], "todo")
+        self.capture("c" * 16, "note", "Receipt received", related=[
+            self.offered(outcome, "todo")], follows=[outcome])
+        offered = self.extract.call_args[0][1]["frontmatter"][
+            "related_memory_entries"]
+        self.assertEqual([r["id"] for r in offered], [outcome])
+        self.assertEqual(len(self.ids()), 3)
+        self.assertEqual(
+            [e["id"] for e in self.store.entries()
+             if outcome in (e.get("follows") or [])] != [], True)
+
     def test_a_hand_logged_follower_gets_a_versioned_entry(self):
         self.store.seed("2026-07-20-open-todo", "todo", [ROOT],
                         date="2026-07-20")
@@ -813,23 +857,89 @@ class GmailOutcomeTest(unittest.TestCase):
         out = self.capture(THREAD, THREAD, "note", "Quote sent")
         self.assertEqual(out["memory_source_id"], f"gmail:{THREAD}:{THREAD}")
 
-    def test_a_follow_up_entry_is_never_the_outcome_to_refresh(self):
-        # The Chat follow-up entry (gmail:<thread>:followup-open) can follow
-        # the thread's todo; it must not take the thread's later captures.
+    def test_a_follow_up_entry_is_never_refreshed_or_followed(self):
+        # The owner's Chat follow-up reminder (gmail:<thread>:followup-open)
+        # follows the thread's todo. An ordinary capture neither refreshes it
+        # nor follows it: it follows the todo, and the reminder stays open.
         self.store.seed("2026-07-20-open-todo", "todo", [f"gmail:{THREAD}"],
                         date="2026-07-20")
         self.store.seed("2026-07-21-chat-followup", "todo",
                         [f"gmail:{THREAD}:followup-open"],
                         follows=["2026-07-20-open-todo"], date="2026-07-21")
+        reminder = self.entry("2026-07-21-chat-followup")["_path"].read_text()
         found = memory_sink._resolved_chat_day(
             self.tmp.name, f"gmail:{THREAD}")
-        self.assertEqual(found["leaf"], "2026-07-21-chat-followup")
+        self.assertIsNone(found["leaf"])
         self.assertIsNone(found["leaf_sid"])
+        self.assertEqual([row[2] for row in found["members"]],
+                         ["2026-07-20-open-todo"])
         out = self.capture(THREAD, MSG_2, "note", "Quote sent")
         self.assertEqual(out["memory"], "created")
         self.assertEqual(out["memory_source_id"], f"gmail:{THREAD}:{MSG_2}")
+        outcome = self.entry(out["memory_entry_id"])
+        self.assertEqual(outcome["follows"], ["2026-07-20-open-todo"])
+        # the next message refreshes that outcome, never the reminder
+        again = self.capture(THREAD, MSG_3, "note", "Quote signed")
+        self.assertEqual(again["memory"], "updated")
+        self.assertEqual(again["memory_entry_id"], out["memory_entry_id"])
+        self.assertEqual(self.entry("2026-07-21-chat-followup")["_path"]
+                         .read_text(), reminder)
+        followed = {t for e in self.store.entries()
+                    for t in e.get("follows") or []}
+        self.assertNotIn("2026-07-21-chat-followup", followed)
+
+    def test_an_outcome_that_became_an_open_todo_gets_a_new_outcome(self):
+        # M1 todo; M2 note = outcome O; M3 todo retypes O into an open todo;
+        # M4 note is routed to O's id, the store refuses (O is open), and the
+        # outcome re-add creates gmail:T:M4 following O.
+        msg_4 = "00000000000000a4"
+        todo = self.capture(THREAD, MSG_1, "todo", "Send the quote")
+        outcome = self.capture(THREAD, MSG_2, "note", "Quote sent")
+        oid = outcome["memory_entry_id"]
+        retyped = self.capture(THREAD, MSG_3, "todo", "Chase the signature")
+        self.assertEqual(retyped["memory_entry_id"], oid)
+        self.assertEqual(self.entry(oid)["type"], "todo")
+        out = self.capture(THREAD, msg_4, "note", "Signature received")
+        self.assertEqual(out["memory"], "created")
+        self.assertEqual(out["memory_source_id"], f"gmail:{THREAD}:{msg_4}")
+        self.assertEqual(out["memory_thread_source_id"], f"gmail:{THREAD}")
+        self.assertEqual(self.entry(out["memory_entry_id"])["follows"], [oid])
+        self.assertEqual(self.entry(oid)["follows"],
+                         [todo["memory_entry_id"]])
+        self.assertEqual(len(self.ids()), 3)
+
+    def test_the_outcome_goes_on_the_derived_id_too(self):
+        # A hand-logged note carries the thread id, so the daemon captures
+        # under gmail:<thread>:auto; its outcome is gmail:<thread>:auto:<msg>.
+        self.store.seed("2026-07-01-hand-note", "note", [f"gmail:{THREAD}"],
+                        date="2026-07-01", tags=["manual"])
+        todo = self.capture(THREAD, MSG_1, "todo", "Send the quote")
+        self.assertEqual(todo["memory_source_id"], f"gmail:{THREAD}:auto")
+        out = self.capture(THREAD, MSG_2, "note", "Quote sent")
+        self.assertEqual(out["memory"], "created")
+        self.assertEqual(out["memory_source_id"],
+                         f"gmail:{THREAD}:auto:{MSG_2}")
         self.assertEqual(self.entry(out["memory_entry_id"])["follows"],
-                         ["2026-07-21-chat-followup"])
+                         [todo["memory_entry_id"]])
+        again = self.capture(THREAD, MSG_3, "note", "Quote signed")
+        self.assertEqual(again["memory"], "updated")
+        self.assertEqual(again["memory_entry_id"], out["memory_entry_id"])
+
+    def test_a_same_type_successor_of_an_open_todo_gets_a_new_outcome(self):
+        # The model answers a todo that supersedes the thread's open todo and
+        # names it in follows: the follows link must survive (the store
+        # refuses to rewrite an open todo that is named, and the outcome is
+        # added as a new entry that follows it).
+        todo = self.capture(THREAD, MSG_1, "todo", "Send the quote")
+        tid = todo["memory_entry_id"]
+        out = self.capture(
+            THREAD, MSG_2, "todo", "Send the corrected quote",
+            related=[{"id": tid, "type": "todo", "date": DAY, "title": "t"}],
+            follows=[tid])
+        self.assertEqual(out["memory"], "created")
+        self.assertEqual(out["memory_source_id"], f"gmail:{THREAD}:{MSG_2}")
+        self.assertEqual(self.entry(out["memory_entry_id"])["follows"], [tid])
+        self.assertEqual(self.entry(tid)["title"], "Send the quote")
 
     def test_the_outcome_source_id_needs_a_thread_and_a_message_id(self):
         item = {"id": f"gmail:{THREAD}@{MSG_2}",
@@ -848,10 +958,19 @@ class GmailOutcomeTest(unittest.TestCase):
                     {"id": f"gmail:{THREAD}@{MSG_2.upper()}"}):
             self.assertIsNone(memory_sink._outcome_source_id(
                 bad, f"gmail:{THREAD}"))
-        # a derived or follow-up id is not a thread
-        for derived in (f"gmail:{THREAD}:auto", f"gmail:{THREAD}:{MSG_1}",
-                        f"gmail:{THREAD}:followup-open"):
-            self.assertIsNone(memory_sink._outcome_source_id(item, derived))
+        # an outcome id or the derived id is rebuilt on its base
+        for base, built in (
+                (f"gmail:{THREAD}:auto", f"gmail:{THREAD}:auto:{MSG_2}"),
+                (f"gmail:{THREAD}:{MSG_1}", f"gmail:{THREAD}:{MSG_2}"),
+                (f"gmail:{THREAD}:auto:{MSG_1}",
+                 f"gmail:{THREAD}:auto:{MSG_2}")):
+            self.assertEqual(memory_sink._outcome_source_id(item, base), built)
+        # the same message again has no further id to try; the follow-up id
+        # is not a thread's
+        for none in (f"gmail:{THREAD}:{MSG_2}",
+                     f"gmail:{THREAD}:auto:{MSG_2}",
+                     f"gmail:{THREAD}:followup-open", "gmail:"):
+            self.assertIsNone(memory_sink._outcome_source_id(item, none))
 
 
 class GmailOutcomeRunnerTest(unittest.TestCase):

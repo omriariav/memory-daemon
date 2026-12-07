@@ -2564,10 +2564,12 @@ The ledger row's `memory_thread_source_id` stays the chat-day id. If
 the store refuses the outcome add as well, the candidate is parked (see
 `memory.max_error_attempts`) instead of retrying forever.
 
-A refresh never links an entry to itself: the entry being refreshed is not
-offered to the extraction as a `follows` target, and whichever entry an add
-rewrites in place is dropped from `--follows` before the add (the store refuses
-a self link).
+A refresh never links an entry to itself: a plain-note outcome entry that the
+capture refreshes is not offered to the extraction as a `follows` target, and
+whichever entry an add rewrites in place is dropped from `--follows` before the
+add (the store refuses a self link). An open todo / pending decision is never
+dropped that way: a follows link to it makes the store refuse the in-place
+rewrite, and the outcome re-add then creates a new entry that follows it.
 
 Slack takes the same two steps for a reply (`slack:<root>:<reply ts>`, without
 `--id`): the re-add on the open-todo refusal, and the same chain walk once the
@@ -2578,15 +2580,28 @@ retry), so it never rewrites the resolved todo. A candidate that is the root
 message itself is not routed.
 
 Gmail threads take the WhatsApp path. A thread whose source id
-(`gmail:<thread id>`) anchors an open todo gets its outcome as a new entry that
-follows the todo, under `gmail:<thread id>:<message id>` (the id of the
-thread's newest message, `frontmatter.gmail_message_id`; 16 hex characters) and
-its own `--id` (`<date>-<title slug>-<message id>`). Later captures of the
-thread are routed down the chain to its leaf and refresh the entry carrying a
-`gmail:<thread id>:<message id>` id in place (a Chat follow-up entry,
-`gmail:<thread id>:followup-open`, is never that entry). A message with no usable
-id gets no outcome re-add, and the store's refusal is the named
-`open_todo_anchor` refusal.
+(`gmail:<thread id>`, or its derived `gmail:<thread id>:auto`) anchors an open
+todo gets its outcome as a new entry that follows the todo, under
+`gmail:<thread id>:<message id>` (`gmail:<thread id>:auto:<message id>` on the
+derived id) and its own `--id` (`<date>-<title slug>-<message id>`). The
+message id is the one the capture is built on
+(`frontmatter.gmail_message_id`, 16 hex characters): the newest message of the
+thread as the source read it, which on the connector source is the listed
+version message and not necessarily the newest by date, or the listed message
+when a source does not read the thread. Later captures of the thread are
+routed down the chain to its leaf and refresh the entry carrying a
+`gmail:<thread id>:<message id>` id in place; when that entry is itself an open
+todo (it was retyped) and the new capture is refused, the outcome is created
+under the new message's id (`gmail:<thread id>:<new message id>`) following it.
+A message with no usable id gets no outcome re-add, and the store's refusal is
+the named `open_todo_anchor` refusal.
+
+The owner's manual Chat follow-up todo (`gmail:<thread id>:followup-open`) is
+never touched by an ordinary capture: it is never the leaf to refresh or the
+entry a capture follows (a follows link would close it). It still counts as
+settling the todo it follows, so the next ordinary capture of the thread
+creates `gmail:<thread id>:<message id>` following the thread's newest other
+chain entry (the todo itself when there is none), and the follow-up stays open.
 
 **Quiet period.** The forwarder writes every few minutes; a chat-day is
 analyzed once nothing in it changed for `quiet_minutes` (default 60) and no
@@ -3078,6 +3093,18 @@ model. Three config-driven guards, all safe by default:
     excluded, a WhatsApp chat dropped by the filter, an MI reset just before
     `retry_hours`) stays visible as `retry pending` and clears only through a
     capture. Do not delete rows by hand.
+  - **Recovering a row `retry-parked` refuses.** An `open_todo_anchor` row of a
+    source with no outcome path (Drive, Google Chat, Zoom, a Slack id that is
+    not a plain id, ...) is parked at once: an open todo already holds that
+    source id. `gmail_mcp` is refused as well, because nothing offers a reset
+    row again: the ledger source kind is `gmail_mcp`, the replay of failed rows
+    covers only `gmail` sources, and its listing starts at a cursor that has
+    moved past the thread once the row is settled (a parked row counts as
+    done). To recover such a row, settle the open todo first (mark it done, or
+    log the outcome by hand as a new entry with `--follows <todo id>`), then
+    either wait for new activity on the item (a new version is a new candidate)
+    or re-log the capture by hand. Settling the todo does not make the source
+    offer the parked item again.
 - **Extraction retry and fallback.** A schema or JSON failure is retried once
   with `Your previous JSON failed: <error>. Return corrected JSON only.`
   appended. If both answers are invalid and the item is a borderline chat item
