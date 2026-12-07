@@ -391,6 +391,10 @@ class Collector:
 
         problems.extend(status.skip_streak_problems(
             self.base_dir, history, now))
+        problems.extend(
+            status.add_streak_text(streak)
+            for streak in status.memory_add_streaks(
+                self.base_dir, routines, now))
         latest = history.get("latest")
         last_tick = (
             f"{status._iso_age(latest['at'], now)} ("

@@ -19,6 +19,9 @@ TICK_STALE_INTERVALS = 2
 AWAKE_GAP_CAP_SECONDS = 30 * 60
 # Memory-sink failures older than this no longer count as an open issue.
 MEMORY_ERROR_WINDOW_SECONDS = 24 * 3600
+# Consecutive failed memory adds (no success between them) that make an
+# explicit store-health alert, see memory_add_streaks.
+ADD_FAILURE_STREAK = 5
 # A rejected calendar match counts as a review item for this long.
 MEETING_MATCH_WINDOW_SECONDS = 24 * 3600
 _LOG_LINE = re.compile(r"^(?P<at>\S+)\s+(?P<message>.*)$")
@@ -794,6 +797,11 @@ def render(base_dir, routines, label=DEFAULT_LAUNCHD_LABEL, now=None):
     lines.extend(bridge_text)
     skip_problems = skip_streak_problems(base_dir, history, now)
     lines.extend(f"ATTENTION: {problem}" for problem in skip_problems)
+    add_problems = [
+        add_streak_text(streak)
+        for streak in memory_add_streaks(base_dir, routines, now)
+    ]
+    lines.extend(f"ATTENTION: {problem}" for problem in add_problems)
     lines.extend([
         "",
         "Logs: logs/run.log (rotated, owner-only)",
@@ -828,7 +836,7 @@ def render(base_dir, routines, label=DEFAULT_LAUNCHD_LABEL, now=None):
     )
     return "\n".join(lines), (
         scheduler_healthy and routines_healthy and latest_healthy
-        and not bridge_problems and not skip_problems
+        and not bridge_problems and not skip_problems and not add_problems
     )
 
 
@@ -939,6 +947,80 @@ def bridge_lines(base_dir, now):
         )
     lines.extend(f"ATTENTION: {problem}" for problem in problems)
     return lines, problems
+
+
+def _memory_add_failed(entry):
+    """True for a ledger row whose memory add failed (or was parked)."""
+    if entry.get("memory") == "memory_error_parked":
+        return True
+    return (bool(entry.get("memory_error"))
+            and not entry.get("memory_retry_requested_at"))
+
+
+def _memory_add_ok(entry):
+    """True for a ledger row whose memory add went through."""
+    return (entry.get("memory") in ("created", "updated", "unchanged",
+                                    "verified")
+            and not entry.get("memory_error"))
+
+
+def memory_add_streaks(base_dir, routines, now, threshold=None):
+    """Stores whose newest memory adds all failed: one dict per store.
+
+    The ledger rows of the routines that write to one store are put in time
+    order; the streak is the run of failed adds after the newest successful
+    one. Rows that never reached an add (not worthy, skipped, a benign
+    near-duplicate) neither extend nor end it. A store is reported when its
+    streak has `threshold` (ADD_FAILURE_STREAK) failures and the newest one
+    is within MEMORY_ERROR_WINDOW_SECONDS, so an old, abandoned streak goes
+    quiet. Each dict has `store` (the folder's name, never its path),
+    `failures`, `since` (the first failure's stamp, ISO 8601) and `routines`.
+    An unreadable ledger reports nothing (routine_rows says why).
+    """
+    threshold = ADD_FAILURE_STREAK if threshold is None else threshold
+    stores = {}
+    for routine in routines:
+        cfg = routine.get("memory")
+        store = cfg.get("store") if isinstance(cfg, dict) else None
+        if store:
+            stores.setdefault(str(store), set()).add(routine.get("id"))
+    if not stores:
+        return []
+    try:
+        ledger = state.load(base_dir)
+    except Exception:  # noqa: BLE001 - routine_rows reports it
+        return []
+    found = []
+    for store, ids in sorted(stores.items()):
+        rows = sorted(
+            ((epoch, entry) for entry in ledger.values()
+             if entry.get("rule_id") in ids
+             and (epoch := _iso_epoch(entry.get("processed_at"))) is not None
+             and (_memory_add_failed(entry) or _memory_add_ok(entry))),
+            key=lambda row: row[0],
+        )
+        failures = []
+        for epoch, entry in rows:
+            if _memory_add_ok(entry):
+                failures = []
+            else:
+                failures.append((epoch, entry))
+        if (len(failures) >= threshold
+                and now - failures[-1][0] <= MEMORY_ERROR_WINDOW_SECONDS):
+            found.append({
+                "store": os.path.basename(store.rstrip("/")) or "store",
+                "failures": len(failures),
+                "since": failures[0][1].get("processed_at"),
+                "routines": sorted(
+                    {str(e.get("rule_id")) for _, e in failures}),
+            })
+    return found
+
+
+def add_streak_text(streak):
+    """One-line text for a memory_add_streaks dict."""
+    return (f"memory sink: {streak['failures']} consecutive add failures "
+            f"since {streak['since']}; no add has succeeded since")
 
 
 def skip_streak_problems(base_dir, history, now):

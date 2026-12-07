@@ -37,6 +37,11 @@ Conditions (`key` in the event's details):
   AWAKE_WINDOW_SECONDS of awake time passed since the first. A tick the budget held
   neither counts nor resets anything.
 - `interrupted:<routine>`: the safety net for outages (see `attention:`).
+- `memory-adds:<store>`: the newest ADD_FAILURE_STREAK (5) or more memory adds
+  of the routines that write to one store all failed (or were parked), with
+  no successful add between them, and the newest failure is under a day old
+  (see `status.memory_add_streaks`). `status` shows the same line and exits
+  non-zero. It is the store-wide view of what `attention:` shows per routine.
 - `connector:<server>`: an MCP connector's last error has been newer than
   its last success for more than CONNECTOR_GRACE_SECONDS (counted from the
   first error since that success).
@@ -109,7 +114,8 @@ LOG_TAIL_BYTES = 256 * 1024
 LAST_ERROR_CHARS = 160
 MAX_REMEDY_CHARS = 300
 CAUSES = ("connector_auth", "connector_down", "tool_error", "memory_duplicate",
-          "memory_parked", "meeting_match", "budget", "run_state", "unknown")
+          "memory_parked", "memory_add_streak", "meeting_match", "budget",
+          "run_state", "unknown")
 # Generic advice; `{server}` is the connector name taken from the data.
 REMEDIES = {
     "connector_auth": ("Sign in to the {server} connector again (in Claude "
@@ -125,6 +131,10 @@ REMEDIES = {
     "memory_parked": ("A capture was parked after the memory store kept "
                       "refusing it; it is not retried. Log it by hand or "
                       "fix the cause, then run `daemon.py retry-parked`"),
+    "memory_add_streak": ("Every recent `memory add` failed and none has "
+                          "succeeded since; the store is refusing or "
+                          "unreachable. Run the store CLI by hand and read "
+                          "logs/run.log"),
     "meeting_match": ("A recording matched no calendar meeting; review it, "
                       "nothing to fix in the daemon"),
     "budget": ("Raise the daily cap in state/budget.yaml (or the routine's "
@@ -600,6 +610,13 @@ def health_conditions(base_dir, routines, entries, now):
                 else f"{rid} needs attention: {text}",
                 {"routine": rid, "issues": issues, **details},
             )
+    for streak in status.memory_add_streaks(base_dir, routines, now):
+        found[f"memory-adds:{streak['store']}"] = (
+            status.add_streak_text(streak),
+            {"routines": streak["routines"], "since": streak["since"],
+             "failures": streak["failures"], "cause": "memory_add_streak",
+             "remedy": remedy_for("memory_add_streak")},
+        )
     if isinstance(entries, claude_bridge.BridgeError):
         return found  # reported by budget_conditions as usage-unreadable
     # connector_times keeps first_error only while no ok has followed it.
