@@ -400,7 +400,7 @@ def validate(routine):
         "extract_model", "owner_todos", "person_briefs",
         "person_resolver", "person_resolver_timeout", "internal_domains",
         "person_alias_lookup", "work_week", "due_dates",
-        "max_error_attempts",
+        "max_error_attempts", "extraction_may_veto",
     }
     if unknown:
         problems.append(
@@ -430,6 +430,12 @@ def validate(routine):
         problems.append(f"{rid}: memory.person_alias_lookup must be true or false")
     if "due_dates" in cfg and not isinstance(cfg["due_dates"], bool):
         problems.append(f"{rid}: memory.due_dates must be true or false")
+    if "extraction_may_veto" in cfg and not isinstance(
+        cfg["extraction_may_veto"], bool
+    ):
+        problems.append(
+            f"{rid}: memory.extraction_may_veto must be true or false"
+        )
     attempts = cfg.get("max_error_attempts")
     if "max_error_attempts" in cfg and (
         not isinstance(attempts, int) or isinstance(attempts, bool)
@@ -1781,12 +1787,23 @@ def _saved_title_fallback(item, summary):
     The summary's first sentence when it is a real one; else a neutral title
     from the source kind and date; else "Saved item".
     """
-    candidate = _summary_title(summary)
-    if candidate != "untitled" and not says_not_worth_keeping(candidate):
-        return candidate
     meta = item.get("frontmatter") or {}
-    day = str(item.get("date") or "").strip()[:10]
     base = "Saved Slack message" if meta.get("slack_channel") else "Saved item"
+    return _summary_or_neutral_title(
+        item, summary, base, says_not_worth_keeping
+    )
+
+
+def _summary_or_neutral_title(item, summary, base, is_verdict):
+    """The summary's first sentence unless it is empty or a verdict.
+
+    Otherwise `base` plus the item date (or `base` alone). Never raw message
+    text.
+    """
+    candidate = _summary_title(summary)
+    if candidate != "untitled" and not is_verdict(candidate):
+        return candidate
+    day = str(item.get("date") or "").strip()[:10]
     return f"{base} {day}" if day else base
 
 
@@ -2192,6 +2209,35 @@ def capture(routine, item, summary, dry_run=False):
             "saved request overrode extraction veto"
         )
         entry["worthy"] = True
+    if (
+        not entry.get("worthy", True)
+        and cfg.get("extraction_may_veto", True) is False
+        and not active_chat_followup
+    ):
+        # The summary step kept the item (a "NOT MEMORY-WORTHY" summary has
+        # already returned above), and the routine says its instruction
+        # decides: the extraction still supplies title, type, people and tags.
+        log(
+            f"routine={rid} memory source_id={source_id}: "
+            "extraction veto ignored (memory.extraction_may_veto is false)"
+        )
+        entry["worthy"] = True
+        # A vetoing answer words its body (and often its title) as the
+        # verdict; the summary step decided to keep the item, so it is the
+        # body.
+        entry["body"] = summary
+        title = entry.get("title")
+        if (
+            not isinstance(title, str)
+            or not title.strip()
+            or body_says_not_worth_keeping(title)
+        ):
+            kind = str(item.get("source_kind") or "").strip()
+            entry["title"] = _summary_or_neutral_title(
+                item, summary,
+                f"{kind.capitalize()} item" if kind else "Captured item",
+                body_says_not_worth_keeping,
+            )
     if not entry.get("worthy", True) and not active_chat_followup:
         log(
             f"routine={rid} memory source_id={source_id}: "
