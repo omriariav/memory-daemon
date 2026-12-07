@@ -2564,6 +2564,11 @@ The ledger row's `memory_thread_source_id` stays the chat-day id. If
 the store refuses the outcome add as well, the candidate is parked (see
 `memory.max_error_attempts`) instead of retrying forever.
 
+A refresh never links an entry to itself: the entry being refreshed is not
+offered to the extraction as a `follows` target, and whichever entry an add
+rewrites in place is dropped from `--follows` before the add (the store refuses
+a self link).
+
 Slack takes the same two steps for a reply (`slack:<root>:<reply ts>`, without
 `--id`): the re-add on the open-todo refusal, and the same chain walk once the
 thread's todo is resolved. Each Slack reply stays its own entry: a reply that

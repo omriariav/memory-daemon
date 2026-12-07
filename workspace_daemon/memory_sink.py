@@ -790,6 +790,59 @@ def linkable_extra_source_ids(store, source_id, extra_ids, etype, rid=None):
     return accepted
 
 
+def _refreshed_entry_ids(store, source_ids, etype, cache=None):
+    """Ids of the entry an `add --type <etype> --source-ids <source_ids>`
+    rewrites in place, as the store resolves it (see `_simulated_target`): a
+    same-type refresh or a lone note retyped. Empty when the add writes a new
+    entry, would be refused, or the store cannot be read.
+
+    Such an entry must never be its own `--follows` target: the store refuses
+    a self link.
+    """
+    wanted = [value for value in source_ids if isinstance(value, str) and value]
+    if not wanted:
+        return set()
+    try:
+        carriers = []
+        for frontmatter, _ in _store_entries(
+                store, needles=wanted, cache=cache):
+            entry_id = frontmatter.get("id")
+            ids = frontmatter.get("source_ids") or []
+            if (not isinstance(entry_id, str) or not isinstance(ids, list)
+                    or not all(isinstance(value, str) for value in ids)
+                    or not set(ids).intersection(wanted)):
+                continue
+            kind = frontmatter.get("type")
+            carriers.append(
+                (str(frontmatter.get("date") or ""), entry_id,
+                 kind if isinstance(kind, str) else "", set(ids)))
+        candidates = [entry_id for _, entry_id, kind, _ in carriers
+                      if kind in OPEN_ITEM_TYPES]
+        open_ids = (set(candidates) - _followed_ids(
+                        store, candidates, cache=cache)
+                    if candidates else set())
+    except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+        return set()
+    target = _simulated_target(carriers, open_ids, etype)
+    return {target[1]} if target[0] == "write" else set()
+
+
+def _refreshed_outcome_ids(store, item, source_id, rid=None):
+    """Ids of the outcome entry the next capture of this chat-day (or thread)
+    refreshes in place (see `_route_to_outcome`), as a set; empty when the
+    capture is not routed to one, or creates a new entry."""
+    routed = _route_to_outcome(store, item, source_id, rid)
+    if not routed or routed[2]:
+        return set()
+    try:
+        return {
+            frontmatter["id"]
+            for frontmatter, _ in entries_with_source_ids(store, [routed[0]])
+            if isinstance(frontmatter.get("id"), str)}
+    except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+        return set()
+
+
 def auto_source_id_for(source_id):
     """Stable source id for a daemon capture of a thread that a hand-logged
     entry already carries, so the capture never rewrites that entry. Same
@@ -2140,7 +2193,9 @@ def capture(routine, item, summary, dry_run=False):
                 invitees_only=invitees_only, saved=saved_request,
             )
             entry.update(_extract(
-                routine, item, summary, store, **extract_args
+                routine, _without_refreshed_outcome(
+                    store, item, source_id, rid, active_chat_followup),
+                summary, store, **extract_args
             ))
             extraction_succeeded = True
         except claude_bridge.GUARD_STOPS:
@@ -2563,6 +2618,20 @@ def capture(routine, item, summary, dry_run=False):
         if routed_follow and routed_follow not in follows:
             follows.append(routed_follow)
         if follows:
+            # The add rewrites an existing entry in place when one carries the
+            # source id (a refresh of the current outcome entry, say): that
+            # entry can never follow itself, so it never goes in `--follows`.
+            own = _refreshed_entry_ids(
+                store, [source_id, *linked_extras], etype, scan_cache
+            ) if source_id else set()
+            self_links = [value for value in follows if value in own]
+            if self_links:
+                log(
+                    f"routine={rid} memory: dropped follows targets that are "
+                    f"the entry being refreshed {self_links}"
+                )
+                follows = [value for value in follows if value not in own]
+        if follows:
             args += ["--follows", ",".join(follows)]
             log(
                 f"routine={rid} memory: linking resolution to "
@@ -2792,6 +2861,28 @@ def capture(routine, item, summary, dry_run=False):
             bool(ptag) and ptag in tags, title=title,
         ))
     return outcome
+
+
+def _without_refreshed_outcome(store, item, source_id, rid, skip=False):
+    """The item as the extraction should see it: the outcome entry that this
+    capture refreshes in place is not offered among the related entries, so
+    the model cannot name it in `follows` (a self link, which the store
+    refuses). Other related entries stay. `item` itself when nothing is
+    removed."""
+    meta = item.get("frontmatter") or {}
+    related = meta.get("related_memory_entries")
+    if skip or not source_id or not isinstance(related, list) or not related:
+        return item
+    refreshed = _refreshed_outcome_ids(store, item, source_id, rid)
+    if not refreshed:
+        return item
+    kept = [entry for entry in related
+            if not (isinstance(entry, dict) and entry.get("id") in refreshed)]
+    if len(kept) == len(related):
+        return item
+    log(f"routine={rid} memory: not offering {sorted(refreshed)} as a "
+        "follows target (this capture refreshes it)")
+    return dict(item, frontmatter=dict(meta, related_memory_entries=kept))
 
 
 def _accepted_duplicate_of(entry, meta, etype, extraction_succeeded,

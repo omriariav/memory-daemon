@@ -368,16 +368,19 @@ class ChatDayRoutingTest(unittest.TestCase):
         self.routine = {"id": "r", "memory": {
             "store": self.tmp.name, "type": "note", "extract": True}}
 
-    def capture(self, digest, etype, title, item_id=None, source_id=ROOT):
+    def capture(self, digest, etype, title, item_id=None, source_id=ROOT,
+                follows=(), related=()):
         item = {"id": item_id or f"{source_id}@{digest}",
                 "source_id": source_id, "title": title, "date": DAY,
-                "frontmatter": {}}
+                "frontmatter": (
+                    {"related_memory_entries": [dict(r) for r in related]}
+                    if related else {})}
         extraction = {"worthy": True, "type": etype, "title": title,
                       "owner_attention": True,
-                      "people": [], "tags": ["x"], "follows": [],
+                      "people": [], "tags": ["x"], "follows": list(follows),
                       "body": f"{title} {digest}"}
         with mock.patch.object(memory_sink, "_extract",
-                               return_value=extraction), \
+                               return_value=extraction) as self.extract, \
                 mock.patch.object(memory_sink, "_cli",
                                   side_effect=self.store.cli), \
                 mock.patch.object(
@@ -446,6 +449,76 @@ class ChatDayRoutingTest(unittest.TestCase):
         todo, outcome = self.settle_with_outcome()
         self.capture(LATER, "note", "Receipt sent")
         self.assertEqual(self.entry(todo)["title"], "Pay invoice")
+
+    @staticmethod
+    def offered(entry_id, etype="note", date=DAY):
+        return {"id": entry_id, "type": etype, "date": date, "title": "t"}
+
+    def test_a_refresh_of_the_outcome_never_follows_itself(self):
+        # The third version of the day: the model is offered the outcome
+        # entry as a related memory and names it in `follows`. The store
+        # would refuse a self link and the candidate would be parked.
+        todo, outcome = self.settle_with_outcome()
+        out = self.capture(
+            LATER, "note", "Invoice paid, receipt sent",
+            related=[self.offered(outcome)], follows=[outcome])
+        self.assertEqual(out["memory"], "updated")
+        self.assertEqual(out["memory_entry_id"], outcome)
+        self.assertEqual(self.entry(outcome)["follows"], [todo])
+        self.assertNotIn("--follows", self.store.calls[-1])
+        self.assertEqual(self.ids(), sorted([todo, outcome]))
+
+    def test_the_refreshed_outcome_is_not_offered_to_the_model(self):
+        todo, outcome = self.settle_with_outcome()
+        self.capture(LATER, "note", "Receipt sent", related=[
+            self.offered(outcome), self.offered(todo, "todo", "2026-07-20")])
+        offered = self.extract.call_args[0][1]["frontmatter"][
+            "related_memory_entries"]
+        self.assertEqual([r["id"] for r in offered], [todo])
+
+    def test_the_guard_drops_the_refreshed_entry_when_it_was_offered(self):
+        # Without the offer-side filter, the follows guard still holds. The
+        # other follows target stays.
+        todo, outcome = self.settle_with_outcome()
+        older = "2026-07-01-earlier-note"
+        self.store.seed(older, "note", ["manual:y"], date="2026-07-01",
+                        tags=["manual"])
+        with mock.patch.object(memory_sink, "_refreshed_outcome_ids",
+                               return_value=set()):
+            out = self.capture(
+                LATER, "note", "Receipt sent",
+                related=[self.offered(outcome), self.offered(older)],
+                follows=[outcome, older])
+        self.assertEqual(out["memory"], "updated")
+        self.assertEqual(out["memory_entry_id"], outcome)
+        add = self.store.calls[-1]
+        self.assertEqual(add[add.index("--follows") + 1], older)
+
+    def test_a_refresh_of_an_ordinary_entry_never_follows_itself(self):
+        # The guard is general: any add that rewrites an entry in place
+        # skips that entry as a follows target.
+        self.store.seed("2026-07-20-plain-note", "note", [ROOT],
+                        date="2026-07-20")
+        out = self.capture(
+            DIGEST, "note", "Plain note, edited",
+            related=[self.offered("2026-07-20-plain-note", date="2026-07-20")],
+            follows=["2026-07-20-plain-note"])
+        self.assertEqual(out["memory"], "updated")
+        self.assertEqual(out["memory_entry_id"], "2026-07-20-plain-note")
+        self.assertNotIn("--follows", self.store.calls[-1])
+
+    def test_a_new_entry_still_follows_what_it_settles(self):
+        # Not a refresh: the follows target is kept.
+        self.store.seed("2026-07-20-open-todo", "todo", ["manual:z"],
+                        date="2026-07-20")
+        out = self.capture(
+            DIGEST, "note", "Done", source_id="whatsapp:other:2026-07-27",
+            related=[self.offered("2026-07-20-open-todo", "todo",
+                                  "2026-07-20")],
+            follows=["2026-07-20-open-todo"])
+        self.assertEqual(out["memory"], "created")
+        self.assertEqual(self.entry(out["memory_entry_id"])["follows"],
+                         ["2026-07-20-open-todo"])
 
     def test_a_hand_logged_follower_gets_a_versioned_entry(self):
         self.store.seed("2026-07-20-open-todo", "todo", [ROOT],
