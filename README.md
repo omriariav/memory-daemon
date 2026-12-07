@@ -2577,6 +2577,17 @@ the chain's leaf (and refreshed in place when that id exists already, for a
 retry), so it never rewrites the resolved todo. A candidate that is the root
 message itself is not routed.
 
+Gmail threads take the WhatsApp path. A thread whose source id
+(`gmail:<thread id>`) anchors an open todo gets its outcome as a new entry that
+follows the todo, under `gmail:<thread id>:<message id>` (the id of the
+thread's newest message, `frontmatter.gmail_message_id`; 16 hex characters) and
+its own `--id` (`<date>-<title slug>-<message id>`). Later captures of the
+thread are routed down the chain to its leaf and refresh the entry carrying a
+`gmail:<thread id>:<message id>` id in place (a Chat follow-up entry,
+`gmail:<thread id>:followup-open`, is never that entry). A message with no usable
+id gets no outcome re-add, and the store's refusal is the named
+`open_todo_anchor` refusal.
+
 **Quiet period.** The forwarder writes every few minutes; a chat-day is
 analyzed once nothing in it changed for `quiet_minutes` (default 60) and no
 media text is still pending, or once its oldest change since the last
@@ -3003,8 +3014,11 @@ model. Three config-driven guards, all safe by default:
     named a reason that cannot change: a `--follows` target dated after the
     entry (`follows_newer`), a self link (`follows_self`), a loop
     (`follows_loop`), a target the store does not hold (`follows_missing`),
-    and an open-todo anchor naming the outcome entry's own id after the
-    outcome re-add (`outcome_refused`). The store prints `✗
+    an open-todo anchor naming the outcome entry's own id after the
+    outcome re-add (`outcome_refused`), and an open-todo anchor refusal for any
+    other source or candidate, where no outcome re-add exists or the refusal
+    names another id (`open_todo_anchor`; one candidate's own todo, so two of
+    them in a run are never treated as a store outage). The store prints `✗
     <message>` for every error, so any other failure (drifted graph copies, a
     taken id, an embedder, git or disk error) is **not** a named refusal: it
     only counts toward the cap. Offered `follows` targets dated after the item

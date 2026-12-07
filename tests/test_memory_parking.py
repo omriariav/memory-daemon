@@ -9,6 +9,7 @@ Only NAMED refusals park a candidate at once; any other failure (the store
 prints `✗ <message>` for every error, transient ones too) is counted and
 parks after `memory.max_error_attempts`, unless it is a store-wide outage.
 """
+import contextlib
 import datetime
 import errno
 import re
@@ -185,10 +186,13 @@ class OutcomeRetryTest(unittest.TestCase):
         self.assertIsInstance(out, memory_sink.MemoryRefused)
         self.assertEqual(out.kind, "outcome_refused")
 
-    def test_an_anchor_refusal_naming_another_id_is_not(self):
+    def test_an_anchor_refusal_naming_another_id_is_a_named_refusal(self):
+        # Not the outcome's own refusal, but still a named one: the store
+        # said an open todo anchors that id, and retrying cannot change it.
         other = ANCHOR.replace(ROOT, "whatsapp:other:2026-07-01")
         out, calls = self.capture([refusal(ANCHOR), refusal(other)])
-        self.assertIs(type(out), RuntimeError)
+        self.assertIsInstance(out, memory_sink.MemoryRefused)
+        self.assertEqual(out.kind, "open_todo_anchor")
 
     def test_transient_store_errors_never_park_at_once(self):
         for text in TRANSIENT:
@@ -210,7 +214,10 @@ class OutcomeRetryTest(unittest.TestCase):
             out, calls = self.capture(
                 [refusal(ANCHOR)], item=dict(self.item, id=item_id))
             self.assertEqual(len(calls), 1, item_id)
-            self.assertIs(type(out), RuntimeError)
+            # No outcome id to re-add under: a named refusal that parks at
+            # once, so two of them are never grouped as a store outage.
+            self.assertIsInstance(out, memory_sink.MemoryRefused, item_id)
+            self.assertEqual(out.kind, "open_todo_anchor")
 
     def test_slack_outcome_path_is_unchanged(self):
         root = "slack:C1:1.0"
@@ -241,7 +248,19 @@ class OutcomeRetryTest(unittest.TestCase):
         out, calls = self.capture([refusal(ANCHOR)],
                                   item=dict(self.item, id=ROOT))
         self.assertEqual(len(calls), 1)
-        self.assertIs(type(out), RuntimeError)
+        self.assertIsInstance(out, memory_sink.MemoryRefused)
+        self.assertEqual(out.kind, "open_todo_anchor")
+
+    def test_the_anchor_refusal_is_named_for_every_source(self):
+        for source_id in ("gdrive:abc", "mila:rec-1", "gchat:space:2026-07-27",
+                          "gmail:0123456789abcdef"):
+            anchor = ANCHOR.replace(ROOT, source_id)
+            item = {"id": f"{source_id}@x", "source_id": source_id,
+                    "title": "t", "date": DAY, "frontmatter": {}}
+            out, calls = self.capture([refusal(anchor)], item=item)
+            self.assertEqual(len(calls), 1, source_id)
+            self.assertIsInstance(out, memory_sink.MemoryRefused, source_id)
+            self.assertEqual(out.kind, "open_todo_anchor", source_id)
 
 
 class FakeStore:
@@ -661,6 +680,289 @@ class ChatDayRoutingTest(unittest.TestCase):
         self.assertEqual(
             found, (f"{self.SLACK}:3.5", "2026-07-20-open-todo", True))
 
+
+THREAD = "a1b2c3d4e5f60718"
+THREAD_2 = "b2c3d4e5f6071829"
+MSG_1 = "00000000000000a1"
+MSG_2 = "00000000000000a2"
+MSG_3 = "00000000000000a3"
+
+
+class GmailOutcomeTest(unittest.TestCase):
+    """A Gmail thread whose source id anchors an open todo: a later message
+    is logged as a new entry that follows the todo, under
+    `gmail:<thread>:<newest message id>`, and later messages refresh it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = FakeStore(self.tmp.name)
+        memory_sink._slug_cache.clear()
+        memory_sink._slug_cache[self.tmp.name] = set()
+        self.routine = {"id": "r", "memory": {
+            "store": self.tmp.name, "type": "note", "extract": True}}
+
+    def capture(self, thread, message, etype, title, connector=True,
+                follows=(), related=()):
+        # The connector source's item id is gmail:<thread>@<newest message>;
+        # the other source's is the message id. Both carry gmail_message_id.
+        source_id = f"gmail:{thread}"
+        meta = {"gmail_thread_id": thread, "gmail_message_id": message}
+        if related:
+            meta["related_memory_entries"] = list(related)
+        item = {"id": f"{source_id}@{message}" if connector else message,
+                "source_id": source_id, "title": title, "date": DAY,
+                "frontmatter": meta}
+        extraction = {"worthy": True, "type": etype, "title": title,
+                      "owner_attention": True, "people": [], "tags": ["x"],
+                      "follows": list(follows), "body": f"{title} {message}"}
+        with mock.patch.object(memory_sink, "_extract",
+                               return_value=extraction), \
+                mock.patch.object(memory_sink, "_cli",
+                                  side_effect=self.store.cli), \
+                mock.patch.object(
+                    memory_sink, "_authenticated_identity",
+                    return_value={"email": None, "person": None,
+                                  "safe": False}), \
+                mock.patch.object(memory_sink.subprocess, "run",
+                                  return_value=FakeResult()), \
+                mock.patch.object(memory_sink, "log"):
+            return memory_sink.capture(self.routine, item, "s")
+
+    def ids(self):
+        return sorted(e["id"] for e in self.store.entries())
+
+    def entry(self, entry_id):
+        return next(e for e in self.store.entries() if e["id"] == entry_id)
+
+    def test_the_reply_is_a_new_entry_that_follows_the_todo(self):
+        todo = self.capture(THREAD, MSG_1, "todo", "Send the quote")
+        self.assertEqual(todo["memory_source_id"], f"gmail:{THREAD}")
+        before = self.entry(todo["memory_entry_id"])["_path"].read_text()
+        out = self.capture(THREAD, MSG_2, "note", "Quote sent")
+        self.assertEqual(out["memory"], "created")
+        self.assertEqual(out["memory_source_id"], f"gmail:{THREAD}:{MSG_2}")
+        self.assertEqual(out["memory_thread_source_id"], f"gmail:{THREAD}")
+        created = self.entry(out["memory_entry_id"])
+        self.assertEqual(created["follows"], [todo["memory_entry_id"]])
+        self.assertEqual(created["source_ids"], [f"gmail:{THREAD}:{MSG_2}"])
+        self.assertEqual(created["id"], f"{DAY}-quote-sent-{MSG_2}")
+        self.assertEqual(self.entry(todo["memory_entry_id"])["_path"]
+                         .read_text(), before)
+        # first the refused add under the thread id, then the outcome add
+        self.assertEqual(len(self.store.calls), 3)
+        self.assertEqual(len(self.ids()), 2)
+
+    def test_the_other_gmail_source_gives_the_same_outcome_id(self):
+        # Its item id is the message id; the suffix is still the message id.
+        self.capture(THREAD, MSG_1, "todo", "Send the quote", connector=False)
+        out = self.capture(THREAD, MSG_2, "note", "Quote sent",
+                           connector=False)
+        self.assertEqual(out["memory_source_id"], f"gmail:{THREAD}:{MSG_2}")
+
+    def test_a_later_message_refreshes_the_outcome_not_the_todo(self):
+        todo = self.capture(THREAD, MSG_1, "todo", "Send the quote")
+        outcome = self.capture(THREAD, MSG_2, "note", "Quote sent")
+        before = self.entry(todo["memory_entry_id"])["_path"].read_text()
+        out = self.capture(THREAD, MSG_3, "todo", "Chase the signature")
+        self.assertEqual(out["memory"], "updated")
+        self.assertEqual(out["memory_entry_id"], outcome["memory_entry_id"])
+        self.assertEqual(out["memory_source_id"], f"gmail:{THREAD}:{MSG_2}")
+        self.assertEqual(out["memory_thread_source_id"], f"gmail:{THREAD}")
+        self.assertEqual(self.entry(todo["memory_entry_id"])["_path"]
+                         .read_text(), before)
+        self.assertEqual(len(self.ids()), 2)
+        add = self.store.calls[-1]
+        self.assertNotIn("--id", add)  # refreshing: no id to choose
+
+    def test_a_refresh_never_follows_the_outcome_itself(self):
+        # The #190 shape for a thread: the outcome is offered and named.
+        todo = self.capture(THREAD, MSG_1, "todo", "Send the quote")
+        outcome = self.capture(THREAD, MSG_2, "note", "Quote sent")
+        oid = outcome["memory_entry_id"]
+        out = self.capture(
+            THREAD, MSG_3, "note", "Quote signed",
+            related=[{"id": oid, "type": "note", "date": DAY, "title": "t"}],
+            follows=[oid])
+        self.assertEqual(out["memory"], "updated")
+        self.assertEqual(self.entry(oid)["follows"],
+                         [todo["memory_entry_id"]])
+
+    def test_a_retry_of_the_same_message_finds_the_outcome(self):
+        self.capture(THREAD, MSG_1, "todo", "Send the quote")
+        first = self.capture(THREAD, MSG_2, "note", "Quote sent")
+        again = self.capture(THREAD, MSG_2, "note", "Quote sent")
+        self.assertEqual(again["memory_entry_id"], first["memory_entry_id"])
+        self.assertEqual(len(self.ids()), 2)
+
+    def test_two_threads_get_two_outcome_entries(self):
+        todos = {t: self.capture(t, MSG_1, "todo", f"Task {i}")
+                 for i, t in enumerate((THREAD, THREAD_2))}
+        outs = [self.capture(t, MSG_2, "note", f"Done {i}")
+                for i, t in enumerate((THREAD, THREAD_2))]
+        self.assertEqual(len({o["memory_entry_id"] for o in outs}), 2)
+        for thread, out in zip((THREAD, THREAD_2), outs):
+            self.assertEqual(out["memory"], "created")
+            self.assertEqual(self.entry(out["memory_entry_id"])["follows"],
+                             [todos[thread]["memory_entry_id"]])
+        self.assertEqual(len(self.ids()), 4)
+
+    def test_a_message_id_that_equals_the_thread_id_works(self):
+        # A thread's first message has the thread's id.
+        self.capture(THREAD, MSG_1, "todo", "Send the quote")
+        out = self.capture(THREAD, THREAD, "note", "Quote sent")
+        self.assertEqual(out["memory_source_id"], f"gmail:{THREAD}:{THREAD}")
+
+    def test_a_follow_up_entry_is_never_the_outcome_to_refresh(self):
+        # The Chat follow-up entry (gmail:<thread>:followup-open) can follow
+        # the thread's todo; it must not take the thread's later captures.
+        self.store.seed("2026-07-20-open-todo", "todo", [f"gmail:{THREAD}"],
+                        date="2026-07-20")
+        self.store.seed("2026-07-21-chat-followup", "todo",
+                        [f"gmail:{THREAD}:followup-open"],
+                        follows=["2026-07-20-open-todo"], date="2026-07-21")
+        found = memory_sink._resolved_chat_day(
+            self.tmp.name, f"gmail:{THREAD}")
+        self.assertEqual(found["leaf"], "2026-07-21-chat-followup")
+        self.assertIsNone(found["leaf_sid"])
+        out = self.capture(THREAD, MSG_2, "note", "Quote sent")
+        self.assertEqual(out["memory"], "created")
+        self.assertEqual(out["memory_source_id"], f"gmail:{THREAD}:{MSG_2}")
+        self.assertEqual(self.entry(out["memory_entry_id"])["follows"],
+                         ["2026-07-21-chat-followup"])
+
+    def test_the_outcome_source_id_needs_a_thread_and_a_message_id(self):
+        item = {"id": f"gmail:{THREAD}@{MSG_2}",
+                "frontmatter": {"gmail_message_id": MSG_2}}
+        self.assertEqual(
+            memory_sink._outcome_source_id(item, f"gmail:{THREAD}"),
+            f"gmail:{THREAD}:{MSG_2}")
+        # the message id comes from the item id when the frontmatter lacks it
+        self.assertEqual(
+            memory_sink._outcome_source_id(
+                {"id": f"gmail:{THREAD}@{MSG_2}"}, f"gmail:{THREAD}"),
+            f"gmail:{THREAD}:{MSG_2}")
+        for bad in ({"id": f"gmail:{THREAD}"},
+                    {"id": "gmail:t@short", "frontmatter": {
+                        "gmail_message_id": "short"}},
+                    {"id": f"gmail:{THREAD}@{MSG_2.upper()}"}):
+            self.assertIsNone(memory_sink._outcome_source_id(
+                bad, f"gmail:{THREAD}"))
+        # a derived or follow-up id is not a thread
+        for derived in (f"gmail:{THREAD}:auto", f"gmail:{THREAD}:{MSG_1}",
+                        f"gmail:{THREAD}:followup-open"):
+            self.assertIsNone(memory_sink._outcome_source_id(item, derived))
+
+
+class GmailOutcomeRunnerTest(unittest.TestCase):
+    """The runner side: two threads in one run, both settled by outcome
+    entries, hold nothing back."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        (self.base / "state").mkdir()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = FakeStore(self.base)
+        memory_sink._slug_cache.clear()
+        memory_sink._slug_cache[str(self.base)] = set()
+        self.saved_source = runner.SOURCES["gchat"]
+        self.saved_analyze = llm.analyze
+        llm.analyze = lambda routine, prompt: "A compact summary."
+        self.addCleanup(runner.SOURCES.__setitem__, "gchat", self.saved_source)
+        self.addCleanup(setattr, llm, "analyze", self.saved_analyze)
+        self.clock = datetime.datetime(2026, 7, 28, 10, 0, 0)
+        for thread in (THREAD, THREAD_2):
+            self.store.seed(f"2026-07-20-todo-{thread[:4]}", "todo",
+                            [f"gmail:{thread}"], date="2026-07-20")
+
+    def routine(self):
+        return {
+            "id": "sweep", "enabled": True,
+            "source": {
+                "kind": "gchat", "all_spaces": True, "hours": 26,
+                "max_results": 0, "max_per_space": 0,
+                "batch_messages": "daily",
+                "batch_messages_after": "2026-07-28T06:00:00Z",
+                "catch_up": True, "catch_up_overlap": "1h"},
+            "analyze": {"provider": "gemini", "model": "m",
+                        "instruction": "Keep durable decisions."},
+            "memory": {"store": str(self.base), "type": "note",
+                       "extract": False},
+        }
+
+    def run_once(self, message_id=MSG_2):
+        """One run over both threads. With `message_id` None the items carry
+        no Gmail message id, so no outcome id can be made for them."""
+        def candidates(source):
+            return [{"id": f"gmail:{t}@{MSG_2}", "title": "thread",
+                     "raw": {"thread": t}} for t in (THREAD, THREAD_2)]
+
+        def fetch(routine_, source, value):
+            thread = value["raw"]["thread"]
+            meta = {"gmail_thread_id": thread}
+            if message_id:
+                meta["gmail_message_id"] = message_id
+            return {
+                "id": value["id"] if message_id else f"gmail:{thread}",
+                "source_id": f"gmail:{thread}",
+                "source_kind": "gchat", "title": f"Quote {thread[:4]} sent",
+                "date": "2026-07-28", "body": "Complete thread context.",
+                "frontmatter": meta}
+
+        runner.SOURCES["gchat"] = (candidates, fetch)
+        self.clock += datetime.timedelta(minutes=31)
+        stamp = self.clock.strftime("%Y-%m-%dT%H:%M:%SZ")
+        logs = []
+        with contextlib.ExitStack() as stack:
+            for patch in (
+                    mock.patch.object(memory_sink, "_cli",
+                                      side_effect=self.store.cli),
+                    mock.patch.object(
+                        memory_sink, "_authenticated_identity",
+                        return_value={"email": None, "person": None,
+                                      "safe": False}),
+                    mock.patch.object(memory_sink.subprocess, "run",
+                                      return_value=FakeResult()),
+                    mock.patch.object(config, "validate", return_value=[]),
+                    mock.patch.object(runner, "utc_now_iso",
+                                      return_value=stamp),
+                    mock.patch.object(runner, "log", side_effect=logs.append),
+                    mock.patch.object(memory_sink, "log")):
+                stack.enter_context(patch)
+            runner.run(self.base, [self.routine()])
+        return logs
+
+    def rows(self):
+        return state.load(self.base)
+
+    def test_two_threads_are_stored_as_outcomes_and_nothing_is_held(self):
+        logs = self.run_once()
+        rows = self.rows()
+        self.assertEqual(len(rows), 2)
+        for row in rows.values():
+            self.assertNotIn("memory_error", row)
+            self.assertEqual(row["memory"], "created")
+        self.assertEqual(
+            sorted(row["memory_source_id"] for row in rows.values()),
+            sorted(f"gmail:{t}:{MSG_2}" for t in (THREAD, THREAD_2)))
+        self.assertEqual(len(self.store.entries()), 4)
+        text = "\n".join(logs)
+        self.assertNotIn("store outage", text)
+        self.assertNotIn("catch-up cursor held", text)
+        self.assertIn("catch-up cursor advanced", text)
+
+    def test_two_anchor_refusals_are_parked_never_an_outage(self):
+        # No message id, so no outcome id can be made: the store's refusal
+        # stands. It is a named refusal of that candidate; two of them in
+        # one run, with the same normalised text, are not an outage.
+        logs = self.run_once(message_id=None)
+        rows = self.rows()
+        self.assertEqual(len(rows), 2)
+        for row in rows.values():
+            self.assertEqual(row["memory"], "memory_error_parked")
+            self.assertEqual(row["memory_parked_reason"], "open_todo_anchor")
+        self.assertNotIn("store outage", "\n".join(logs))
 
 class ChainWalkCostTest(unittest.TestCase):
     """The leaf walk is cheap: it stops at entries dated after the item, is
