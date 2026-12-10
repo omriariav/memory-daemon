@@ -70,16 +70,7 @@ def target_of(item, work=None):
     agent row started from it, `item.task`) when that one has a pane. Any
     other row (a Slack ask, a mail row, even one a task was started from) has
     none."""
-    if item is None:
-        return None
-    if row_has_pane(item):
-        return item
-    if not tasks.is_task(item):      # a Slack or mail row has no pane of its own
-        return None
-    agent = getattr(work, "agent", None)
-    if agent is None:
-        started = getattr(item, "task", None)
-        agent = started[0] if started else None
+    agent = stages.agent_behind(item, work)
     return agent if row_has_pane(agent) else None
 
 

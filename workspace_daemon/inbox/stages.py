@@ -156,6 +156,26 @@ def is_agent_row(item):
     return meta.get("kind") in AGENT_KINDS
 
 
+def agent_behind(item, work=None):
+    """The agent row behind a row, or None. An agent row is its own agent. A
+    task row uses the agent row folded into it (`work.agent`, the staged
+    view's join), else the card started from it (`item.task[0]`). Any other
+    row (a Slack ask, a mail row, even one a task was started from) has none.
+    No filter: a closed task row, a closed or unreturnable agent and an agent
+    without a pane all come back; the caller applies its own rule."""
+    if item is None:
+        return None
+    if is_agent_row(item):
+        return item
+    if not tasks.is_task(item):
+        return None
+    agent = getattr(work, "agent", None)
+    if agent is None:
+        started = getattr(item, "task", None)
+        agent = started[0] if started else None
+    return agent
+
+
 def display_of(item):
     """The name to show for an agent row: `meta.display`, else `meta.name`,
     else the row's sender. Cleaned, one line, at most 40 characters."""

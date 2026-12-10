@@ -4063,17 +4063,14 @@ class InboxApp(PaneMixin, App):
         source lists the `return` act."""
         if it is None or views.is_synthetic(it):
             return None             # (not `_synthetic`: that one toasts)
-        if stages.is_agent_row(it):
-            agent = it
-        elif tasksmod.is_task(it):
+        work = None
+        if tasksmod.is_task(it):
             if tasksmod.is_closed(it):
                 return None
             work = self.work_by_key.get(it.key)
-            card = getattr(it, "task", None)
-            agent = work.agent if work is not None else (
-                card[0] if card else None)
-        else:
-            return None
+            if work is not None and work.agent is None:
+                return None         # the staged view joined no agent to it
+        agent = stages.agent_behind(it, work)
         if agent is None or (agent.meta or {}).get("kind") != "agent":
             return None
         facts = stages.agent_facts(agent)
