@@ -823,6 +823,7 @@ class PeekTest(FastTick, WorkerCleanup, unittest.IsolatedAsyncioTestCase):
 
     async def test_fast_selection_changes_peek_only_where_it_stops(self):
         acts = pane_actions()
+        acts.pane_refresh_s = 60.0      # no refresh: only selections peek
         app = make_app([agent_dict(n) for n in range(1, 6)], acts)
         app.pane_debounce_s = 3.0
         async with app.run_test(size=SIZE) as pilot:
