@@ -4102,7 +4102,10 @@ class InboxApp(PaneMixin, App):
                 self.notify(RETURN_BAD_TEXT + ". Nothing sent.", timeout=4,
                             severity="warning", markup=False)
                 return
-            if self.return_target(it) is None:       # the row changed meanwhile
+            # A refresh while the prompt was open may have changed the row: it
+            # goes to the agent the prompt named, as the row says it is now.
+            fresh = self.return_target(self._rows.get(it.key))
+            if fresh is None or fresh.key != target.key:
                 self.notify(RETURN_NOT_NOW, timeout=4, severity="warning",
                             markup=False)
                 return
@@ -4111,7 +4114,7 @@ class InboxApp(PaneMixin, App):
             p = self._enqueue("return", it, f"Comment to {name}", hide=False,
                               detail=f"{len(note)} characters",
                               act="return", act_args={"note": note})
-            p.target = target
+            p.target = fresh
             self.refilter(redraw=False)
             self.redraw(keep=self.current_key)
         self.push_screen(ReturnScreen(name, actsmod.NOTE_MAX), noted)

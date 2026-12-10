@@ -462,6 +462,26 @@ class PromptTest(PilotBase):
             self.assertLessEqual(len(self.asrc.requests()[0]["args"]["note"]),
                                  acts.NOTE_MAX)
 
+    async def test_a_refresh_that_makes_the_agent_not_returnable_stops_it(self):
+        app = self.app()
+        async with self.session(app) as pilot:
+            await settle(pilot, app)
+            await go(pilot, app, "ag:2")
+            await pilot.press("B")
+            self.assertTrue(await wait_for(
+                pilot, lambda: isinstance(app.screen, ReturnScreen)))
+            self.asrc.set_items([agent_dict(2, returnable=False)])
+            app.action_refresh()
+            self.assertTrue(await wait_for(
+                pilot, lambda: app._rows["ag:2"].meta["returnable"] is False))
+            app.screen.query_one("#note-input").value = COMMENT
+            await pilot.press("enter")
+            await pilot.pause(0.5)       # negative check: it must not happen
+            self.assertEqual(self.asrc.requests(), [])
+            self.assertTrue(any(RETURN_NOT_NOW in t for t in toasts(app)))
+            self.assertFalse([p for p in app.pending if p.kind == "return"])
+        self.assertEqual(self.leaked(app), [])
+
     async def test_esc_sends_nothing(self):
         app = self.app()
         async with self.session(app) as pilot:
