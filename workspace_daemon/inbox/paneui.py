@@ -101,11 +101,18 @@ class PaneMixin:
             return
         self._set_peek_open(True)
 
+    def _peek_widget(self):
+        """The Peek pane. It lives on the base screen, so look there:
+        `query_one` only searches the top screen, which is a modal one while a
+        menu or a dialog is open (the text behind it must still be redrawn or
+        cleared)."""
+        return self.screen_stack[0].query_one("#peek")
+
     def _set_peek_open(self, on):
         if on == self.peek_open:
             return
         self.peek_open = on
-        pane = self.query_one("#peek")
+        pane = self._peek_widget()
         pane.display = on
         self._pane_stop_timer()
         self._pane_gen += 1
@@ -191,6 +198,7 @@ class PaneMixin:
             self._pane_stop_timer()
             self._pane_state = None
             self._pane_next = 0.0
+            self.pane_render()      # clears the widget: "Hidden", no lines
             return
         self.pane_sync()
         if (self._pane_call is None and self._pane_timer is None
@@ -317,6 +325,8 @@ class PaneMixin:
                 "refresh_s": self._pane_refresh_s()}
         if not self._pane_on():
             view["state"] = "off"
+        elif not self._pane_visible():
+            view["state"] = "hidden"
         elif target is None:
             view["state"] = "nopane"
         elif self._pane_blurred:
@@ -334,8 +344,8 @@ class PaneMixin:
         if not self.peek_open:
             return
         try:
-            pane = self.query_one("#peek")
-        except NoMatches:  # a timer fired while the app is shutting down
+            pane = self._peek_widget()
+        except (NoMatches, IndexError):  # a timer fired during shutdown
             return
         view = self.pane_view()
         loading = view["state"] == "loading"

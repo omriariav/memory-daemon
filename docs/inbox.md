@@ -231,11 +231,12 @@ started from it.
 
 **Caps.** Everything the command prints is untrusted display text (see
 "Untrusted text"). Every line is cleaned to one line (ANSI and OSC escapes,
-control characters and bidi overrides removed; tabs become spaces; leading and
-inner spaces are kept, so indentation and columns survive; the end of the line
-is stripped) and cut at 200 characters. `title` and `message` use `clean_line`,
-which also collapses runs of spaces. Blank lines at the end are dropped (a screen has many) and only
-the last `pane.lines` lines are kept (10 to 80, default 40). The raw output is
+control characters and bidi overrides removed; tabs become spaces up to the next
+multiple of 4; leading and inner spaces are kept, so indentation and columns
+survive; the end of the line is stripped) and cut at 200 characters. `title`
+and `message` use `clean_line`, which also collapses runs of spaces. Blank
+lines at the end are dropped (a screen has many) and only the last
+`pane.lines` lines are kept (10 to 80, default 40). The raw output is
 limited to 256 KB: the command's process group is stopped past that and the
 pane shows "response is too large". A wrong type, a missing `v` or `ok`, a
 `lines` that is not a list of strings, or output that is not JSON shows "bad

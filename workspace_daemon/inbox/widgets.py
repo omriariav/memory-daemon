@@ -916,6 +916,8 @@ class PeekPane(VerticalScroll):
                        Style(color=pal["muted"], italic=True))
         elif state == "nopane":
             out.append("This row has no pane.\n", muted)
+        elif state == "hidden":
+            out.append("Hidden: it reads again when you are back.\n", muted)
         elif state == "paused":
             out.append("Paused: the terminal is not in focus.\n", muted)
         elif state == "loading":

@@ -284,18 +284,19 @@ class PeekProtocolTest(unittest.TestCase):
             self.assertNotIn("\n", text)
             self.assertNotIn("\x00", text)
             self.assertNotIn("‮", text)
-        # screen lines keep their spaces (the tab becomes four); title and
+        # screen lines keep their spaces (the tab goes to column 12); title and
         # message are collapsed to single spaces
-        self.assertEqual(out.lines[0], "red ab cd    eevil")
+        self.assertEqual(out.lines[0], "red ab cd   eevil")
         self.assertEqual(out.title, "red ab cd eevil")
         self.assertEqual(out.message, "red ab cd eevil")
 
     def test_screen_lines_keep_leading_and_inner_spaces(self):
         out = self.parse({"v": 1, "ok": True, "lines": [
             "    def f(x):", "        return  x   + 1  ", "a\tb",
-            "\x1b[1m  bold\x1b[0m   tail   "]})
+            "abcd\tb", "\x1b[1m  bold\x1b[0m   tail   "]})
+        # a tab goes to the next multiple of 4, so tab-aligned columns stay
         self.assertEqual(out.lines, ["    def f(x):", "        return  x   + 1",
-                                     "a    b", "  bold   tail"])
+                                     "a   b", "abcd    b", "  bold   tail"])
         long = self.parse({"v": 1, "ok": True,
                            "lines": [" " * 150 + "x" * 150]}).lines[0]
         self.assertLessEqual(len(long), pane.LINE_MAX)
@@ -557,6 +558,12 @@ def toasts(app):
 
 def peek_text(app):
     return str(app.query_one("#peek-body").render())
+
+
+def base_peek_text(app):
+    """The Peek widget's text, read from the base screen: `app.query_one`
+    only sees the top screen, so under a modal it finds nothing."""
+    return str(app.screen_stack[0].query_one("#peek-body").render())
 
 
 def pane_threads():
@@ -900,6 +907,10 @@ class PeekTest(FastTick, WorkerCleanup, unittest.IsolatedAsyncioTestCase):
             await pilot.pause(0.6)
             self.assertEqual(len(called(acts, "peek")), n)
             self.assertIsNone(app._pane_state)
+            # the widget behind the modal shows no screen text either
+            self.assertTrue(await wait_for(
+                pilot, lambda: "screen of" not in base_peek_text(app)))
+            self.assertIn("Hidden", base_peek_text(app))
             await pilot.press("escape")
             self.assertTrue(await wait_for(
                 pilot, lambda: len(called(acts, "peek")) > n))
@@ -913,10 +924,39 @@ class PeekTest(FastTick, WorkerCleanup, unittest.IsolatedAsyncioTestCase):
             await pilot.pause(0.6)
             self.assertEqual(len(called(acts, "peek")), n)
             self.assertIsNone(app._pane_state)
+            self.assertTrue(await wait_for(
+                pilot, lambda: "screen of" not in base_peek_text(app)))
+            self.assertIn("Hidden", base_peek_text(app))
             await pilot.press("6")
             self.assertTrue(await wait_for(
                 pilot, lambda: len(called(acts, "peek")) > n
                 and "screen of ag:1" in peek_text(app), tries=200))
+
+    async def test_a_blur_under_a_modal_clears_the_widget_too(self):
+        acts = pane_actions()
+        app = make_app(self.rows(), acts)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, app)
+            await pilot.press("V")
+            self.assertTrue(await wait_for(
+                pilot, lambda: "screen of ag:1" in peek_text(app)))
+            # the row menu is a modal screen: a redraw must still reach the
+            # Peek widget on the base screen
+            await pilot.press("enter")
+            self.assertTrue(await wait_for(
+                pilot, lambda: isinstance(app.screen, RowMenu)))
+            self.assertTrue(await wait_for(
+                pilot, lambda: "screen of" not in base_peek_text(app)))
+            app.post_message(events.AppBlur())
+            self.assertTrue(await wait_for(pilot, lambda: app._pane_blurred))
+            await pilot.pause(0.3)
+            self.assertNotIn("screen of", base_peek_text(app))
+            self.assertIsNone(app._pane_state)
+            app.post_message(events.AppFocus())
+            await wait_for(pilot, lambda: not app._pane_blurred)
+            await pilot.press("escape")
+            self.assertTrue(await wait_for(
+                pilot, lambda: "screen of ag:1" in peek_text(app), tries=200))
 
     async def test_no_peek_starts_once_the_app_is_quitting(self):
         acts = pane_actions()
@@ -1531,8 +1571,14 @@ class PeekNeverReachesAModelTest(FastTick, WorkerCleanup,
         self.stub_dir = tempfile.TemporaryDirectory()  # the stub holds the text
         self.addCleanup(self.stub_dir.cleanup)
         self.model_calls = []
+        self.peek_alive = []        # per complete() call: was the text held?
+        self.app_under_test = None
 
     def complete(self, prompt, **kw):
+        # what the app held when the model was called: the peek text is alive
+        self.peek_alive.append(
+            self.app_under_test._pane_state is not None
+            and SCREEN_MARK in repr(self.app_under_test._pane_state))
         self.model_calls.append(("complete", prompt, kw))
         return "- a point\n- another\n- Thanks, will do"
 
@@ -1594,6 +1640,13 @@ class PeekNeverReachesAModelTest(FastTick, WorkerCleanup,
 
     async def test_peek_text_is_in_no_model_prompt_and_on_no_disk(self):
         app = make_app([self.row()], self.backend())
+        self.app_under_test = app
+        # P and d open a screen before their worker builds the prompt, and a
+        # screen on top hides the pane (and drops its text). Keep it visible
+        # here, so the text is certainly held while each model call is made.
+        patch = mock.patch.object(app, "_pane_visible", return_value=True)
+        patch.start()
+        self.addCleanup(patch.stop)
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, app)
             await pilot.press("V")
@@ -1632,6 +1685,9 @@ class PeekNeverReachesAModelTest(FastTick, WorkerCleanup,
             await pilot.press("escape")
             await pilot.pause(0.2)
             self.assertTrue(app.peek_open)
+            self.assertGreaterEqual(len(self.peek_alive), 4)
+            self.assertTrue(all(self.peek_alive),
+                            "the peek text was gone when a model call ran")
             for call in self.model_calls:
                 blob = repr(call)
                 self.assertNotIn(SCREEN_MARK, blob)

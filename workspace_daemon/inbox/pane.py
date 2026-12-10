@@ -46,10 +46,11 @@ def clean_screen_line(value):
     """One line of screen text: ANSI and OSC escapes, control characters and
     bidi overrides removed, as `items.clean_line` does, but leading and inner
     spaces kept (a screen is indented and in columns) and tabs turned into
-    spaces. Only the end of the line is stripped."""
+    spaces to the next multiple of 4 (so tab-aligned columns stay aligned).
+    Only the end of the line is stripped."""
     text = itm._ANSI.sub("", value)
-    text = text.replace("\t", "    ").replace("\n", " ").replace("\r", " ")
-    return itm._CONTROLS.sub("", text).rstrip()
+    text = text.replace("\n", " ").replace("\r", " ")
+    return itm._CONTROLS.sub("", text).expandtabs(4).rstrip()
 
 
 # --- which row has a pane ----------------------------------------------------
