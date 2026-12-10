@@ -21,7 +21,6 @@ from collections import namedtuple
 from . import items as itm
 from . import sources
 from . import stages
-from . import tasks
 
 PROTOCOL_VERSION = 1
 ACTIONS = ("peek", "jump")
