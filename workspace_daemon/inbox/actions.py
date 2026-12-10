@@ -32,6 +32,10 @@ keeps unsent ops in a small pending file and retries them with the same op_id,
 and logs every op for the audit screen. `D` drafts a reply (`draft_for_me`) and
 `done_reaction` adds an emoji reaction after `d` (`react_done`).
 
+The pane helper (`pane:`; pane.py) adds two more read-only calls, `pane_peek`
+(the last lines of an agent's screen) and `pane_jump` (focus its pane). Neither
+writes, so neither confirms; the screen text is never kept or sent anywhere.
+
 0.4.0 adds two read-only calls: `fetch_context` (the configured context
 command) and `summarize` (one no-tools bridge call, cached on disk). Neither
 changes anything outside the inbox's own state files, so neither confirms.
@@ -50,6 +54,7 @@ from . import acts as acts_mod
 from . import context, customactions, draftme, invites, items, mrkdwn, views
 from . import launcher as launcher_mod
 from . import outcome as outcome_mod
+from . import pane as pane_mod
 from . import polish as polish_mod
 from . import sources, writes
 from . import summary as summary_mod
@@ -140,7 +145,7 @@ class LocalActions:
                  complete=None, actions=None, send=None, react=None,
                  polish=None, copy=False, team=None, slack_open=None,
                  acts=None, done_reaction=None, nudge_template=None,
-                 open_with=None, runner=None, task_launcher=None):
+                 open_with=None, runner=None, task_launcher=None, pane=None):
         """`rsvp`, `save`, `context`, `summary`, `send`, `react` and `polish`
         are the validated settings blocks (None: not configured); `actions`
         the validated list. `call_tools` and `complete` replace the Claude
@@ -153,7 +158,8 @@ class LocalActions:
         `runner`, default `subprocess.run`), else in the default browser.
 
         `task_launcher` is the validated `task_launcher:` block (None: `t`
-        says there is none; see launcher.py).
+        says there is none; see launcher.py). `pane` is the validated `pane:`
+        block (None: `V` and `J` say there is none; see pane.py).
 
         `acts` maps a command source's name to `{"argv", "timeout_s", "acts"}`
         for each source that listed `acts:` (None or empty: acts are off and
@@ -174,6 +180,7 @@ class LocalActions:
         self._run = runner or subprocess.run
         self.rsvp_cfg, self.save_cfg = rsvp, save
         self.context_cfg, self.summary_cfg = context, summary
+        self.pane_cfg = pane
         self.base_dir, self._call_tools = base_dir, call_tools
         self._complete = complete
         self._summary_cache = (summary_mod.SummaryCache(base_dir)
@@ -202,6 +209,35 @@ class LocalActions:
     @property
     def context_configured(self):
         return self.context_cfg is not None
+
+    @property
+    def pane_configured(self):
+        return self.pane_cfg is not None
+
+    @property
+    def pane_enter(self):
+        """`pane.enter`: what Enter does on an agent row with a pane."""
+        return self.pane_cfg["enter"] if self.pane_cfg else "menu"
+
+    @property
+    def pane_refresh_s(self):
+        return self.pane_cfg["refresh_s"] if self.pane_cfg else 3.0
+
+    def pane_peek(self, item, cancel=None):
+        """Run the pane helper's `peek` for `item`: a `pane.PeekOutcome`.
+        Blocks: call from a worker. Read-only. `cancel` (a `threading.Event`)
+        stops the command (SIGTERM, then SIGKILL after the grace period)."""
+        if not self.pane_configured:
+            return pane_mod.PeekOutcome(False, [], None, "Pane not configured")
+        return pane_mod.run_peek(self.pane_cfg, to_v1(item), cancel=cancel)
+
+    def pane_jump(self, item, cancel=None):
+        """Run the pane helper's `jump` for `item`: a `pane.JumpOutcome`.
+        Blocks: call from a worker. The helper only focuses; nothing is
+        written, so there is no confirm, no undo and no ops-log row."""
+        if not self.pane_configured:
+            return pane_mod.JumpOutcome(False, "Pane not configured")
+        return pane_mod.run_jump(self.pane_cfg, to_v1(item), cancel=cancel)
 
     def _action(self, name):
         return next((a for a in self.custom_actions if a["label"] == name),
@@ -1026,6 +1062,9 @@ class FakeActions:
     rsvp_configured = True
     save_configured = True
     context_configured = True
+    pane_configured = False         # a test turns it on (the demo has no pane)
+    pane_enter = "menu"
+    pane_refresh_s = 3.0
     summary_configured = True
     context_delay: float = 0.3
     summary_delay: float = 0.6
@@ -1074,6 +1113,14 @@ class FakeActions:
             {"title": "Related", "lines": [
                 "Ticket EX-101 (open): invented example",
                 "Doc: https://example.com/demo-doc"]}], None)
+
+    def pane_peek(self, item, cancel=None):
+        self.calls.append(("peek", item.key))
+        return pane_mod.PeekOutcome(True, ["invented demo screen"], None, None)
+
+    def pane_jump(self, item, cancel=None):
+        self.calls.append(("jump", item.key))
+        return pane_mod.JumpOutcome(True, "would focus the pane")
 
     def cached_summary(self, item, touch=False):
         row = self._summaries.get(item.key)

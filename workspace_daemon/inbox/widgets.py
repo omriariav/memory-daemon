@@ -892,6 +892,55 @@ class ContextPane(VerticalScroll):
             self.scroll_home(animate=False)
 
 
+class PeekPane(VerticalScroll):
+    """The Peek pane (`V`): the last lines of an agent's screen, read-only.
+    It only draws a view built by the app (see `PaneMixin.pane_view`); every
+    line is untrusted display text and goes in as plain `Text`, never markup.
+    It has no cursor and takes no input."""
+
+    can_focus = True
+
+    def compose(self) -> ComposeResult:
+        yield SelectableText("", id="peek-body")
+
+    def show(self, view, pal, visual):
+        body = self.query_one("#peek-body", Static)
+        width = max(30, (self.size.width or 60) - 4)
+        out = Text()
+        muted = Style(color=pal["muted"])
+        head = Style(bold=True, color=pal["accent"])
+        warn = Style(color=pal["warn"], bold=True)
+        state = view["state"]
+        if state == "off":
+            out.append("Pane not configured (set pane: in inbox.yaml).\n",
+                       Style(color=pal["muted"], italic=True))
+        elif state == "nopane":
+            out.append("This row has no pane.\n", muted)
+        elif state == "paused":
+            out.append("Paused: the terminal is not in focus.\n", muted)
+        elif state == "loading":
+            out.append(SPINNER[int(time.time() * 10) % len(SPINNER)]
+                       + " Reading the pane…\n", muted)
+        else:
+            if view["title"]:
+                _wrapped(out, view["title"], width, visual, head)
+            if state == "error":
+                _wrapped(out, "! " + (view["message"] or "failed"), width,
+                         visual, warn, "  ")
+            else:
+                for ln in view["lines"]:
+                    _wrapped(out, ln, width, visual)
+                if not view["lines"]:
+                    out.append("The pane is empty.\n", muted)
+                if view["message"]:
+                    _wrapped(out, view["message"], width, visual, muted)
+        out.append(f"read-only  ·  every {view['refresh_s']:g}s  ·  V closes\n",
+                   muted)
+        body.update(out)
+        if not self.has_focus:
+            self.scroll_end(animate=False)
+
+
 class DraftPane(Vertical):
     can_focus = True
 

@@ -45,10 +45,11 @@ from .screens import (ActionBusy, AuditScreen, ChoicePicker, ConfirmSend,
 from .sources import (SourceResult, annotate_memory, merge, units_answers,
                       units_memory_index)
 from .mrkdwn import to_slack_mrkdwn
+from .paneui import PANE_TICK_S, PaneMixin
 from .term import no_scroll_driver
 from .watch import Watcher
 from .widgets import (ITEM_PREFIX, ContextPane, DraftPane, HealthStrip,
-                      HealthView, HintBar, Queue, RoutinePane, SessionsStrip,
+                      HealthView, HintBar, PeekPane, Queue, RoutinePane, SessionsStrip,
                       StatusHeader, ThreadView, fmt_age, fuzzy, palette, render_health,
                       render_routines, scheduler_title, vis, WordInput)
 
@@ -210,7 +211,7 @@ class InboxCommands(SystemCommandsProvider):
                               help=c.help)
 
 
-class InboxApp(App):
+class InboxApp(PaneMixin, App):
     TITLE = "inbox"
     ENABLE_COMMAND_PALETTE = True
     COMMANDS = {InboxCommands}
@@ -252,6 +253,8 @@ class InboxApp(App):
         Binding("exclamation_mark", "relay", show=False),
         Binding("E", "react", show=False), Binding("P", "polish", show=False),
         Binding("c", "context", show=False), Binding("C", "context_refresh", show=False),
+        Binding("V", "peek", show=False), Binding("J", "jump", show=False),
+        Binding("full_stop", "row_menu_open", show=False),
         Binding("i", "summary(False)", show=False), Binding("I", "summary(True)", show=False),
         Binding("A", "toggle_all", show=False), Binding("S", "saved", show=False),
         Binding("question_mark", "help", show=False),
@@ -277,6 +280,8 @@ class InboxApp(App):
     #thread { height: 1fr; scrollbar-size-vertical: 1; }
     #context { height: 1fr; min-height: 6; display: none; border: round $panel; border-title-color: $text-muted; padding: 0 1; scrollbar-size-vertical: 1; }
     #context:focus { border: round $primary; border-title-color: $primary; }
+    #peek { height: 1fr; min-height: 6; display: none; border: round $panel; border-title-color: $text-muted; padding: 0 1; scrollbar-size-vertical: 1; }
+    #peek:focus { border: round $primary; border-title-color: $primary; }
     #draft-pane { height: auto; min-height: 5; max-height: 40%; overflow-y: auto; scrollbar-size-vertical: 1; }
     #queue { background: transparent; border: none; padding: 0; height: 1fr; scrollbar-size-vertical: 1; }
     #queue > .option-list--option-disabled { color: $foreground; text-opacity: 100%; }
@@ -486,6 +491,7 @@ class InboxApp(App):
         self._ctx_pending = []             # items waiting for a fetch slot
         self._ctx_sig = None               # what the pane last drew
         self._cancel = threading.Event()   # set on quit: stops context commands
+        self._pane_init()                  # V and J: the pane helper (paneui.py)
         self.remind_key = None             # m on a task: its "Remind me" card is showing
         self._custom = list(getattr(actions, "custom_actions", None) or [])
         self.task_cards = {}               # row id -> (agent row, launcher.Card)
@@ -528,6 +534,7 @@ class InboxApp(App):
                 yield Static("", id="zero")
             with Vertical(id="right"):
                 yield ThreadView(id="thread")
+                yield PeekPane(id="peek")
                 yield ContextPane(id="context")
                 yield DraftPane(id="draft-pane")
         yield HealthView(id="health")
@@ -543,11 +550,13 @@ class InboxApp(App):
         self.query_one("#health").border_title = "Health"
         self.query_one("#thread").border_title = "Thread"
         self.query_one("#context").border_title = "Context"
+        self.query_one("#peek").border_title = "Peek"
         self.query_one("#draft-pane").border_title = "Draft"
         self.set_interval(0.25, self.tick_header)
         self.set_interval(30, self.refilter)
         self.set_interval(30, self.reeval)
         self.set_interval(1.0, self.context_tick)   # expiry, spinner, ages
+        self.set_interval(PANE_TICK_S, self.pane_tick)   # the peek refresh
         self.set_interval(self.poll_s, self.poll)   # the fallback full refresh
         self.set_interval(healthmod.REFRESH_S, self.health_refresh)
         self.health_refresh()
@@ -1084,6 +1093,7 @@ class InboxApp(App):
         else:
             self.show_thread_only()
         self.context_sync()
+        self.pane_sync()
 
     def show_thread_only(self):
         it = self.current
@@ -1167,6 +1177,9 @@ class InboxApp(App):
         if f is not None and f.id == "context":
             return base + [("C", "refresh"), ("i", "summary"), ("c", "close"),
                            ("tab", "next pane"), ("esc", "queue"), ("?", "help")]
+        if f is not None and f.id == "peek":
+            return base + [("J", "jump"), ("V", "close"),
+                           ("tab", "next pane"), ("esc", "queue"), ("?", "help")]
         if f is not None and f.id in ("thread", "draft-pane"):
             return base + [("tab", "next pane"), ("y", "copy"), ("e", "edit"), ("a", "approve"), ("esc", "queue"), ("?", "help")]
         return rowmenu.verb_hints(self, it)
@@ -1237,7 +1250,16 @@ class InboxApp(App):
                 for t in e.titles}
 
     def action_row_menu(self):
-        """Enter: a menu of what the selected row can do, each entry with its
+        """Enter: the row menu, or (`pane.enter: jump`, an agent row that has
+        a pane) a jump to that pane; `.` always opens the menu."""
+        it = self.current
+        if (it is not None and self._pane_keys_ok()
+                and self.pane_enter_jumps(it)):
+            return self.action_jump()
+        self.action_row_menu_open()
+
+    def action_row_menu_open(self):
+        """`.`: a menu of what the selected row can do, each entry with its
         key. It dispatches to the same methods the keys call."""
         it = self.current
         if (it is None or self.editing or not self.main_active
@@ -1339,7 +1361,7 @@ class InboxApp(App):
         f = self.focused
         if f is not None and f.id == "queue":
             self.query_one("#queue", Queue).action_cursor_down() if d > 0 else self.query_one("#queue", Queue).action_cursor_up()
-        elif f is not None and f.id in ("thread", "draft-pane", "context", "health"):
+        elif f is not None and f.id in ("thread", "draft-pane", "context", "peek", "health"):
             f.scroll_down() if d > 0 else f.scroll_up()
 
     def action_edge(self, end):
@@ -1348,7 +1370,7 @@ class InboxApp(App):
         if f is not None and f.id == "queue" and q.rows:
             q.highlighted = q.get_option_index(ITEM_PREFIX + q.rows[-1 if end else 0].key)
             q.scroll_to_highlight()    # also when the cursor was already there
-        elif f is not None and f.id in ("thread", "context", "health"):
+        elif f is not None and f.id in ("thread", "context", "peek", "health"):
             f.scroll_end(animate=False) if end else f.scroll_home(animate=False)
 
     def action_view(self, n):
@@ -1399,6 +1421,8 @@ class InboxApp(App):
         if self.view == "health":
             return [self.query_one("#health")]
         panes = [self.query_one("#queue"), self.query_one("#thread")]
+        if self.peek_open:
+            panes.append(self.query_one("#peek"))
         if self.context_open:
             panes.append(self.query_one("#context"))
         draft = self.query_one("#draft-pane")
@@ -4249,6 +4273,7 @@ class InboxApp(App):
                     react_skipped += 1
         self._quitting = True
         self._cancel.set()      # context commands get SIGTERM and wind down
+        self._pane_quit()       # and so does a running pane helper call
         if self._act_op is not None:   # a choices/prepare lookup: read-only
             self._act_op["cancel"].set()
         if self._pre_op is not None:   # the send precheck: read-only
@@ -4569,7 +4594,9 @@ class InboxApp(App):
             ("Toggle thread order", "v: newest or oldest message first in the thread pane", self.action_toggle_thread_order),
             ("Show / hide sessions strip", "the status lines your sources send, pinned above the queue (6 lists the agents)", self.action_toggle_strip),
             ("Filter queue", "Fuzzy filter", self.action_filter),
-            ("Row menu", "enter: what the selected row can do, with a key for each", self.action_row_menu),
+            ("Peek at pane", "V: the agent's screen under the detail pane, read-only (needs pane: in inbox.yaml)", self.action_peek),
+            ("Jump to pane", "J: focus the agent's pane; types nothing (needs pane: in inbox.yaml)", self.action_jump),
+            ("Row menu", "enter (or .): what the selected row can do, with a key for each", self.action_row_menu_open),
             ("Keyboard help", "?", self.action_help),
         ] + ([("Save item to memory", "m: save this item by hand (the daemon saves on its own, ◆ = already in memory)", self.action_save_memory)] if self.actions_save_on else []) + [
             (f"Go to {t}", f"key {n}", (lambda n=n: self.action_view(n)))

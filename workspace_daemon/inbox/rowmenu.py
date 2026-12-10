@@ -59,6 +59,7 @@ KEY_TITLES = {
     "u": ("Undo last action",), "M": ("Feed rules",),
     "R": ("Show / hide resolved alerts",), "-": ("Less like this (Feed)",),
     "x": ("Mute (Feed)",),
+    "J": ("Jump to pane",), "V": ("Peek at pane",),
 }
 APPROVE_TITLES = {
     "send": ("Approve draft / acknowledge",),
@@ -232,7 +233,8 @@ def _closable(app, it):
 
 def verb_hints(app, it):
     """The footer of a selected row: at most FOOTER_MAX hints, in this order:
-    a <label>, d done, s later, # tags, t task, o open, enter more, ? help. A
+    a <label>, d done, s later, # tags, J jump, t task, o open, enter more, ?
+    help (a crowded footer drops the earlier ones, never the last two). A
     task shows `d`, `s` and `#` only when its source lists the act (the keys
     only say so otherwise; `#` is a task's only); `t` shows with a configured
     task launcher on a row that can start one."""
@@ -247,13 +249,20 @@ def verb_hints(app, it):
         hints.append(("s", "later"))
     if tasksmod.is_task(it) and app._acts_on(it, "tag"):
         hints.append(("#", "tags"))
+    # `J` jumps to the agent's pane. With `pane.enter: jump` Enter does it on
+    # an agent row, so the footer says so and `.` is the menu.
+    tail = [("⏎", "more"), ("?", "help")]
+    if app.pane_ok(it):
+        if app.pane_enter_jumps(it):
+            tail = [("⏎", "jump"), (".", "menu"), ("?", "help")]
+        else:
+            hints.append(("J", "jump"))
     if task_ok(app, it):
         hints.append(("t", "task"))
     if can_open(app, it):
         hints.append(("o", "open"))
-    hints.append(("⏎", "more"))
-    hints.append(("?", "help"))
-    return hints[:FOOTER_MAX]
+    # the closing hints always stay; a crowded footer drops the earlier ones
+    return hints[:FOOTER_MAX - len(tail)] + tail
 
 
 def build_entries(app, it):
@@ -270,6 +279,9 @@ def build_entries(app, it):
 
     if it is None:
         return entries
+    if app.pane_ok(it):
+        add(G_ACT, "J", "Jump to pane", app.action_jump,
+            detail="focuses the agent's pane; types nothing")
     task = tasksmod.is_task(it)
     review = views.is_review(it)
     synthetic = views.is_synthetic(it)
@@ -318,6 +330,10 @@ def build_entries(app, it):
     add(G_OPEN, "y", "Copy item", app.action_copy_item)
     add(G_OPEN, "Y", "Copy section", app.action_copy_section,
         detail="every item in this group")
+
+    if app.pane_ok(it):
+        add(G_OPEN, "V", "Peek at pane", app.action_peek,
+            detail="the agent's screen, read-only")
 
     # memory and context
     if (not synthetic and not task and not review and app.actions_save_on
