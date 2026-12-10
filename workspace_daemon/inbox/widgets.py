@@ -384,6 +384,12 @@ class Queue(OptionList):
         return t
 
     def _row(self, it, width, pal, now, visual):
+        t = self._row_body(it, width, pal, now, visual)
+        if getattr(it, "returning", False):   # a comment waits or is being sent
+            t.append("\n   returning…", Style(color=pal["warn"], italic=True))
+        return t
+
+    def _row_body(self, it, width, pal, now, visual):
         work = getattr(self, "works", {}).get(it.key)
         if work is not None:
             return self._work_row(it, work, width, pal, visual)

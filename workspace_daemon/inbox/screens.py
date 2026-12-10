@@ -886,6 +886,7 @@ HELP = [
         ("E", "react to the message with an emoji (react: in inbox.yaml)"),
         ("w", "waits on: Me, a person in the thread, or Nobody (acts: waits_on)"),
         ("!", "relay the item to your work session, with an optional note (acts: relay)"),
+        ("B", "return a one-line comment to the agent of the row (acts: return; only a row its source marks returnable)"),
         ("x", "mute this row: this kind from this routine / this routine / titles like it, for 1 day, 1 week or always; with acts: mute the conversation; a task: drop it"),
         ("-", "less like this: fold the routine's rows of a day into one (Feed)"),
         ("M", "rules: the ones in inbox.yaml and the ones made here (space switches a rule off, delete removes it)"),
@@ -1089,6 +1090,33 @@ class TagScreen(NoteScreen):
                 Text(problem, Style(bold=True)))
             return
         self.dismiss(text)
+
+
+class ReturnScreen(NoteScreen):
+    """The comment sent back to an agent, asked on `B` (unreleased). One line
+    of plain text, required: enter on an empty line, or on a line with a
+    character that cannot be sent (a control or format character), stays open
+    and says so; esc cancels. Dismisses with the text, or None. The text is
+    never kept by this screen."""
+
+    def __init__(self, name, max_len=300):
+        super().__init__(
+            "Comment to", f"{name}:", max_len,
+            placeholder="one line for the agent  (enter to send)",
+            hint="enter send  ·  esc cancel  ·  required")
+
+    def on_input_submitted(self, e):
+        e.prevent_default()           # NoteScreen's handler would dismiss
+        text = " ".join(e.value.split())
+        if not text:
+            problem = "a comment is required  ·  esc cancel"
+        elif not text.isprintable():
+            problem = "plain text only: a character cannot be sent"
+        else:
+            self.dismiss(text)
+            return
+        self.query_one("#note-hint", Static).update(
+            Text(problem, Style(bold=True)))
 
 
 class OutcomeScreen(NoteScreen):

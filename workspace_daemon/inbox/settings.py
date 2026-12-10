@@ -76,7 +76,7 @@ SUMMARY_KEYS = ("model", "timeout_s", "max_budget_usd")
 # Every letter the inbox binds to a key of its own (app.InboxApp.BINDINGS; a
 # test keeps this list equal to it). An `actions:` key must be another letter.
 RESERVED_KEYS = frozenset("jkgGfaedsnortLbyYRXTmcCiIASquvEPxMwD"
-                          "VJ")
+                          "VJB")
 # Bound keys that are not letters (an `actions:` key must be a letter, so
 # these can never clash; listed so the docs and a test can name them).
 RESERVED_NONLETTER_KEYS = frozenset("!><.")

@@ -29,9 +29,11 @@ from .. import state as daemon_state
 # listed on their own: they are sent as the inverse of `close`, `drop` and
 # `mute`. 0.12.0 (tasks) adds `drop` and `due`; the inverse of `due` is `due`
 # with the date it had before (`inverse_args`). 0.13.7 adds `tag` (add and
-# remove a task's tags); it has no inverse: tag again to undo it.
+# remove a task's tags); it has no inverse: tag again to undo it. Unreleased:
+# `return` (a one-line comment back to an agent); it has no inverse and is
+# never retried (`NEVER_RETRIED`).
 ACT_SETTINGS = ("close", "snooze", "mute", "waits_on", "relay", "drop", "due",
-                "tag")
+                "tag", "return")
 INVERSE = {"close": "reopen", "mute": "unmute", "drop": "reopen", "due": "due"}
 # The act that undoes a local mark of each kind, for the audit screen.
 OPS_LOG_NAME = "inbox-ops-log.jsonl"
@@ -58,7 +60,15 @@ LOST = "lost"
 # not replace a pending one of these. A `tag` op is a change (add these, remove
 # those), not a state, so a newer op must not drop an older one that is still
 # waiting for a retry.
-EVENT_ACTS = ("relay", "tag")
+EVENT_ACTS = ("relay", "tag", "return")
+# Acts that are never written to the pending file and never retried: a retry
+# minutes later would act on a screen that has changed. A failed one is shown
+# once (`FAILED`) and is gone. They also keep their text out of the ops log
+# (`log_args`).
+NEVER_RETRIED = ("return",)
+# The outcome of a `NEVER_RETRIED` act that the source refused or that did not
+# answer: nothing is kept, and the act may have reached the source.
+FAILED = "failed"
 
 
 def new_op_id():
@@ -101,6 +111,27 @@ def inverse_args(row):
     if row.get("action") == "due":
         return {"date": row.get("prev_due")}
     return {}
+
+
+def log_args(action, args):
+    """The args an ops log row keeps. Free text typed for a `NEVER_RETRIED`
+    act (a comment sent to an agent) is never logged: only its length."""
+    args = dict(args or {})
+    if action in NEVER_RETRIED:
+        note = args.get("note")
+        return {"note_chars": len(note) if isinstance(note, str) else 0}
+    return args
+
+
+def scrub(text, args):
+    """`text` with the free text of `args` taken out: a source's message may
+    echo the comment back, and that echo must not reach the ops log, the
+    pending file or a toast."""
+    note = (args or {}).get("note")
+    text = str(text or "")
+    if isinstance(note, str) and note.strip():
+        text = text.replace(note, "…")
+    return text
 
 
 def clean_note(text):
