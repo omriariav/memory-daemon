@@ -1846,6 +1846,8 @@ class InboxApp(PaneMixin, App):
             self.running.remove(p)
         p.audit["status"] = "committed" if res.ok else "failed"
         p.audit["detail"] = (p.audit["detail"] + " · " + res.detail).strip(" ·")
+        if p.kind == "return":
+            p.act_args = {}       # the comment is not kept once it was sent
         self.last_committed = p
         if p.kind == "due":
             self._due_settled(p, res)

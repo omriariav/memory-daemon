@@ -496,6 +496,9 @@ class SendTest(PilotBase):
                 "✓ synced" in t for t in toasts(app))))
             await wait_for(pilot, lambda: any(
                 r["status"] == "synced" for r in app.audit))
+            # the app does not keep the text once it was sent
+            self.assertEqual(app.last_committed.kind, "return")
+            self.assertEqual(app.last_committed.act_args, {})
         self.assertEqual(self.leaked(app), [])
         rows = [r for r in app.actions.ops_rows() if r["action"] == "return"]
         self.assertEqual([(r["id"], r["result"], r["args"]) for r in rows],
