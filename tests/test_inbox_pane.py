@@ -561,8 +561,9 @@ def peek_text(app):
 
 
 def base_peek_text(app):
-    """The Peek widget's text, read from the base screen: `app.query_one`
-    only sees the top screen, so under a modal it finds nothing."""
+    """The Peek widget's text, read from the base screen (defensive: in
+    Textual 8 `app.query_one` searches the default screen, but this does not
+    rely on that while a modal screen is open)."""
     return str(app.screen_stack[0].query_one("#peek-body").render())
 
 

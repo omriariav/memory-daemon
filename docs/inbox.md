@@ -1575,8 +1575,9 @@ A Slack or mail row that a task was started from has no `J` and no `V`.
 - A failed read is one line in the pane, and the next one comes at most 10 s
   later.
 - While the Peek pane is not visible (another view, or a screen such as the
-  help or the row menu is open) no peek runs and the text is dropped; it reads
-  again when you are back.
+  help or the row menu is open) no peek runs and the text is dropped, and the
+  pane shows "Hidden: it reads again when you are back."; it reads again when
+  you are back.
 - `J` jumps to the agent's pane: the command focuses it in the terminal and
   types nothing. There is no confirm dialog, no undo window, no mark and no
   audit-log row: nothing is written. The result is a toast. A second `J` while

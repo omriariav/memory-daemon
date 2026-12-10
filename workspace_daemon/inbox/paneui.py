@@ -102,10 +102,11 @@ class PaneMixin:
         self._set_peek_open(True)
 
     def _peek_widget(self):
-        """The Peek pane. It lives on the base screen, so look there:
-        `query_one` only searches the top screen, which is a modal one while a
-        menu or a dialog is open (the text behind it must still be redrawn or
-        cleared)."""
+        """The Peek pane. It lives on the base screen, so look there. This is
+        defensive: in Textual 8 `App.query_one` searches the default screen
+        and also finds it under a modal one, but the text behind a menu or a
+        dialog must always be redrawn or cleared, so the lookup does not
+        depend on that."""
         return self.screen_stack[0].query_one("#peek")
 
     def _set_peek_open(self, on):
