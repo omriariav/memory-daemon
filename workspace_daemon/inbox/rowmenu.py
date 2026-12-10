@@ -234,7 +234,7 @@ def _closable(app, it):
 def verb_hints(app, it):
     """The footer of a selected row: at most FOOTER_MAX hints, in this order:
     a <label>, d done, s later, # tags, J jump, t task, o open, enter more, ?
-    help (a crowded footer drops the earlier ones, never the last two). A
+    help (a crowded footer drops the later ones before them, never the last two). A
     task shows `d`, `s` and `#` only when its source lists the act (the keys
     only say so otherwise; `#` is a task's only); `t` shows with a configured
     task launcher on a row that can start one."""
@@ -261,7 +261,7 @@ def verb_hints(app, it):
         hints.append(("t", "task"))
     if can_open(app, it):
         hints.append(("o", "open"))
-    # the closing hints always stay; a crowded footer drops the earlier ones
+    # the closing hints always stay; a crowded footer drops `o` and `t` first
     return hints[:FOOTER_MAX - len(tail)] + tail
 
 

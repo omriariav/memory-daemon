@@ -87,7 +87,7 @@ inbox behaves exactly as before.
   is refused (give it another letter). The free ones are `B F H K N O Q U W Z`
   and `h l p z`.
 - The footer's last two hints, `enter more` and `? help`, always stay: a row
-  with more hints than fit drops an earlier one.
+  with more hints than fit drops `o open` or `t task`.
 
 ## [0.13.7] - 2026-11-30
 

@@ -2345,7 +2345,7 @@ At most 10 heartbeats. The files are only `stat`ed.
 Five verbs carry the day: `a` approve, `d` done, `s` later, `t` task and `o`
 open. `enter` opens a menu of everything else the selected row can do. The
 footer shows at most these hints (seven at most; the last two, `enter more` and
-`? help`, always stay, so a crowded footer drops an earlier hint):
+`? help`, always stay, so a crowded footer drops `o open` or `t task` first):
 
 | Hint | Shown when |
 | --- | --- |
