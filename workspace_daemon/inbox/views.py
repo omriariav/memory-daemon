@@ -126,7 +126,7 @@ def agent_bucket(item):
     """`needs_you`, `working` or `done`: `meta.bucket` when it names one, else
     from the section (urgent and needs_reply wait for you, the rest work)."""
     bucket = item.meta.get("bucket") if isinstance(item.meta, dict) else None
-    if bucket in dict(AGENT_BUCKETS):
+    if isinstance(bucket, str) and bucket in dict(AGENT_BUCKETS):
         return bucket
     return "needs_you" if item.section in ("urgent", "needs_reply") \
         else "working"

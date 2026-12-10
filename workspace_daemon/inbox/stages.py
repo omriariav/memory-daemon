@@ -122,11 +122,12 @@ def agent_facts(item):
     state = _line(meta, "state", LABEL_MAX)
     # A closed card is one the Agents view lists under DONE: `bucket: done`.
     # A finished card that waits for a sign-off is not closed.
-    closed = meta.get("bucket") == "done"
+    bucket = meta.get("bucket")
+    closed = bucket == "done"
     completed = state in COMPLETED_STATES
     if not state:
         state = {"needs_you": "needs you", "working": "working",
-                 "done": "done"}.get(meta.get("bucket"), "")
+                 "done": "done"}.get(bucket if isinstance(bucket, str) else "", "")
     name = (_line(meta, "display", DISPLAY_MAX) or _line(meta, "name", LABEL_MAX)
             or itm.truncate(itm.clean_line(getattr(item, "who", "") or ""),
                             LABEL_MAX))
