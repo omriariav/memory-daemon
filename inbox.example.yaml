@@ -334,7 +334,7 @@ sources:
 # (read-only, pick one), prepare (read-only, shows what will happen; may say
 # duplicate), then, after the confirm and the 5 s undo window, run (once, never
 # retried). The key must be one the inbox does not use: h l p z or one
-# of B F H K N O Q U W Z (`t` starts a task, see task_launcher below). A successful run marks the item done
+# of F H K N O Q U W Z (`t` starts a task, see task_launcher below). A successful run marks the item done
 # (mark_done: false keeps it). See "Actions protocol" in docs/inbox.md.
 # actions:
 #   - key: "p"
