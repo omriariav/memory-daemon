@@ -18,6 +18,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -962,6 +963,58 @@ class HiddenTest(PilotBase):
             await pilot.press("B")
             await pilot.pause(0.15)
             self.assertEqual(len(app.screen_stack), 1)
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "Textual not installed")
+class ReturnTargetRuleTest(unittest.TestCase):
+    """`return_target` is `stages.agent_behind` plus its own filter. Calls it
+    on a bare stand-in, so no screen runs."""
+
+    @staticmethod
+    def target(row, work=None, acts_on=True):
+        me = SimpleNamespace(work_by_key={row.key: work} if work else {},
+                             _acts_on=lambda _it, _act: acts_on)
+        return InboxApp.return_target(me, row)
+
+    @staticmethod
+    def task_row(**meta):
+        meta = dict({"kind": "task", "task_type": "todo",
+                     "date": "2030-01-01"}, **meta)
+        return from_v1(itm.parse_item(
+            {"v": 1, "id": "task:1", "source": "other", "section": "fyi",
+             "urgency": "digest", "sender": "bot", "where": "tasks",
+             "gist": "gist", "ts": 1893492000.0, "link": None, "thread": [],
+             "draft": None, "actions": [], "meta": meta}))
+
+    def test_a_started_card_counts_when_no_staged_view_joined_it(self):
+        task, card = self.task_row(), agent_row(1)
+        task.task = (card, object())
+        self.assertIs(self.target(task), card)
+
+    def test_a_staged_task_with_no_joined_agent_has_none(self):
+        # the card started from it is not used when the staged view found
+        # no agent for the row (as before the shared lookup)
+        task, card = self.task_row(), agent_row(1)
+        task.task = (card, object())
+        work = SimpleNamespace(agent=None)
+        self.assertIsNone(self.target(task, work))
+
+    def test_the_joined_agent_wins_over_the_started_card(self):
+        task, joined, card = self.task_row(), agent_row(1), agent_row(2)
+        task.task = (card, object())
+        self.assertIs(self.target(task, SimpleNamespace(agent=joined)), joined)
+
+    def test_a_closed_task_row_has_none(self):
+        task = self.task_row(closed_on="2030-01-09")
+        task.task = (agent_row(1), object())
+        self.assertIsNone(self.target(task, SimpleNamespace(agent=agent_row(1))))
+
+    def test_the_filter_stays_on_top(self):
+        self.assertIsNone(self.target(agent_row(1, returnable=False)))
+        self.assertIsNone(self.target(agent_row(1, bucket="done")))
+        self.assertIsNone(self.target(agent_row(1), acts_on=False))
+        row = agent_row(1)
+        self.assertIs(self.target(row), row)
 
 
 @unittest.skipUnless(HAVE_TEXTUAL, "Textual not installed")

@@ -1504,6 +1504,41 @@ class EnterTest(FastTick, WorkerCleanup, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(hints[-3:], [("J", "jump"), ("⏎", "more"),
                                           ("?", "help")])
 
+    async def test_an_agent_row_with_a_pane_and_a_return_shows_o_then_b_then_j(self):
+        acts = pane_actions()
+        app = make_app([agent_dict(1, returnable=True)], acts)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, app)
+            row = app.items[0]
+            self.assertTrue(app.pane_ok(row))
+            with mock.patch.object(app, "_acts_on", return_value=True), \
+                    mock.patch.object(rowmenu, "task_ok", return_value=False), \
+                    mock.patch.object(rowmenu, "can_open", return_value=True):
+                hints = rowmenu.verb_hints(app, row)
+                # room for all: d s o B J, then the two closing hints
+                self.assertEqual(hints, [
+                    ("d", "done"), ("s", "later"), ("o", "open"),
+                    ("B", "return"), ("J", "jump"), ("⏎", "more"),
+                    ("?", "help")])
+                # with `pane.enter: jump` the tail is longer: `J` goes first
+                acts.pane_enter = "jump"
+                hints = rowmenu.verb_hints(app, row)
+                self.assertEqual(hints, [
+                    ("d", "done"), ("s", "later"), ("o", "open"),
+                    ("B", "return"), ("⏎", "jump"), (".", "menu"),
+                    ("?", "help")])
+            # one more verb in front (`t`): `J` is dropped, then `B` stays
+            with mock.patch.object(app, "_acts_on", return_value=True), \
+                    mock.patch.object(rowmenu, "task_ok", return_value=True), \
+                    mock.patch.object(rowmenu, "can_open", return_value=True):
+                acts.pane_enter = "menu"
+                hints = rowmenu.verb_hints(app, row)
+                self.assertEqual(hints, [
+                    ("d", "done"), ("s", "later"), ("t", "task"),
+                    ("o", "open"), ("B", "return"), ("⏎", "more"),
+                    ("?", "help")])
+                self.assertEqual(len(hints), rowmenu.FOOTER_MAX)
+
     async def test_help_names_the_new_keys(self):
         acts = pane_actions()
         app = make_app(self.rows(), acts)

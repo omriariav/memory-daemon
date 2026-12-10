@@ -449,6 +449,63 @@ class NoLiveStateTest(unittest.TestCase):
         self.assertEqual(stage_of(build(a), "ag:1"), stages.DELEGATED)
 
 
+class AgentBehindTest(unittest.TestCase):
+    """`agent_behind` is the one lookup of the agent row behind a row. It
+    applies no filter."""
+
+    def test_an_agent_row_is_its_own_agent(self):
+        a = agent(1)
+        self.assertIs(stages.agent_behind(a), a)
+        self.assertIs(stages.agent_behind(a, None), a)
+        note_row = note(2)                      # an `agent_note` is one too
+        self.assertIs(stages.agent_behind(note_row), note_row)
+
+    def test_it_applies_no_filter_to_an_agent_row(self):
+        closed = agent(1, bucket="done", returnable=False, pane=False)
+        self.assertIs(stages.agent_behind(closed), closed)
+
+    def test_a_task_row_uses_the_agent_folded_into_it(self):
+        t, a = task(1), agent(1, "task:1", live_state="working")
+        work = work_of(build(t, a), "task:1")
+        self.assertIs(stages.agent_behind(t, work), a)
+
+    def test_the_folded_agent_beats_the_started_card(self):
+        t, folded, started = task(1), agent(1), agent(2)
+        t.task = (started, object())
+        work = stages.Work(row=t, stage=stages.MINE, cell="", tone="", key=(),
+                           age="", agent=folded)
+        self.assertIs(stages.agent_behind(t, work), folded)
+
+    def test_a_task_row_falls_back_to_the_started_card(self):
+        t, started = task(1), agent(2)
+        t.task = (started, object())
+        self.assertIs(stages.agent_behind(t, None), started)
+        work = stages.Work(row=t, stage=stages.MINE, cell="", tone="", key=(),
+                           age="", agent=None)
+        self.assertIs(stages.agent_behind(t, work), started)
+
+    def test_a_task_row_with_neither_has_none(self):
+        t = task(1)
+        self.assertIsNone(stages.agent_behind(t, None))
+        t.task = ()
+        self.assertIsNone(stages.agent_behind(t, None))
+
+    def test_a_closed_task_row_still_has_its_agent(self):
+        t = task(1, closed_on=day(0))
+        a = agent(1, "task:1", bucket="done")
+        self.assertTrue(tasks.is_closed(t))
+        work = work_of(build(t, a), "task:1")
+        self.assertIs(stages.agent_behind(t, work), a)
+        t.task = (a, object())
+        self.assertIs(stages.agent_behind(t, None), a)
+
+    def test_a_row_that_is_neither_has_none_even_with_a_started_task(self):
+        slack = from_v1(itm.parse_item(raw("s:1", "fyi")))
+        slack.task = (agent(1), object())
+        self.assertIsNone(stages.agent_behind(slack, None))
+        self.assertIsNone(stages.agent_behind(None, None))
+
+
 class JoinTest(unittest.TestCase):
     def test_the_agent_is_folded_into_its_task(self):
         works = build(task(1), agent(1, "task:1", live_state="working"))
