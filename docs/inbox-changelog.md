@@ -45,6 +45,27 @@ inbox behaves exactly as before.
   `output`, `pane`, `returnable` and `stalled`. Same rule: absent when missing or wrong.
 - **`stages.py`**: the pure rules of the staged view (the stage of a row, the
   join of an agent row to its task row, the sort keys, workstream counts).
+- **`pane:`** in `inbox.yaml` (`argv`, `timeout_s`, `refresh_s`, `lines`,
+  `enter`) and the pane protocol: a helper command that serves two calls, `peek`
+  (the last lines of an agent's screen, read-only) and `jump` (focus the pane,
+  type nothing). Off until set. See "Pane protocol" in
+  [inbox.md](inbox.md#pane-protocol).
+- **`V` peek** for a row that has a pane (`meta.pane: true` on an agent row, or
+  the agent folded into or started from a task row): a read-only Peek pane under
+  the detail pane that reads the screen again every `pane.refresh_s` seconds
+  while it is open and the row stays selected. One helper call runs at a time; a
+  new selection, closing the pane, the terminal losing focus and quitting stop
+  the call (`SIGTERM` to its process group, `SIGKILL` 5 s later). Lines are
+  cleaned (ANSI, control characters, bidi) and capped (200 characters a line,
+  the last 40 lines, 256 KB raw). The text stays in memory for the selected row
+  and is never given to a model: `i`, `I`, `D`, `P` and the outcome pre-fill do
+  not see it.
+- **`J` jump** to the agent's pane, on every row that has one. It only focuses:
+  no confirm, no undo window, no mark. "Jump to pane" is the first entry of the
+  row menu.
+- **`pane.enter: jump`** (default `menu`): `enter` jumps on an agent row that
+  has a pane. `.` opens the row menu on any row, and the palette keeps "Row
+  menu".
 
 ### Changed
 
@@ -62,6 +83,11 @@ inbox behaves exactly as before.
   menu leave them out.
 - In the staged layout `f` opens the workstream picker instead of cycling the
   sources. The help overlay says so.
+- `V` and `J` are keys of the inbox now, so an `actions:` entry on `V` or `J`
+  is refused (give it another letter). The free ones are `B F H K N O Q U W Z`
+  and `h l p z`.
+- The footer's last two hints, `enter more` and `? help`, always stay: a row
+  with more hints than fit drops an earlier one.
 
 ## [0.13.7] - 2026-11-30
 

@@ -89,6 +89,24 @@ alert_urgent_max_age_h: 6
 #   argv: ["python3", "~/bin/my-inbox-context.py"]
 #   timeout_s: 20            # 2 to 60; on a timeout: SIGTERM, then SIGKILL after 5 s
 
+# Peek (V key) and jump (J key) for an agent row that has a pane
+# (meta.pane: true). Off until set; there is no default. The command gets
+# {"v": 1, "action": "peek" | "jump", "item": {...}} on stdin (never in argv)
+# and prints ONE JSON line: for peek {"v": 1, "ok": true, "title": "...",
+# "lines": ["..."], "message": null}, for jump {"v": 1, "ok": true, "message":
+# "focused"}. peek MUST be read-only (it runs on its own while the peek is
+# open); jump MUST only focus the pane and type nothing. One call runs at a
+# time; a timeout, a new selection, closing the pane and quitting stop the
+# whole process group (SIGTERM, then SIGKILL after 5 s). The screen text is
+# cleaned, kept in memory only and never given to a model. See "Pane protocol"
+# in docs/inbox.md.
+# pane:
+#   argv: ["python3", "~/bin/my-inbox-pane.py"]
+#   timeout_s: 10            # 2 to 60
+#   refresh_s: 3             # 1 to 30: how often an open peek is read again
+#   lines: 40                # 10 to 80: the last lines the peek keeps
+#   enter: menu              # menu (default) or jump: enter jumps on an agent row with a pane
+
 # AI summary on demand (i key; I asks again). Off until set; there is no
 # default. One headless Claude call through the daemon's bridge with NO tools
 # at all (text only), over the item, its thread and the loaded context. The
@@ -316,7 +334,7 @@ sources:
 # (read-only, pick one), prepare (read-only, shows what will happen; may say
 # duplicate), then, after the confirm and the 5 s undo window, run (once, never
 # retried). The key must be one the inbox does not use: h l p z or one
-# of B F H J K N O Q U V W Z (`t` starts a task, see task_launcher below). A successful run marks the item done
+# of B F H K N O Q U W Z (`t` starts a task, see task_launcher below). A successful run marks the item done
 # (mark_done: false keeps it). See "Actions protocol" in docs/inbox.md.
 # actions:
 #   - key: "p"

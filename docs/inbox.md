@@ -184,6 +184,73 @@ stdin, never in argv, and is untrusted: a command that writes or queries with
 it must treat it as data. A command is never retried by the inbox; a failure
 is cached for 30 s so the pane does not rerun a broken command on every key.
 
+## Pane protocol
+
+`V` peeks at the screen of an agent's pane and `J` jumps to it (see [Peek and
+jump](#peek-and-jump-v-j)). Both run the command configured as `pane:` in
+`inbox.yaml`. There is no default: without `pane:` the inbox runs nothing and
+the keys say "Pane not configured". The command is any program, run without a
+shell (`~` at the start of an argument is expanded). It is called with **no
+extra arguments**, receives one JSON object on stdin and prints one JSON
+object on one line on stdout. One program serves both calls; `action` says
+which:
+
+```json
+{"v": 1, "action": "peek", "item": { ...the item v1 dict, as listed... }}
+{"v": 1, "action": "jump", "item": { ...the item v1 dict, as listed... }}
+```
+
+The `item` is the agent row (`meta.kind: agent` with `meta.pane: true`). The
+inbox never learns the id of the pane: the command finds the pane again from
+the row, and answers `ok: false` when it cannot. When the selected row is a
+task row, the item is the agent row folded into it (the staged layout) or
+started from it (`t`), when that agent row has a pane.
+
+`peek` answers:
+
+```json
+{"v": 1, "ok": true, "title": "build-bot · working", "lines": ["reading page 4 of 9", "..."], "message": null}
+```
+
+`jump` answers:
+
+```json
+{"v": 1, "ok": true, "message": "focused"}
+```
+
+| Field | Type | Rule |
+| --- | --- | --- |
+| `v` | int | required, exactly `1` |
+| `ok` | bool | required; `false` shows `message` instead of the lines (peek) or in a toast (jump) |
+| `lines` | list | `peek` only, optional (empty when left out): strings, the pane's text, top to bottom |
+| `title` | string or null | `peek` only, optional; shown above the lines (cleaned to one line, cut at 80 characters) |
+| `message` | string or null | optional; cleaned to one line and cut at 300 characters. For `jump`, the toast on success; for `peek` with `ok: false`, the reason |
+
+**Caps.** Everything the command prints is untrusted display text (see
+"Untrusted text"). Every line is cleaned to one line with `clean_line` (ANSI
+and OSC escapes, control characters and bidi overrides removed) and cut at 200
+characters. Blank lines at the end are dropped (a screen has many) and only
+the last `pane.lines` lines are kept (10 to 80, default 40). The raw output is
+limited to 256 KB: the command's process group is stopped past that and the
+pane shows "response is too large". A wrong type, a missing `v` or `ok`, a
+`lines` that is not a list of strings, or output that is not JSON shows "bad
+response: ..." instead of partial text.
+
+**`peek` must be read-only and `jump` must only focus.** `peek` runs on its
+own, every `pane.refresh_s` seconds while the pane is open and the row stays
+selected. Neither call may type, send, answer a prompt or change anything:
+`jump` moves the focus to the agent's pane and does nothing else, which is why
+it has no confirm dialog and no undo window. The command must exit within
+`timeout_s` (default 10, 2 to 60) or, on `SIGTERM`, stop and wait for any child
+processes it started before it exits. A timeout, a new selection, closing the
+pane, the terminal losing focus and quitting all send `SIGTERM` to the whole
+process group and `SIGKILL` 5 s later, whatever is still running (the same
+handling as the context command). A non-zero exit shows `exit N` and the tail
+of stderr. Item text reaches the command only as JSON on stdin, never in argv.
+**One call runs at a time**: a call is never started while another one runs,
+and nothing is queued behind it. A command is never retried by the inbox; a
+failed `peek` is tried again at most every 10 s while the pane stays open.
+
 ## Actions protocol
 
 `actions:` in `inbox.yaml` adds generic, confirmed write actions, one key each.
@@ -1365,7 +1432,7 @@ argv unchanged for every other caller.)
 
 The key of an `actions:` entry (`p` in the example) runs the flow below on the
 selected item. The key must be a letter the inbox does not use itself; the
-free ones are `h l p z` and `B F H J K N O Q U V W Z`, and
+free ones are `h l p z` and `B F H K N O Q U W Z`, and
 validation refuses any other (and a key or label used twice). `t` is not free
 since 0.13.3: it starts a task from a row (see [Start a task](#start-a-task-t)).
 An old `actions:` entry on `t` is refused with a message that says so; give it
@@ -1472,6 +1539,43 @@ asks again even when one is cached. It needs `summary:` in `inbox.yaml`
 - The summary leaves your machine: the item text goes to the model, like any
   other bridge run. Only configure `summary:` if that is acceptable for the
   items your sources list.
+
+### Peek and jump (`V`, `J`)
+
+An agent row whose source sends `meta.pane: true` has a live pane (a terminal
+tab or window the agent runs in). Two keys work on it, and both need `pane:` in
+`inbox.yaml` (see [Pane protocol](#pane-protocol)); without it they toast "Pane
+not configured". They work on any row that has a pane: an agent row, and a task
+row that has an agent folded into it (the [staged
+layout](#the-staged-layout)) or started from it (`t`); they use that agent row.
+
+- `V` shows or hides the Peek pane, under the detail pane (so the right column
+  reads detail, peek, context, draft). It opens at once and reads the pane.
+  While it is open and the same row stays selected it reads again every
+  `pane.refresh_s` seconds, one call at a time. A new selection stops the call
+  that runs (`SIGTERM` to its process group, then `SIGKILL` 5 s later) and the
+  old text goes; the new row is read after about 400 ms (moving quickly
+  through the queue reads only where you stop). A row with no pane shows "This
+  row has no pane" and nothing runs; `V` on such a row does not open the pane.
+- The pane is read-only: it has no cursor and no input, and it says
+  `read-only`. `tab` reaches it and `j`/`k`, `g`/`G` scroll it.
+- The text is kept in memory only, for the selected row only. It is dropped
+  when the selection changes, when the pane closes and when the terminal loses
+  focus (the refresh stops until it is back, in a terminal that reports
+  focus). It is never written to disk, to the ops log or to any log, and it is
+  never given to a model: `i`, `I`, `D`, `P` and the outcome pre-fill read the
+  item (and the context sections), not the peek.
+- A failed read is one line in the pane, and the next one comes at most 10 s
+  later.
+- `J` jumps to the agent's pane: the command focuses it in the terminal and
+  types nothing. There is no confirm dialog, no undo window, no mark and no
+  audit-log row: nothing is written. The result is a toast. A second `J` while
+  one runs is refused; a peek that runs is stopped first. "Jump to pane" is
+  also the first entry of the row menu (`enter`, `enter`).
+- `pane.enter: jump` makes `enter` jump on an agent row that has a pane. The
+  menu then opens with `.` (which opens it on every row) and from the `ctrl+p`
+  palette ("Row menu"). On every other row, `enter` still opens the menu. The
+  default is `menu`: `enter` is the same on every row.
 
 ### Mail label filter
 
@@ -1658,6 +1762,7 @@ defaults; a broken one prints every problem and exits 2.
 | `rsvp` | off | calendar RSVP through the Claude bridge (below) |
 | `save` | off | the command `m` runs to save an item (below) |
 | `context` | off | the command the Context pane (`c`) runs (below) |
+| `pane` | off | the command `V` (peek) and `J` (jump) run, and what `enter` does on an agent row (below) |
 | `actions` | none | custom confirmed write actions, one key each (below) |
 | `summary` | off | the AI summary (`i`) through the Claude bridge (below) |
 | `send` | off | real Slack send for replies and nudges; `mode` send / draft / both (see "Slack send" and "Draft and copy") |
@@ -1718,6 +1823,13 @@ See [Actions protocol](#actions-protocol).
 `context:` (no default; omit it and the Context pane is off): `argv` (list, no
 shell) and `timeout_s` (2 to 60, default 20; a timeout stops the command with
 `SIGTERM`, then `SIGKILL` 5 s later). See [Context protocol](#context-protocol).
+
+`pane:` (no default; omit it and `V` and `J` are off): `argv` (list, no
+shell), `timeout_s` (2 to 60, default 10), `refresh_s` (1 to 30, default 3: how
+often an open peek is read again), `lines` (10 to 80, default 40: how many of
+the last lines the peek keeps) and `enter` (`menu`, the default, or `jump`:
+what `enter` does on an agent row that has a pane, see [Peek and
+jump](#peek-and-jump-v-j)). See [Pane protocol](#pane-protocol).
 
 `summary:` (no default; omit it and the summary is off; `summary: {}` enables
 it with these defaults):
@@ -1859,7 +1971,8 @@ to 40 characters), `live_state` (`working`, `blocked`, `done`, `error` or
 `idle`), `blocked_kind` (`permission`, `question` or `auth`), `step` (the
 current step, one line, up to 120 characters), `state_at` (epoch seconds, when
 `live_state` last changed), `output` (the final summary, one line, up to 300
-characters), `stalled` (true: no update for a while), `pane` (a pane exists) and `returnable` (the source would take a
+characters), `stalled` (true: no update for a while), `pane` (a pane exists: `V` peeks at it and `J` jumps to
+it, see [Peek and jump](#peek-and-jump-v-j)) and `returnable` (the source would take a
 comment back now).
 
 An agent row that waits for you (section `urgent` or `needs_reply`) is in the
@@ -2231,7 +2344,8 @@ At most 10 heartbeats. The files are only `stat`ed.
 
 Five verbs carry the day: `a` approve, `d` done, `s` later, `t` task and `o`
 open. `enter` opens a menu of everything else the selected row can do. The
-footer shows at most these hints (seven at most, and a row can have all seven):
+footer shows at most these hints (seven at most; the last two, `enter more` and
+`? help`, always stay, so a crowded footer drops an earlier hint):
 
 | Hint | Shown when |
 | --- | --- |
@@ -2239,9 +2353,10 @@ footer shows at most these hints (seven at most, and a row can have all seven):
 | `d done` | always (on a task row only when its source lists `close`) |
 | `s later` | always (on a task row only when its source lists `due`) |
 | `# tags` | on a task row whose source lists `tag` |
+| `J jump` | `pane:` is set and the row has a pane (see [Peek and jump](#peek-and-jump-v-j)) |
 | `t task` | `task_launcher:` is set and the row can start a task (not a digest, saved, review or agent row, an invite or an alert, and not a row whose task is still running) |
 | `o open` | the row has a link, or `slack_open:` gives it one, or the task started from it has finished and has a report link |
-| `enter more` | always |
+| `enter more` | always (with `pane.enter: jump`, on an agent row with a pane: `enter jump` and `. menu`) |
 | `? help` | always |
 
 What the three verbs do by row:
@@ -2288,6 +2403,11 @@ It calls the same methods as the keys, so nothing about an action changes.
   are only in the palette and the help, and keep their keys.
 - `tab` switches pane. On a Feed row `tab` moves to the details (`enter`
   used to; it opens the menu now).
+- `.` opens the same menu on any row. It matters with `pane.enter: jump`,
+  where `enter` jumps on an agent row that has a pane (see [Peek and
+  jump](#peek-and-jump-v-j)).
+- On a row that has a pane (with `pane:` set) the first entry is `J` "Jump to
+  pane", and `V` "Peek at pane" is listed under Open and copy.
 
 Every key listed below still works as before.
 
@@ -2306,7 +2426,8 @@ rules, `y` copy the item, `Y` copy its group,
 `w` waits on, `!` relay and `D` draft for me, and in a row whose source lists `mute` `x` also mutes the conversation (all in [Acts](#acts)),
 `L` audit log (the ops log with acts on), `b` Hebrew order, `v` thread order (newest or oldest first;
 saved), `ctrl+t` theme, `ctrl+p` palette, `?` help,
-`q` quit.
+`q` quit. With `pane:` set, `V` peeks at an agent's pane, `J` jumps to it and
+`.` always opens the row menu (see [Peek and jump](#peek-and-jump-v-j)).
 
 Up to 0.8 `1`-`4` jumped to a section and `S` opened a Saved screen; `[`/`]`
 and the Feed replace them.
@@ -2463,6 +2584,16 @@ header and the help overlay show the inbox version.
 - The Context pane and the summary are read-only and never ask for
   confirmation. The context command is yours and must be read-only; the summary
   runs the bridge with no tools at all and treats item text as data.
+- Peek and jump (`pane:`) are read-only and never ask for confirmation. `V`
+  reads the screen of an agent's pane every few seconds, one call at a time,
+  only while its pane is open and the row stays selected; the text is cleaned,
+  capped, kept in memory for that row only, dropped on a selection change, on
+  close and when the terminal loses focus, never written anywhere and never
+  given to a model (`i`, `I`, `D`, `P` and the outcome pre-fill do not see it).
+  `J` only focuses: it types nothing and changes nothing, so it has no confirm,
+  no undo window and no mark. The `pane:` command is yours and must obey that;
+  it runs without a shell, gets the item on stdin only, and a timeout or quit
+  stops its whole process group.
 - Every action lands in the audit log (`L`).
 - Acts (0.10.0) are off until a source lists `acts:`. They go out only after
   the undo window, from a worker, to the command you configured, with the item
