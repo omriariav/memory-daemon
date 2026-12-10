@@ -1045,9 +1045,13 @@ def run_command_source(name, argv, timeout_s=20.0, show_all=False):
     return SourceResult(name, rows, stale, age, error, status)
 
 
-def _act_failure(message):
+def _act_failure(message, unparsed):
+    """A failed act call. `unparsed` is the fixed class of a run whose reply
+    could not be read (`cannot run`, `timed out after 20s`, `exit 1`, ...):
+    the source never answered, so `message` may hold its stderr and a caller
+    that must not keep free text keeps `unparsed` instead."""
     return {"ok": False, "message": message, "shadow": False,
-            "conflict": False}
+            "conflict": False, "unparsed": unparsed}
 
 
 def run_command_act(argv, request, timeout_s=20.0):
@@ -1063,17 +1067,18 @@ def run_command_act(argv, request, timeout_s=20.0):
         status, code, out, err = _run_capped(
             _expand(argv) + ["act"], timeout_s, stdin_bytes=payload)
     except (OSError, ValueError, TypeError) as exc:
-        return _act_failure(f"cannot run: {exc}")
+        return _act_failure(f"cannot run: {exc}", "cannot run")
     if status == "timeout":
-        return _act_failure(f"timed out after {timeout_s:g}s")
+        return _act_failure(f"timed out after {timeout_s:g}s",
+                            f"timed out after {timeout_s:g}s")
     if status == "overflow":
-        return _act_failure("response is too large")
+        return _act_failure("response is too large", "response is too large")
     if code != 0:
-        return _act_failure(f"exit {code}: {_stderr_tail(err)}")
+        return _act_failure(f"exit {code}: {_stderr_tail(err)}", f"exit {code}")
     try:
         return itm.parse_act_response(out.decode("utf-8", "replace"))
     except itm.ItemError as exc:
-        return _act_failure(f"bad response: {exc}")
+        return _act_failure(f"bad response: {exc}", "bad response")
 
 
 # --- aggregate --------------------------------------------------------------

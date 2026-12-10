@@ -32,6 +32,7 @@ from workspace_daemon.inbox.store import InboxStore  # noqa: E402
 HAVE_TEXTUAL = importlib.util.find_spec("textual") is not None
 
 if HAVE_TEXTUAL:
+    from textual import events
     from workspace_daemon.inbox import sources
     from workspace_daemon.inbox.app import InboxApp, RETURN_NOT_NOW
     from workspace_daemon.inbox.screens import ReturnScreen
@@ -88,6 +89,19 @@ class FakeEcho:
             "note = (req.get('args') or {}).get('note', '')\n"
             "print(json.dumps({'ok': False, 'shadow': False, "
             "'conflict': False, 'message': 'cannot paste: ' + note}))\n")
+        self.argv = [sys.executable, str(self.script)]
+
+
+class FakeScript:
+    """A command source script made of `code`, which reads the request as
+    `req` and `note` (the comment) and may print and exit."""
+
+    def __init__(self, root, name, code):
+        self.script = Path(root) / name
+        self.script.write_text(
+            "import json, sys\n"
+            "req = json.load(sys.stdin)\n"
+            "note = (req.get('args') or {}).get('note', '')\n" + code)
         self.argv = [sys.executable, str(self.script)]
 
 
@@ -185,21 +199,24 @@ class ActLayerTest(ActLayerBase):
 
     def test_a_failed_op_is_not_left_in_the_pending_file(self):
         a = self.actions()
+        want = {"fail": acts.FAILED, "badjson": acts.UNKNOWN,
+                "exit": acts.UNKNOWN}
         for mode in ("fail", "badjson", "exit"):
             self.src.configure(mode)
             out = self.send(a)
-            self.assertEqual(out.status, acts.FAILED, mode)
+            self.assertEqual(out.status, want[mode], mode)
             self.assertEqual(self.pending(), [], mode)
             self.assertEqual(a.pending_count(), 0, mode)
         self.assertNotIn("marmalade", everything_under(self.base))
         results = [r["result"] for r in a.ops_rows()]
-        self.assertEqual(results, ["failed"] * 3)
+        # newest first: the refusal came first, then the two unreadable
+        self.assertEqual(results, ["unknown", "unknown", "failed"])
 
     def test_a_timeout_is_a_failure_that_is_not_retried(self):
         self.src.configure("ok", sleep=3)
         a = self.actions(timeout_s=0.5)
         out = self.send(a)
-        self.assertEqual(out.status, acts.FAILED)
+        self.assertEqual(out.status, acts.UNKNOWN)
         self.assertIn("timed out", out.message)
         self.assertEqual(self.pending(), [])
         self.assertEqual(a.retry_pending(now=time.time() + 10 ** 6).results, [])
@@ -222,6 +239,82 @@ class ActLayerTest(ActLayerBase):
         self.assertIn("cannot paste", out.message)
         self.assertNotIn("marmalade", everything_under(self.base).replace(
             echo.script.read_text(), ""))
+
+    def source_of(self, code, name="s.py"):
+        script = FakeScript(self.tmp.name, name, code)
+        cfg = {"agents": {"argv": script.argv, "timeout_s": 15.0,
+                          "acts": ["return"]}}
+        return LocalActions(self.store, base_dir=self.base, acts=cfg)
+
+    def assertNoLeak(self, note, *texts):
+        """No 8-character window of `note` is in any of `texts`, nor in the
+        files under the state directory (the script itself is excluded)."""
+        files = everything_under(self.base)
+        for text in texts + (files,):
+            for i in range(max(1, len(note) - 7)):
+                self.assertNotIn(note[i:i + 8], text)
+
+    def test_a_stderr_echo_cut_at_its_start_is_not_kept(self):
+        note = "please rerun the smoke tests on the staging box"
+        a = self.source_of(
+            "sys.stderr.write('Traceback ' + 'x' * 300 + ' ValueError: ' "
+            "+ repr(note))\nsys.exit(1)\n")
+        out = self.send(a, note=note)
+        self.assertEqual(out.status, acts.UNKNOWN)
+        self.assertEqual(out.message, "exit 1")        # only the fixed class
+        (row,) = a.ops_rows()
+        self.assertEqual((row["result"], row["message"]),
+                         ("unknown", "exit 1"))
+        self.assertNoLeak(note, out.message, json.dumps(row))
+
+    def test_a_json_escaped_echo_in_a_refusal_is_withheld(self):
+        note = "שלום עולם, בדקו שוב את הבדיקות"
+        a = self.source_of(
+            "print(json.dumps({'ok': False, 'shadow': False, "
+            "'conflict': False, 'message': 'cannot paste: ' + "
+            "json.dumps(note)}))\n")
+        out = self.send(a, note=note)
+        self.assertEqual(out.status, acts.FAILED)
+        self.assertEqual(out.message, acts.WITHHELD)
+        (row,) = a.ops_rows()
+        self.assertEqual(row["message"], acts.WITHHELD)
+        self.assertNotIn("\\u05", json.dumps(row))
+        self.assertNoLeak(note, out.message, json.dumps(row))
+
+    def test_a_one_letter_comment_does_not_mangle_a_reason(self):
+        a = self.source_of(
+            "print(json.dumps({'ok': False, 'shadow': False, "
+            "'conflict': False, 'message': 'agent is working'}))\n")
+        out = self.send(a, note="a")
+        self.assertEqual(out.status, acts.FAILED)
+        self.assertNotIn("…gent", out.message)           # not `…gent is working`
+        self.assertEqual(out.message, acts.WITHHELD)
+        (row,) = a.ops_rows()
+        self.assertEqual(row["message"], acts.WITHHELD)
+        # a reason that holds none of the comment is kept as it is
+        out = self.send(a, note="zzzzzzzzzz")
+        self.assertEqual(out.message, "agent is working")
+
+    def test_scrub_and_leaks(self):
+        args = {"note": "quokka marmalade seven"}
+        self.assertEqual(acts.scrub("x: quokka marmalade seven", args), "x: …")
+        self.assertEqual(acts.scrub("x: kka marmal", args), acts.WITHHELD)
+        self.assertEqual(acts.scrub("agent is working", args),
+                         "agent is working")
+        self.assertEqual(acts.scrub("anything", {}), "anything")
+        self.assertEqual(acts.scrub("anything", {"note": "   "}), "anything")
+
+    def test_the_ops_log_keeps_no_meta_for_it(self):
+        a = self.actions()
+        self.send(a)
+        (row,) = a.ops_rows()
+        self.assertEqual(row["meta"], {})
+        self.assertNotIn("Analyst", json.dumps(row))      # the agent's name
+        # other acts still log their meta
+        b = self.actions(acts_list=("relay",))
+        b.send_act(agent_row(1), "relay", {"note": "x"})
+        relay = [r for r in b.ops_rows() if r["action"] == "relay"][0]
+        self.assertEqual(relay["meta"]["kind"], "agent")
 
     def test_quitting_never_queues_it(self):
         a = self.actions()
@@ -370,7 +463,10 @@ class PilotBase(unittest.IsolatedAsyncioTestCase):
     async def session(self, app):
         async with app.run_test(size=SIZE) as pilot:
             yield pilot
-            await wait_for(pilot, lambda: not app.running, tries=400)
+            # the undo window ends and the commit finishes before the temp
+            # directory goes: nothing writes into it during its removal
+            await wait_for(pilot, lambda: not app.pending and not app.running,
+                           tries=400)
 
     async def ask(self, pilot, app, text=COMMENT):
         """B, then the text, then enter."""
@@ -482,6 +578,80 @@ class PromptTest(PilotBase):
             self.assertFalse([p for p in app.pending if p.kind == "return"])
         self.assertEqual(self.leaked(app), [])
 
+    async def test_the_request_carries_the_row_as_it_is_after_a_refresh(self):
+        app = self.app()
+        async with self.session(app) as pilot:
+            await settle(pilot, app)
+            await go(pilot, app, "ag:2")
+            await pilot.press("B")
+            self.assertTrue(await wait_for(
+                pilot, lambda: isinstance(app.screen, ReturnScreen)))
+            newer = agent_dict(2, step="newer step")     # still returnable
+            newer["ts"] += 500
+            self.asrc.set_items([newer])
+            app.action_refresh()
+            self.assertTrue(await wait_for(pilot, lambda: app._rows["ag:2"]
+                                           .meta.get("step") == "newer step"))
+            app.screen.query_one("#note-input").value = COMMENT
+            await pilot.press("enter")
+            self.assertTrue(await wait_for(pilot, lambda: self.asrc.requests()))
+            (req,) = self.asrc.requests()
+            self.assertEqual(req["meta"]["step"], "newer step")
+            self.assertEqual(req["seen"]["ts"], newer["ts"])
+
+    async def test_a_different_agent_after_a_refresh_is_refused(self):
+        app = self.app(view="tasks", settings_=STAGES_ON)
+        async with self.session(app) as pilot:
+            await settle(pilot, app)
+            await go(pilot, app, "task:1")
+            await pilot.press("B")
+            self.assertTrue(await wait_for(
+                pilot, lambda: isinstance(app.screen, ReturnScreen)))
+            self.assertEqual(app.screen.who, "Analyst-1:")
+            # task:1 now holds another card (ag:7), also returnable
+            self.asrc.set_items([agent_dict(7, source_key="task:1")])
+            app.action_refresh()
+            self.assertTrue(await wait_for(pilot, lambda: "ag:7" in app._rows))
+            self.assertEqual(app.return_target(app._rows["task:1"]).key, "ag:7")
+            app.screen.query_one("#note-input").value = COMMENT
+            await pilot.press("enter")
+            await pilot.pause(0.5)       # negative check: it must not happen
+            self.assertEqual(self.asrc.requests(), [])
+            self.assertTrue(any(RETURN_NOT_NOW in t for t in toasts(app)))
+            self.assertFalse([p for p in app.pending if p.kind == "return"])
+
+    async def test_a_pasted_text_of_several_lines_is_joined_with_spaces(self):
+        app = self.app()
+        async with self.session(app) as pilot:
+            await settle(pilot, app)
+            await go(pilot, app, "ag:2")
+            await pilot.press("B")
+            self.assertTrue(await wait_for(
+                pilot, lambda: isinstance(app.screen, ReturnScreen)))
+            field = app.screen.query_one("#note-input")
+            field.post_message(events.Paste("line one\nline two\r\n\nline "
+                                            "three\n"))
+            self.assertTrue(await wait_for(
+                pilot, lambda: field.value == "line one line two line three"))
+            await pilot.press("enter")
+            self.assertTrue(await wait_for(pilot, lambda: self.asrc.requests()))
+            self.assertEqual(self.asrc.requests()[0]["args"],
+                             {"note": "line one line two line three"})
+
+    async def test_a_paste_that_is_too_long_is_refused(self):
+        app = self.app()
+        async with self.session(app) as pilot:
+            await settle(pilot, app)
+            await go(pilot, app, "ag:2")
+            await pilot.press("B")
+            self.assertTrue(await wait_for(
+                pilot, lambda: isinstance(app.screen, ReturnScreen)))
+            field = app.screen.query_one("#note-input")
+            field.post_message(events.Paste("word " * 100))     # 500 chars
+            await pilot.pause(0.3)
+            self.assertLessEqual(len(field.value), acts.NOTE_MAX)
+            await pilot.press("escape")
+
     async def test_esc_sends_nothing(self):
         app = self.app()
         async with self.session(app) as pilot:
@@ -554,6 +724,30 @@ class SendTest(PilotBase):
         self.assertTrue(any(r["status"] == "not returned" for r in app.audit))
         # a refresh and the retry timer never send it again
         self.assertEqual(len(self.asrc.requests()), 1)
+
+    async def test_no_answer_says_it_may_have_reached_the_agent(self):
+        for mode in ("exit", "badjson"):
+            self.asrc.configure(mode)
+            app = self.app()
+            async with self.session(app) as pilot:
+                await settle(pilot, app)
+                await go(pilot, app, "ag:2")
+                await self.ask(pilot, app)
+                self.assertTrue(await wait_for(pilot, lambda: any(
+                    "no answer" in t for t in toasts(app))), mode)
+                text = " ".join(toasts(app))
+                self.assertIn("it may have reached the agent, check the pane",
+                              text)
+                self.assertNotIn("not returned", text)
+                await wait_for(pilot, lambda: any(
+                    r["status"] == "unknown" for r in app.audit))
+                self.assertTrue(any(r["status"] == "unknown"
+                                    for r in app.audit), mode)
+            self.assertEqual(acts.PendingOps(self.base).all(), [], mode)
+            self.assertEqual(self.leaked(app), [], mode)
+            self.assertEqual(len(self.asrc.requests()), 1 if mode == "exit"
+                             else 2)       # never sent again (badjson adds 1)
+            self.asrc.configure("ok")
 
     async def test_a_conflict_says_the_agent_changed(self):
         self.asrc.configure("conflict")

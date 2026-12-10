@@ -69,6 +69,12 @@ NEVER_RETRIED = ("return",)
 # The outcome of a `NEVER_RETRIED` act that the source refused or that did not
 # answer: nothing is kept, and the act may have reached the source.
 FAILED = "failed"
+# A `NEVER_RETRIED` act whose reply could not be read (a timeout, a kill, a
+# non-zero exit, a bad reply): the source may have acted. Its message is only
+# the fixed class of the failure, never free text.
+UNKNOWN = "unknown"
+LEAK_WINDOW = 8
+WITHHELD = "reason withheld: it quotes the comment"
 
 
 def new_op_id():
@@ -123,15 +129,38 @@ def log_args(action, args):
     return args
 
 
-def scrub(text, args):
-    """`text` with the free text of `args` taken out: a source's message may
-    echo the comment back, and that echo must not reach the ops log, the
-    pending file or a toast."""
+def _note_of(args):
     note = (args or {}).get("note")
+    return note if isinstance(note, str) and note.strip() else ""
+
+
+def leaks(text, args):
+    """True when `text` holds a window of LEAK_WINDOW characters (the whole
+    comment when it is shorter) of the comment, as typed or JSON-escaped."""
+    note = _note_of(args)
     text = str(text or "")
-    if isinstance(note, str) and note.strip():
+    if not note:
+        return False
+    for form in {note, json.dumps(note)[1:-1],
+                 json.dumps(note, ensure_ascii=False)[1:-1]}:
+        size = min(LEAK_WINDOW, len(form))
+        if size and any(form[i:i + size] in text
+                        for i in range(len(form) - size + 1)):
+            return True
+    return False
+
+
+def scrub(text, args):
+    """The parsed reason of a source that refused a `NEVER_RETRIED` act, made
+    safe to log and to show: a whole copy of the comment (LEAK_WINDOW
+    characters or more) becomes `…`, and a text that still holds a window of
+    the comment (a shortened or escaped echo, any echo of a very short
+    comment) is replaced by a fixed reason."""
+    note = _note_of(args)
+    text = str(text or "")
+    if len(note) >= LEAK_WINDOW:
         text = text.replace(note, "…")
-    return text
+    return WITHHELD if leaks(text, args) else text
 
 
 def clean_note(text):

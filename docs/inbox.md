@@ -668,7 +668,9 @@ live agent, so it is the strictest one:
 - **The prompt.** `Comment to <name>:`. The line is required (an empty or blank
   line stays open and says so), plain text only (a control or format
   character, a bidi override included, is refused), one line (a line break or
-  a tab becomes a space) and at most 300 characters. `esc` cancels.
+  a tab becomes a space; a pasted text of several lines is joined with
+  spaces) and at most 300 characters (a paste that would make it longer is
+  refused). `esc` cancels.
 - **Undo.** `enter` queues it with the usual 5 s undo window; `u` cancels it
   and nothing is sent. The row says `returning…` while it waits and while the
   call runs; it does not move.
@@ -676,18 +678,28 @@ live agent, so it is the strictest one:
   It is never kept for the next session.
 - **Never retried.** The op is **not** written to the pending file, neither
   before nor after the call: a retry minutes later could act on a screen that
-  has changed. A refusal (`ok` false), a timeout, a non-zero exit or a bad
-  reply is shown once (`not returned: <reason>`; after a timeout the comment
-  may have reached the agent) and is gone. A `conflict` (the agent changed
-  since you looked) says so and is not retried. A `return` found in the pending
-  file, whatever put it there, is removed unsent. It never counts in `N not
-  synced`.
+  has changed. Two failures are told apart. A **refusal** (a parsed reply with
+  `ok` false) is shown once as `not returned: <reason>`: nothing was sent. A
+  reply that **could not be read** (a timeout, a kill, a non-zero exit, a bad
+  reply) is shown once as `return: no answer (<class>); it may have reached the
+  agent, check the pane` (the audit says `unknown`): the source may already
+  have acted, so send the comment again only after you looked. Both are gone
+  after the toast. A `conflict` (the agent changed since you looked) says so
+  and is not retried. A `return` found in the pending file, whatever put it
+  there, is removed unsent. It never counts in `N not synced`. A kill of the
+  inbox during the call leaves no inbox record; only the source's own log
+  shows it.
 - **No inverse.** Nothing in the ops log undoes it.
 - **The comment is not logged.** The ops log row keeps the act, the item id,
   the source and the result, and `{"note_chars": <length>}` in place of the
   args. The audit rows and the toasts say `Comment to <name>` and a length,
-  never the text. If a source echoes the comment in its `message`, the echo is
-  replaced by `…` before the message is logged or shown. The text is held only
+  never the text. The `meta` of the row is not logged for this act. From a
+  reply that could not be read only the fixed class is kept (`timed out after
+  20s`, `exit 1`, `bad response`), never the source's stderr. In a parsed
+  reply a whole copy of the comment becomes `…`, and a message that still
+  holds 8 or more characters of the comment (the whole comment when it is
+  shorter), typed or JSON-escaped, is replaced by a fixed reason before it is
+  logged or shown. The text is held only
   from the prompt to the call, and goes to the source on stdin only.
 
 The source decides at act time whether it can take the comment (it checks the

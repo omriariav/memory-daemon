@@ -667,8 +667,11 @@ class LocalActions:
                "where": str(where)[:acts_mod.WHO_MAX], "source": source,
                "args": acts_mod.log_args(request["action"],
                                          request.get("args")),
-               "meta": acts_mod.small_meta(request.get("meta"),
-                                           acts_mod.LOG_META_MAX_BYTES),
+               # a never-retried act logs no meta: the agent's own lines
+               # (`step`, `output`) could quote the comment
+               "meta": ({} if request["action"] in acts_mod.NEVER_RETRIED
+                        else acts_mod.small_meta(
+                            request.get("meta"), acts_mod.LOG_META_MAX_BYTES)),
                "result": status,
                "message": str(message)[:200]}
         if inverse_of:
@@ -718,13 +721,20 @@ class LocalActions:
                 kept = False
         status, resp = self._call(source, request)
         if never:
-            # Nothing was kept, so nothing is retried: a refusal, a timeout
-            # or a bad reply is a failure shown once. The message is cleaned
-            # of the comment in case the source echoed it.
-            resp = dict(resp, message=acts_mod.scrub(
-                resp["message"], request.get("args")))
-            if status == acts_mod.PENDING:
-                status = acts_mod.FAILED
+            # Nothing was kept, so nothing is retried. A reply that could not
+            # be read (a timeout, a kill, a non-zero exit, a bad reply) is
+            # UNKNOWN, the source may have acted, and only its fixed class is
+            # kept: its stderr could quote the comment. A parsed refusal is
+            # FAILED. A parsed message is cleaned of the comment (scrub).
+            unparsed = resp.get("unparsed")
+            if unparsed:
+                resp = dict(resp, message=unparsed)
+                status = acts_mod.UNKNOWN
+            else:
+                resp = dict(resp, message=acts_mod.scrub(
+                    resp["message"], request.get("args")))
+                if status == acts_mod.PENDING:
+                    status = acts_mod.FAILED
         if keep and kept:
             try:
                 if status == acts_mod.PENDING:

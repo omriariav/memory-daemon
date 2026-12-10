@@ -1978,9 +1978,16 @@ class InboxApp(PaneMixin, App):
                         f"({res.detail}). The source never got it; do it "
                         "again once it works.", title="Op lost",
                         severity="error", timeout=12, markup=False)
+        elif res.sync == actsmod.UNKNOWN:
+            # A `return` whose reply could not be read: the source may have
+            # pasted it. Nothing is kept and nothing is retried.
+            p.audit["status"] = "unknown"
+            self.notify(f"return: no answer ({res.detail}); it may have "
+                        "reached the agent, check the pane", title="Return",
+                        severity="error", timeout=15, markup=False)
         elif res.sync == actsmod.FAILED:
-            # A `return` the source refused, or that did not answer: nothing
-            # is kept and nothing is retried (it may have reached the agent).
+            # A `return` the source refused (a parsed `ok: false`): nothing
+            # was sent, nothing is kept.
             p.audit["status"] = "not returned"
             self.notify(f"not returned: {res.detail or 'no reason given'}",
                         title="Return", severity="warning", timeout=10,

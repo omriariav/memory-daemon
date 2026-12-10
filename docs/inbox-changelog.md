@@ -80,11 +80,15 @@ inbox behaves exactly as before.
   *agent row* (its `id` and `meta`), which need not be the task row's source.
   The row says `returning…` while it waits. It is the strictest act:
   quitting inside the undo window cancels it, it is **never written to the
-  pending file and never retried** (a refusal, a timeout or a bad reply is
-  shown once as `not returned: <reason>`), it has no inverse in the ops log,
-  and the **comment text is never logged**: the ops log keeps
-  `{"note_chars": n}` in place of the args, the audit rows and toasts keep a
-  length, and a source's message that echoes the comment is scrubbed. `r`
+  pending file and never retried** (a refusal is shown once as `not
+  returned: <reason>`; a timeout, a kill, a non-zero exit or a bad reply as
+  `return: no answer (<class>); it may have reached the agent, check the
+  pane`), it has no inverse in the ops log, and the **comment text is never
+  logged**: the ops log keeps `{"note_chars": n}` in place of the args and no
+  `meta`, the audit rows and toasts keep a length, a reply that could not be
+  read keeps only its fixed class (never stderr), and a parsed message that
+  quotes the comment is scrubbed or replaced by a fixed reason. A pasted text
+  of several lines is joined with spaces. `r`
   stays refresh everywhere. See "Return a comment to an agent" in
   [inbox.md](inbox.md#return-a-comment-to-an-agent-b).
 

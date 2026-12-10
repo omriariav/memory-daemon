@@ -21,7 +21,7 @@ from textual.widgets.option_list import Option
 
 from . import __version__, bidi
 from .rowmenu import GROUPS, filter_entries, match_key
-from .widgets import WordInput, vis
+from .widgets import LineInput, WordInput, vis
 
 
 CHOICE_LABELS = {"draft": "Draft in Slack", "send": None,
@@ -1040,6 +1040,7 @@ class NoteScreen(ModalScreen):
     empty), esc cancels. Dismisses with the text, or None."""
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    INPUT = WordInput          # the field class (a subclass may change paste)
 
     def __init__(self, title, who, max_len=300,
                  placeholder="optional one-line note  (enter to send)",
@@ -1054,8 +1055,8 @@ class NoteScreen(ModalScreen):
         head.append(self.who, Style(dim=True))
         with Vertical(id="note"):
             yield Static(head, id="note-title")
-            yield WordInput(placeholder=self.placeholder,
-                            id="note-input", max_length=self.max_len)
+            yield self.INPUT(placeholder=self.placeholder,
+                             id="note-input", max_length=self.max_len)
             yield Static(Text(self.hint, Style(dim=True)), id="note-hint")
 
     def on_mount(self):
@@ -1097,7 +1098,10 @@ class ReturnScreen(NoteScreen):
     of plain text, required: enter on an empty line, or on a line with a
     character that cannot be sent (a control or format character), stays open
     and says so; esc cancels. Dismisses with the text, or None. The text is
-    never kept by this screen."""
+    never kept by this screen. A paste of several lines is joined with
+    spaces."""
+
+    INPUT = LineInput
 
     def __init__(self, name, max_len=300):
         super().__init__(
