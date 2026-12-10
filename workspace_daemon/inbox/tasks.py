@@ -15,6 +15,18 @@ that holds the title) whose `meta` says what it is:
     last_activity  str | null       (0.12.3, read by "Remind me": one line)
     updated     "YYYY-MM-DD" | epoch seconds | null   (same, when no line)
 
+Optional keys the staged layout of the Tasks view reads (0.14.0; see
+stages.py). Each one is read defensively: missing or the wrong type means
+"absent", never an error.
+
+    waiting_on  str        who or what the task waits on (a `waiting` or
+                           `waiting-<slug>` tag says the same)
+    closed_on   "YYYY-MM-DD"   the task was closed that day (a closed row)
+    closed_at   epoch seconds  when it was closed
+    outcome     str        the closing note of a closed row
+    priority    0..4       0 is the highest
+    delegated_to  str      the id of the agent row the task was handed to
+
 Task items never show in the Feed, Waiting or the Slack-style sections of the
 Inbox; they have their own view (3 Tasks) and, when overdue or due today, the
 DUE TODAY section of the Inbox. Everything here is a pure function of an item
@@ -41,6 +53,12 @@ TAGS_MAX = 20           # tags read from `meta.tags`
 TAG_MAX = 64            # characters of one tag (the source refuses longer)
 TAG_SHOW = 16           # characters of one tag chip on a row
 TAG_OP_MAX = 10         # tags to add, and tags to remove, in one op
+WAITING_TAG = "waiting"     # the tag (or the prefix `waiting-`) of a task that waits
+WAITING_ON_MAX = 60
+SOMEONE = "someone"     # `waiting_on` of a task with the bare `waiting` tag
+OUTCOME_MAX = 300
+DELEGATED_MAX = 300     # the length of an item id
+PRIORITY_MAX = 4        # priorities run 0 (highest) to 4
 
 # The Tasks view's sections, in order: (key, title).
 OVERDUE, TODAY, WEEK, LATER, DECIDE, NODATE = (
@@ -195,6 +213,90 @@ def apply_tags(current, add, remove):
     return kept + [t for t in add if t not in kept]
 
 
+# --- the staged layout's optional keys ----------------------------------------
+
+def epoch_of(value):
+    """A finite, positive epoch-seconds number, else None (a bool is not one)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+        dt.date.fromtimestamp(value)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def closed_at_of(item):
+    """When the task was closed (epoch seconds), or None."""
+    meta = item.meta if isinstance(item.meta, dict) else {}
+    return epoch_of(meta.get("closed_at"))
+
+
+def closed_on_of(item):
+    """The day the task was closed: `meta.closed_on` (`YYYY-MM-DD`), else the
+    local day of `meta.closed_at`, else None. A bad value is None."""
+    meta = item.meta if isinstance(item.meta, dict) else {}
+    day = parse_day(meta.get("closed_on"))
+    if day is not None:
+        return day
+    at = closed_at_of(item)
+    return dt.date.fromtimestamp(at) if at is not None else None
+
+
+def is_closed(item):
+    """True for a closed row of a task source: a task that says it was closed
+    (`meta.closed_on`, or `meta.closed_at`). Such a row is read-only here."""
+    return is_task(item) and closed_on_of(item) is not None
+
+
+def outcome_of(item):
+    """The closing note of a closed row, one clean line, or ""."""
+    raw = item.meta.get("outcome") if isinstance(item.meta, dict) else None
+    if not isinstance(raw, str):
+        return ""
+    return itm.truncate(itm.clean_line(raw), OUTCOME_MAX)
+
+
+def priority_of(item):
+    """`meta.priority` as an int from 0 (highest) to 4, else None."""
+    raw = item.meta.get("priority") if isinstance(item.meta, dict) else None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw if 0 <= raw <= PRIORITY_MAX else None
+
+
+def delegated_to_of(item):
+    """`meta.delegated_to`, the id of the agent row the task was handed to,
+    or ""."""
+    raw = item.meta.get("delegated_to") if isinstance(item.meta, dict) \
+        else None
+    if not isinstance(raw, str):
+        return ""
+    raw = itm.clean_line(raw)
+    return raw if 0 < len(raw) <= DELEGATED_MAX else ""
+
+
+def waiting_on_of(item):
+    """Who or what the task waits on, one clean line, or "" when it does not
+    wait. `meta.waiting_on` (a non-empty string) wins; else a tag `waiting`
+    (reads as `someone`) or `waiting-<slug>` (the slug with spaces, so
+    `waiting-it-desk` reads `it desk`)."""
+    meta = item.meta if isinstance(item.meta, dict) else {}
+    raw = meta.get("waiting_on")
+    if isinstance(raw, str):
+        raw = itm.truncate(itm.clean_line(raw), WAITING_ON_MAX)
+        if raw:
+            return raw
+    for tag in tags_of(item):
+        if tag == WAITING_TAG:
+            return SOMEONE
+        if tag.startswith(WAITING_TAG + "-") and len(tag) > len(WAITING_TAG) + 1:
+            return itm.truncate(tag[len(WAITING_TAG) + 1:].replace("-", " "),
+                                WAITING_ON_MAX)
+    return ""
+
+
 def evidence_of(item):
     raw = item.meta.get("evidence") if isinstance(item.meta, dict) else None
     if not isinstance(raw, str):
@@ -216,9 +318,10 @@ def source_ids_of(item):
 
 
 def is_due_by(item, today):
-    """True when the task is overdue or due today (a todo or a decision)."""
+    """True when the task is overdue or due today (a todo or a decision). A
+    closed row (`is_closed`) is not."""
     due = due_of(item)
-    return due is not None and due <= today
+    return due is not None and due <= today and not is_closed(item)
 
 
 def due_count(items, today):

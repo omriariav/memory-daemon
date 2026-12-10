@@ -65,6 +65,7 @@ PLAIN_ONLY = {
     "tests.test_inbox_launcher",
     "tests.test_inbox_readside",
     "tests.test_inbox_review",
+    "tests.test_inbox_stages",
     "tests.test_inbox_version",
     "tests.test_inbox_watch",
 }

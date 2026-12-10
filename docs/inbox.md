@@ -1852,6 +1852,15 @@ objects as in the other views, so the row menu, the keys and the undo work as
 on any row. Agents honours the Feed's mute: an agent row that a Feed rule hides
 (a `hide` rule, see [Feed](#feed)) is hidden here too.
 
+A row may also send these optional `meta` keys (read defensively: missing or
+the wrong type is absent): `display` (the name to show instead of `name`, up
+to 40 characters), `live_state` (`working`, `blocked`, `done`, `error` or
+`idle`), `blocked_kind` (`permission`, `question` or `auth`), `step` (the
+current step, one line, up to 120 characters), `state_at` (epoch seconds, when
+`live_state` last changed), `output` (the final summary, one line, up to 300
+characters), `pane` (a pane exists) and `returnable` (the source would take a
+comment back now).
+
 An agent row that waits for you (section `urgent` or `needs_reply`) is in the
 Inbox as well, as any such row is. An agent row that does not (a `fyi` row:
 working, queued, closed) is **only** in Agents, never in the Inbox and never in
@@ -1900,6 +1909,14 @@ title) whose `meta` says so:
 | `source_ids` | `[strings]` |
 | `last_activity` | optional one line (up to 200 characters): the task's last activity, read by [Remind me](#remind-me) |
 | `updated` | optional `"YYYY-MM-DD"` or epoch seconds: used for the last activity when there is no `last_activity` (`meta.last_seen_ts` is the next fallback) |
+| `waiting_on` | optional string: who or what the task waits on (up to 60 characters). A tag `waiting` (reads as `someone`) or `waiting-<slug>` (`waiting-it-desk` reads `it desk`) says the same |
+| `closed_on`, `closed_at` | optional `"YYYY-MM-DD"` and epoch seconds: the task was closed that day. A row with either is a closed row: read-only, and never overdue or due today. `closed_on` falls back to the local day of `closed_at` |
+| `outcome` | optional string: the closing note of a closed row (one line, up to 300 characters) |
+| `priority` | optional integer 0 to 4, 0 the highest; anything else reads as absent |
+| `delegated_to` | optional string: the `id` of the agent row the task was handed to |
+
+The optional keys are read defensively, like `tags`: a missing or wrong-typed
+value is absent, never an error.
 
 `link` is the item's own field. Task rows never appear in the Feed, in Waiting
 or in the Inbox's URGENT, I OWE and NUDGE DUE. Their text is untrusted display

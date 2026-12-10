@@ -7,6 +7,30 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+Groundwork for a staged Tasks view (a later entry adds the view itself). A
+source that sends none of the new keys behaves exactly as before.
+
+### Added
+
+- **Optional task `meta` keys**: `waiting_on` (who or what the task waits on),
+  `closed_on` (`YYYY-MM-DD`) and `closed_at` (epoch seconds) for a task closed
+  today, `outcome` (the closing note), `priority` (0 to 4, 0 is the highest)
+  and `delegated_to` (the id of the agent row the task was handed to). A
+  `waiting` or `waiting-<slug>` tag means the same as `waiting_on`. Each key
+  is read defensively: missing or the wrong type is absent, never an error.
+- **Optional agent `meta` keys**: `display` (the name to show), `live_state`
+  (`working`, `blocked`, `done`, `error` or `idle`), `blocked_kind`
+  (`permission`, `question` or `auth`), `step`, `state_at` (epoch seconds),
+  `output`, `pane` and `returnable`. Same rule: absent when missing or wrong.
+- **`stages.py`**: the pure rules of the staged view (the stage of a row, the
+  join of an agent row to its task row, the sort keys, workstream counts).
+  Nothing in the inbox shows it yet.
+
+### Changed
+
+- A task row that says it is closed (`closed_on` or `closed_at`) never counts
+  as overdue or due today.
+
 ## [0.13.7] - 2026-11-30
 
 Tasks can carry tags, and a task source that lists the new `tag` act lets you
