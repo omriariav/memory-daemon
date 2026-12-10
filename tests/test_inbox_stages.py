@@ -8,7 +8,7 @@ import time
 import unittest
 
 from workspace_daemon.inbox import (items as itm, launcher, settings, stages,
-                                    tasks)
+                                    tasks, views)
 from workspace_daemon.inbox.models import from_v1
 from workspace_daemon.inbox.store import InboxStore
 
@@ -198,12 +198,15 @@ class AgentFactsTest(unittest.TestCase):
         self.assertEqual(len(f.output), stages.OUTPUT_MAX)
 
     def test_closed_and_completed(self):
-        self.assertTrue(stages.agent_facts(agent(1, closed=True)).closed)
-        self.assertTrue(stages.agent_facts(agent(1, state="closed")).closed)
-        self.assertFalse(stages.agent_facts(agent(1, closed="yes")).closed)
+        self.assertTrue(stages.agent_facts(agent(1, bucket="done")).closed)
+        # only the bucket says closed; other spellings are not read
+        self.assertFalse(stages.agent_facts(agent(1, state="closed")).closed)
+        self.assertFalse(stages.agent_facts(agent(1, closed=True)).closed)
+        self.assertFalse(stages.agent_facts(agent(1, bucket="needs_you")).closed)
         for state in ("completed", "done"):
             self.assertTrue(stages.agent_facts(agent(1, state=state)).completed)
-        self.assertTrue(stages.agent_facts(agent(1, bucket="done")).completed)
+        # a closed card is not "finished and waiting": the bucket is not state
+        self.assertFalse(stages.agent_facts(agent(1, bucket="done")).completed)
         self.assertFalse(stages.agent_facts(agent(1, state="x")).completed)
 
     def test_a_non_dict_meta_reads_as_absent(self):
@@ -228,7 +231,7 @@ class RuleTest(unittest.TestCase):
         self.assertEqual((w.stage, w.cell), (stages.DONE, "closed"))
 
     def test_rule_1_a_lone_agent_closed_today(self):
-        a = agent(1, closed=True, closed_at=at(8, 5))
+        a = agent(1, bucket="done", closed_at=at(8, 5))
         w = work_of(build(a), "ag:1")
         self.assertEqual((w.stage, w.cell, w.lone),
                          (stages.DONE, "closed 08:05", True))
@@ -236,7 +239,7 @@ class RuleTest(unittest.TestCase):
     def test_rule_1_wins_over_everything(self):
         t = task(1, "decision", closed_on=day(0), closed_at=at(9),
                  tags=["waiting"], due=day(-3))
-        a = agent(1, "task:1", live_state="blocked", closed=True,
+        a = agent(1, "task:1", live_state="blocked", bucket="done",
                   closed_at=at(9))
         works = build(t, a)
         self.assertEqual(keys(works), ["task:1"])
@@ -244,8 +247,14 @@ class RuleTest(unittest.TestCase):
 
     def test_closed_on_another_day_is_not_listed(self):
         self.assertEqual(build(task(1, closed_on=day(-1), closed_at=at(9, 0, -1))), [])
-        self.assertEqual(build(agent(1, closed=True, closed_at=at(9, 0, -1))), [])
-        self.assertEqual(build(agent(1, closed=True)), [])      # no day
+        self.assertEqual(build(agent(1, bucket="done", closed_at=at(9, 0, -1))), [])
+        # no closed_at: the row's own time is the day
+        self.assertEqual(build(agent(1, bucket="done", ts=at(9, 0, -1))), [])
+        w = work_of(build(agent(1, bucket="done", ts=at(7, 30))), "ag:1")
+        self.assertEqual((w.stage, w.cell), (stages.DONE, "closed 07:30"))
+        self.assertEqual(stages.agent_facts(
+            agent(1, bucket="done", ts=at(7, 30), closed_at="soon")).closed_at,
+            at(7, 30))
 
     def test_rule_2_blocked_and_error(self):
         t = task(1)
@@ -267,7 +276,6 @@ class RuleTest(unittest.TestCase):
     def test_rule_3_sign_off(self):
         t = task(1)
         for a in (agent(1, "task:1", state="completed"),
-                  agent(1, "task:1", bucket="done"),
                   agent(1, "task:1", live_state="done", state="done")):
             w = work_of(build(t, a), "task:1")
             self.assertEqual((w.stage, w.cell), (stages.NEEDS, "sign off"))
@@ -275,7 +283,8 @@ class RuleTest(unittest.TestCase):
         self.assertEqual((lone.stage, lone.cell), (stages.NEEDS, "sign off"))
 
     def test_a_closed_card_is_not_a_sign_off(self):
-        self.assertEqual(build(agent(1, state="completed", closed=True)), [])
+        w = work_of(build(agent(1, state="completed", bucket="done")), "ag:1")
+        self.assertEqual(w.stage, stages.DONE)
 
     def test_rule_4_a_decision(self):
         w = work_of(build(task(1, "decision")), "task:1")
@@ -329,7 +338,7 @@ class OrderOfRulesTest(unittest.TestCase):
 
     def test_closed_beats_blocked(self):
         t = task(1, closed_on=day(0), closed_at=at(9))
-        a = agent(1, "task:1", live_state="blocked", closed=True,
+        a = agent(1, "task:1", live_state="blocked", bucket="done",
                   closed_at=at(9))
         self.assertEqual(self.stage(t, a), stages.DONE)
 
@@ -363,6 +372,53 @@ class OrderOfRulesTest(unittest.TestCase):
     def test_waiting_beats_mine(self):
         self.assertEqual(self.stage(task(1, waiting_on="Bo", due=day(-1))),
                          stages.WAITING)
+
+
+def note(n, **meta):
+    meta = dict({"kind": "agent_note", "name": f"bot-{n}", "sha256": "ab" * 32,
+                 "title": "Use the retry helper", "note_kind": "decision",
+                 "people": [], "card_open": True}, **meta)
+    row = from_v1(itm.parse_item(raw(f"agent-note:bot-{n}:abab", "needs_reply",
+                                     ts=NOW - 600, **meta)))
+    return row
+
+
+class AgentNoteTest(unittest.TestCase):
+    def test_a_pending_note_waits_for_you(self):
+        w = work_of(build(note(1)), "agent-note:bot-1:abab")
+        self.assertEqual((w.stage, w.cell, w.lone, w.need),
+                         (stages.NEEDS, "approve note", True, stages.SIGNOFF))
+        self.assertEqual(w.facts.display, "bot-1")
+
+    def test_a_note_is_an_agent_row_for_the_stage_rules_only(self):
+        n = note(1)
+        self.assertTrue(stages.is_agent_row(n))
+        self.assertFalse(views.is_agent(n))
+        self.assertFalse(stages.is_agent_row(task(1)))
+
+    def test_a_note_never_joins_a_task(self):
+        t = task(1, delegated_to="agent-note:bot-1:abab")
+        n = note(1, source_key="task:1")
+        works = build(t, n)
+        self.assertEqual(stage_of(works, "task:1"), stages.MINE)
+        self.assertIsNone(work_of(works, "task:1").agent)
+        self.assertEqual(stage_of(works, "agent-note:bot-1:abab"), stages.NEEDS)
+
+    def test_notes_sort_with_sign_offs_oldest_first(self):
+        old, new = note(1), note(2)
+        new.ts = NOW - 10
+        works = build(new, task(5, "decision", due=day(5)), old)
+        self.assertEqual(keys(works, stages.NEEDS), [
+            "agent-note:bot-1:abab", "agent-note:bot-2:abab", "task:5"])
+
+    def test_a_muted_note_is_left_out(self):
+        n = note(1)
+        n.feed = "hide"
+        self.assertEqual(build(n), [])
+
+    def test_a_note_with_junk_meta_does_not_raise(self):
+        works = build(note(1, name=5, title=[], people=7, card_open="x"))
+        self.assertEqual(works[0].stage, stages.NEEDS)
 
 
 class NoLiveStateTest(unittest.TestCase):
@@ -451,7 +507,7 @@ class JoinTest(unittest.TestCase):
 
     def test_a_closed_card_does_not_join_an_open_task(self):
         t = task(1)
-        a = agent(1, "task:1", closed=True, closed_at=at(8))
+        a = agent(1, "task:1", bucket="done", closed_at=at(8))
         works = build(t, a)
         self.assertEqual(keys(works), ["task:1"])
         self.assertIsNone(works[0].agent)
@@ -459,7 +515,7 @@ class JoinTest(unittest.TestCase):
 
     def test_a_closed_row_folds_a_closed_card(self):
         t = task(1, closed_on=day(0), closed_at=at(9))
-        a = agent(1, "task:1", closed=True, closed_at=at(9))
+        a = agent(1, "task:1", bucket="done", closed_at=at(9))
         works = build(t, a)
         self.assertEqual(keys(works), ["task:1"])
         self.assertEqual(works[0].agent.key, "ag:1")
@@ -641,7 +697,7 @@ class SortTest(unittest.TestCase):
         rows = [task(1, closed_on=day(0), closed_at=at(8)),
                 task(2, closed_on=day(0), closed_at=at(11)),
                 task(3, closed_on=day(0)),
-                agent(1, closed=True, closed_at=at(10))]
+                agent(1, bucket="done", closed_at=at(10))]
         self.assertEqual(self.order(*rows, stage=stages.DONE),
                          ["task:2", "ag:1", "task:1", "task:3"])
 
@@ -669,7 +725,7 @@ class MidnightTest(unittest.TestCase):
         self.assertEqual(build(t, today=tomorrow), [])
 
     def test_a_lone_agent_closed_today_leaves_at_midnight(self):
-        a = agent(1, closed=True, closed_at=at(23, 59))
+        a = agent(1, bucket="done", closed_at=at(23, 59))
         self.assertEqual(len(build(a)), 1)
         self.assertEqual(build(a, today=TODAY + dt.timedelta(days=1)), [])
 
@@ -774,7 +830,7 @@ class DefensiveBuildTest(unittest.TestCase):
                              tags=v))
             rows.append(agent(n, f"task:{n}", live_state=v, blocked_kind=v,
                               step=v, state_at=v, output=v, pane=v,
-                              returnable=v, display=v, closed=v, state=v,
+                              returnable=v, display=v, bucket=v, state=v,
                               closed_at=v))
         works = build(*rows)
         self.assertTrue(all(w.stage in dict(stages.STAGES) for w in works))

@@ -24,6 +24,9 @@ inbox behaves exactly as before.
   `Model`, `State`, `Step`, `Output`, `Waiting on` and `Closed` parts, each
   only when it has something to show. See "The staged layout" in
   [inbox.md](inbox.md#the-staged-layout).
+- **`meta.kind: agent_note` rows** count as agent rows in the staged layout
+  (a `NEEDS ME` row, `approve note`). The Agents view and the Inbox list them
+  as before.
 - **The `f` workstream picker** in the staged layout: `All` and the tags on
   the rows, with counts; the choice filters the view, shows as `[#tag]`, is
   kept in the state file and is cleared by `esc`. `tasks.workstreams` lists

@@ -1999,11 +1999,11 @@ order (empty ones are hidden):
 
 | Stage | Holds |
 | --- | --- |
-| `NEEDS ME` | an agent that is blocked or in error (`blocked: permission`, `blocked: question`, `blocked: auth`, `error`; the oldest first), an agent that finished and waits for a sign-off (`sign off`), and every decision (`decide`). Decisions due today or overdue come before sign-offs, the other decisions after them (by due date, then age) |
+| `NEEDS ME` | an agent that is blocked or in error (`blocked: permission`, `blocked: question`, `blocked: auth`, `error`; the oldest first), an agent that finished (`meta.state` `completed` or `done`) and waits for a sign-off (`sign off`), a note an agent queued for your approval (`approve note`), and every decision (`decide`). Decisions due today or overdue come before sign-offs, the other decisions after them (by due date, then age) |
 | `MINE` | the other todos: overdue (oldest due first), due today, then by `meta.priority` (0 first), due date (none last) and creation date |
 | `DELEGATED` | a todo or an agent that is still running. An idle, unfinished agent stays here; it shows `idle 12m` and turns to the warning colour after `tasks.stall_min`. Stalled ones first, then the longest running |
 | `WAITING ON OTHERS` | a todo with `meta.waiting_on`, or a `waiting` or `waiting-<slug>` tag: `waiting 6d` (the age of the task); the oldest first |
-| `DONE TODAY` | a task row closed today (`meta.closed_on`; `closed 09:12` from `meta.closed_at`) and an agent row closed today (`meta.closed` true, `meta.closed_at` today); newest first |
+| `DONE TODAY` | a task row closed today (`meta.closed_on`; `closed 09:12` from `meta.closed_at`) and an agent row closed today (a closed agent row is one with `meta.bucket: done`; the day is `meta.closed_at` when sent, else the row's own time); newest first |
 
 A row goes to the first stage whose rule fits, in the order of the table of
 rules: closed today, then an agent that is blocked or in error, then an agent
@@ -2023,6 +2023,11 @@ folded away: when it is not the card shown on its task row, or its task is
 not listed, it is a row of its own. The agent rows stay normal rows in view
 `6`, and in the Inbox when they wait for you; only view `3` folds them. An
 agent row that no task claims is a row of its own (`●`).
+
+A row whose `meta.kind` is `agent_note` (a note an agent queued for your
+approval; `meta.name` is the agent) counts as an agent row for the stages
+only: it is a `NEEDS ME` row of its own, never folded into a task, and the
+other views list it as before.
 
 A row reads like a task row, with the stage cell (`sign off`, `decide`,
 `blocked: permission`, the due cell, `waiting 6d`, `closed 09:12`) where the

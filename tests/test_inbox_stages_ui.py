@@ -67,7 +67,7 @@ def rows():
         agent_item(3, source_key="task:3", live_state="working",
                    step="reading page 4", display="Researcher-1",
                    role="researcher", model="sonnet", state_at=1893492000.0),
-        agent_item(4, source_key="task:4", state="completed", bucket="done",
+        agent_item(4, source_key="task:4", state="completed", bucket="needs_you",
                    output="3 findings, 1 open question", display="Analyst-3",
                    role="analyst", model="opus", effort="high"),
         agent_item(7, "urgent", live_state="blocked", blocked_kind="permission",

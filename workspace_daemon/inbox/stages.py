@@ -13,7 +13,8 @@ Stage rules run top to bottom, the first match wins:
 
  1  closed today (a closed task row, or an agent row closed today)  DONE TODAY
  2  a joined or lone agent that is blocked or in error              NEEDS ME
- 3  a joined or lone agent that finished and is not closed          NEEDS ME
+ 3  a joined or lone agent that finished and is not closed, or a
+    pending note an agent queued (`meta.kind: agent_note`)          NEEDS ME
  4  a decision                                                      NEEDS ME
  5  a joined agent that is still running                            DELEGATED
  6  a task that waits (`meta.waiting_on`, or a `waiting` tag)       WAITING ON OTHERS
@@ -56,7 +57,7 @@ STAGE_TITLES = dict(STAGES)
 LIVE_STATES = ("working", "blocked", "done", "error", "idle")
 BLOCKED_KINDS = ("permission", "question", "auth")
 COMPLETED_STATES = ("completed", "done")
-CLOSED_STATES = ("closed",)
+AGENT_KINDS = ("agent", "agent_note")
 STALL_MIN_DEFAULT = 30       # minutes an idle, unfinished agent may sit
 STALL_MIN_RANGE = (1, 1440)
 DISPLAY_MAX = 40
@@ -107,6 +108,7 @@ class AgentFacts:
     completed: bool         # the card is finished (and may still be open)
     closed: bool
     closed_at: Optional[float]
+    note: bool              # a pending note an agent queued for your approval
 
 
 def agent_facts(item):
@@ -118,8 +120,10 @@ def agent_facts(item):
     kind = kind if isinstance(kind, str) and kind in BLOCKED_KINDS else ""
     state_at = tasks.epoch_of(meta.get("state_at"))
     state = _line(meta, "state", LABEL_MAX)
-    closed = _flag(meta, "closed") or state in CLOSED_STATES
-    completed = (state in COMPLETED_STATES or meta.get("bucket") == "done")
+    # A closed card is one the Agents view lists under DONE: `bucket: done`.
+    # A finished card that waits for a sign-off is not closed.
+    closed = meta.get("bucket") == "done"
+    completed = state in COMPLETED_STATES
     if not state:
         state = {"needs_you": "needs you", "working": "working",
                  "done": "done"}.get(meta.get("bucket"), "")
@@ -136,7 +140,18 @@ def agent_facts(item):
         output=_line(meta, "output", OUTPUT_MAX),
         pane=_flag(meta, "pane"), returnable=_flag(meta, "returnable"),
         state=state.replace("_", " "), completed=completed, closed=closed,
-        closed_at=tasks.epoch_of(meta.get("closed_at")))
+        # The day it closed: `closed_at` when sent, else the row's own time
+        # (the card's last update, which a close sets).
+        closed_at=(tasks.epoch_of(meta.get("closed_at"))
+                   or (float(item.ts) if closed else None)),
+        note=meta.get("kind") == "agent_note")
+
+
+def is_agent_row(item):
+    """An agent row for the stage rules: `meta.kind` is `agent`, or
+    `agent_note` (a note an agent queued for your approval)."""
+    meta = item.meta if isinstance(item.meta, dict) else {}
+    return meta.get("kind") in AGENT_KINDS
 
 
 def display_of(item):
@@ -151,6 +166,8 @@ def agent_need(facts, item):
     (finished, not closed). A closed card never waits."""
     if facts.closed:
         return None
+    if facts.note:
+        return SIGNOFF, "approve note"
     if facts.live == "blocked":
         cell = (f"blocked: {facts.blocked_kind}" if facts.blocked_kind
                 else "blocked")
@@ -337,7 +354,7 @@ def build(items, today, now=None, week_start=None,
     order the view lists them (stage order, then the stage's sort key)."""
     now = time.time() if now is None else now
     task_rows = [i for i in items if tasks.is_task(i)]
-    agent_rows = [i for i in items if views.is_agent(i) and i.feed != "hide"]
+    agent_rows = [i for i in items if is_agent_row(i) and i.feed != "hide"]
     facts = {a.key: agent_facts(a) for a in agent_rows}
 
     # The candidates of each task: the cards whose source_key is its key, then
@@ -346,11 +363,11 @@ def build(items, today, now=None, week_start=None,
     by_source = {}
     for a in agent_rows:
         sk = source_key_of(a)
-        if sk:
+        if sk and not facts[a.key].note:
             by_source.setdefault(sk, []).append(a)
     cands = {t.key: list(by_source.get(t.key, ())) for t in task_rows}
     claimed = {a.key for rows in cands.values() for a in rows}
-    by_id = {a.key: a for a in agent_rows}
+    by_id = {a.key: a for a in agent_rows if not facts[a.key].note}
     for t in sorted(task_rows, key=lambda t: (tasks.is_closed(t), t.key)):
         agent = by_id.get(tasks.delegated_to_of(t))
         if agent is not None and agent.key not in claimed:
