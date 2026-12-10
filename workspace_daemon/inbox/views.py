@@ -11,7 +11,9 @@ rows of one routine and day folded into one) and a saved-to-memory row.
            the store refused as near-duplicates; listed only when present)
 2 Waiting  waiting rows by person, then bookmarks as TRACKING
 3 Tasks    the task rows (tasks.py) by due date: OVERDUE, DUE TODAY, THIS
-           WEEK, LATER, DECIDE, NO DATE
+           WEEK, LATER, DECIDE, NO DATE; with `tasks: {layout: stages}`
+           by whose move it is instead (stages.py): NEEDS ME, MINE,
+           DELEGATED, WAITING ON OTHERS, DONE TODAY
 4 Feed     every fyi row by routine; saved-to-memory is one more routine
 5 Health   not a list of items (see health.py)
 6 Agents   every `meta.kind == "agent"` row, grouped NEEDS YOU / WORKING /
@@ -197,13 +199,14 @@ def agent_groups(items):
 
 def task_groups(items, today, week_start=None):
     """The Tasks view: OVERDUE, DUE TODAY, THIS WEEK, LATER, DECIDE and NO
-    DATE, in that order, empty sections left out. Inside a section the rows
+    DATE, in that order, empty sections left out (a closed row, see
+    `tasks.is_closed`, has no section here). Inside a section the rows
     go by due date, then creation date (tasks.sort_key). `today` is a
     `datetime.date`; `week_start` is the optional weekday name that ends THIS
     WEEK (tasks.bucket)."""
     buckets = OrderedDict((key, []) for key, _title in tasks.BUCKETS)
     for it in items:
-        if tasks.is_task(it):
+        if tasks.is_task(it) and not tasks.is_closed(it):
             buckets[tasks.bucket(it, today, week_start)].append(it)
     titles = dict(tasks.BUCKETS)
     return [Group(key, titles[key], sorted(rows, key=tasks.sort_key),

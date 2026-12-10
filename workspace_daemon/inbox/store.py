@@ -11,6 +11,7 @@ empty and the broken file is kept aside as `.bad` before the next write.
 import fcntl
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -30,6 +31,9 @@ PREF_VALUES = {"thread_order": ("newest", "oldest"),
                "sessions_strip": ("on", "off")}
 # The Feed rules made with `x` and `-` (a list of rules, see feedrules.py).
 FEED_RULES_PREF = "feed_rules"
+# The workstream (a tag) the staged Tasks view is filtered to: a tag or absent.
+WORKSTREAM_PREF = "tasks_workstream"
+_WORKSTREAM = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
 # An RSVP mark hides the invite until the calendar cache shows the answer. A
 # snapshot fetched this long after the answer that still lists the same event
 # as unanswered means the answer did not take: the row comes back.
@@ -99,6 +103,9 @@ class InboxStore:
             rules = feedrules.clean_ui_rules(prefs.get(FEED_RULES_PREF))
             if rules:
                 self._disk_prefs[FEED_RULES_PREF] = rules
+            stream = prefs.get(WORKSTREAM_PREF)
+            if isinstance(stream, str) and _WORKSTREAM.match(stream):
+                self._disk_prefs[WORKSTREAM_PREF] = stream
         marks = {}
         for key, mark in raw.items():
             if not isinstance(key, str) or not isinstance(mark, dict):
@@ -205,6 +212,34 @@ class InboxStore:
             if self.prefs.get(name) == value:
                 return False
             self.prefs = dict(self.prefs, **{name: value})
+            return True
+        self._transaction(change)
+
+    # -- the staged Tasks view's workstream (a display preference) --
+    def workstream(self):
+        """The saved workstream tag, or None (all rows)."""
+        value = self.prefs.get(WORKSTREAM_PREF)
+        return value if isinstance(value, str) and _WORKSTREAM.match(value) \
+            else None
+
+    def set_workstream(self, tag):
+        """Save the workstream (a lower-kebab tag), or clear it with None.
+        Written at once. Raises ValueError for anything else."""
+        if tag is not None and not (isinstance(tag, str)
+                                    and _WORKSTREAM.match(tag)):
+            raise ValueError("bad workstream")
+
+        def change(_marks):
+            prefs = dict(self.prefs)
+            if tag is None:
+                if WORKSTREAM_PREF not in prefs:
+                    return False
+                del prefs[WORKSTREAM_PREF]
+            elif prefs.get(WORKSTREAM_PREF) == tag:
+                return False
+            else:
+                prefs[WORKSTREAM_PREF] = tag
+            self.prefs = prefs
             return True
         self._transaction(change)
 

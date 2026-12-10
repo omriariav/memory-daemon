@@ -14,6 +14,7 @@ from textual.widgets.option_list import Option
 from . import __version__, bidi, slackfmt
 from . import health as healthmod
 from . import launcher
+from . import stages
 from . import tasks as tasksmod
 from .items import STATUS_MAX
 from .models import (OWE_QUOTE_CHARS, OWE_QUOTE_LINES, SOURCES, fmt_age,
@@ -219,18 +220,20 @@ class Queue(OptionList):
 
     def build(self, groups, pal, now, keep=None, ghost=None, ghost_group=None,
               ghost_at=None, visual=False, today=None, reset_scroll=False,
-              week_start=None):
+              week_start=None, works=None):
         """Draw `groups` (`views.Group`). A group with no rows is skipped,
         unless it is `keep_empty` (then a dash stands in). `ghost` is a row
         that just left `ghost_group` at position `ghost_at`. `today` (a
         `datetime.date`, default the local date) is what a task row's due cell
-        counts from."""
+        counts from. `works` (`{item key: stages.Work}`) draws the rows it
+        names as the staged Tasks view's work rows."""
         width = max(24, (self.size.width or 40) - 1)
         # `reset_scroll`: another list (a view or a filter changed), so it
         # starts at the top instead of at the old offset.
         keep_y = self.scroll_y if self.options and not reset_scroll else None
         self.today = today or dt.date.today()
         self.week_start = week_start      # the work week's first day, or None
+        self.works = works or {}
         opts = []
         self.rows = []
         first_idx = {}
@@ -323,7 +326,67 @@ class Queue(OptionList):
             t.append("  " + badge[0], Style(color=pal[badge[1]]))
         return t
 
+    def _work_row(self, it, work, width, pal, visual):
+        """A row of the staged Tasks view: a marker, the title, the stage cell
+        and the age on the first line; under it the agent chip, the people
+        and the tags (a lone agent row: its role and what it is doing)."""
+        col = pal.get(work.tone, pal["primary"])
+        task = tasksmod.is_task(it)
+        if work.stage == stages.DONE:
+            mark = "✓"
+        elif task:
+            mark = tasksmod.GLYPHS[tasksmod.task_type(it)]
+        else:
+            mark = "●"
+        title = it.gist if task else work.facts.display
+        right = f"{work.cell} {work.age:>4}"
+        hot = work.tone == "urgent"
+        t = Text(no_wrap=True, overflow="ellipsis")
+        t.append(f" {mark} ", Style(color=col, bold=True))
+        t.append(fit(vis(title, visual),
+                     max(8, width - 4 - cell_len(right) - 1)),
+                 Style(bold=True, color=pal["urgent"] if hot else None,
+                       dim=work.stage == stages.DONE))
+        t.append(" " * max(1, width - t.cell_len - cell_len(right)))
+        t.append(work.cell, Style(color=col, bold=hot or work.tone == "warn"))
+        t.append(f" {work.age:>4}", Style(color=pal["muted"]))
+        t.append("\n")
+        room = width - 4
+        if not task:
+            facts = work.facts
+            quote = facts.step or facts.output or it.gist
+            line = " · ".join(p for p in (facts.role, quote) if p)
+            t.append("   " + vis(fit(line, room), visual),
+                     Style(color=pal["muted"]))
+            return t
+        tags = tasksmod.tags_of(it)
+        people = tasksmod.people_compact(tasksmod.people_of(it))
+        chips = tasksmod.tags_compact(tags, max(0, min(room // 3, 28)),
+                                      cell_len) if tags else ""
+        people = fit(people, min(cell_len(people), PEOPLE_MIN * 2))
+        rest = (cell_len(chips) + 2 if chips else 0) + (
+            cell_len(people) + 2 if people else 0)
+        chip = fit(vis(work.chip, visual), max(10, room - rest)) \
+            if work.chip else ""
+        parts = []              # (text, color, italic)
+        if chip:
+            ccol = ("warn" if work.warn else
+                    "ok" if work.facts and work.facts.completed else "primary")
+            parts.append((chip, pal[ccol], False))
+        if people:
+            parts.append((vis(people, visual), pal["muted"], False))
+        if chips:      # tags the source has not taken yet are italic
+            parts.append((vis(chips, visual), pal["accent"], it.tags_syncing))
+        t.append("   ")
+        for n, (text, color, italic) in enumerate(parts or [("-", pal["muted"], False)]):
+            t.append(("  " if n else "") + text,
+                     Style(color=color, italic=italic))
+        return t
+
     def _row(self, it, width, pal, now, visual):
+        work = getattr(self, "works", {}).get(it.key)
+        if work is not None:
+            return self._work_row(it, work, width, pal, visual)
         if tasksmod.is_task(it):
             return self._task_row(it, width, pal, visual)
         urgent = it.section == "urgent"
@@ -396,7 +459,7 @@ class ThreadView(VerticalScroll):
         yield SelectableText("", id="thread-body")
 
     def show(self, item, pal, now, visual, newest_first=False, today=None,
-             remind=None):
+             remind=None, work=None):
         """Draw the item and its thread. The thread is stored oldest first;
         with `newest_first` the latest message is drawn first (the note and
         the item header stay on top) and a dim marker closes the list at the
@@ -422,7 +485,8 @@ class ThreadView(VerticalScroll):
             today = today or dt.date.today()
             body.update(remind_card(item, pal, width, visual, today, now,
                                     remind) if remind is not None else
-                        task_detail(item, pal, width, visual, today))
+                        task_detail(item, pal, width, visual, today,
+                                    work=work, now=now))
             if fresh:
                 self.scroll_home(animate=False)
             return
@@ -536,9 +600,13 @@ def owe_block(item, pal, now, width, visual):
     return out
 
 
-def task_detail(item, pal, width, visual, today):
+def task_detail(item, pal, width, visual, today, work=None, now=None):
     """The detail card of a task: title, type, due, created date, people,
-    the evidence (wrapped) and the source ids."""
+    the evidence (wrapped) and the source ids. In the staged layout (`work`
+    is the task's `stages.Work`) it adds, each only when it has something to
+    say: the stage, the agent it was handed to (name, role, model, state and
+    its age, step), the agent's output, who the task waits on and, for a row
+    closed today, when and with what outcome."""
     out = Text()
     muted = Style(color=pal["muted"])
     due = tasksmod.due_of(item)
@@ -551,8 +619,13 @@ def task_detail(item, pal, width, visual, today):
     out.append("─" * min(width, 60) + "\n", muted)
 
     def field(label, value, style=None):
-        out.append(f"{label:<10}", muted)
+        out.append(f"{label:<{max(10, len(label) + 1)}}", muted)
         out.append(vis(value, visual) + "\n", style)
+
+    def block(label, text):
+        out.append(f"{label}\n", muted)
+        for para in text.split("\n"):
+            _wrapped(out, para, width, visual, indent="  ")
     field("Type", kind)
     field("Due", tasksmod.due_words(due, today),
           Style(color=pal["urgent"], bold=True) if overdue else None)
@@ -565,6 +638,8 @@ def task_detail(item, pal, width, visual, today):
         field("Tags", " ".join("#" + t for t in tags) or "-")
         if item.tags_syncing:
             out.append(f"{'':<10}(syncing)\n", muted)
+    if work is not None:
+        _stage_parts(out, item, work, field, block, now)
     evidence = tasksmod.evidence_of(item)
     out.append(f"{'Evidence':<10}", muted)
     if evidence:
@@ -586,6 +661,43 @@ def task_detail(item, pal, width, visual, today):
     else:
         field("Link", "none")
     return out
+
+
+def _stage_parts(out, item, work, field, block, now):
+    """The staged layout's parts of a task's detail card."""
+    now = time.time() if now is None else now
+    field("Stage", f"{stages.STAGE_TITLES[work.stage]} · {work.cell}")
+    facts = work.facts
+    if facts is not None:
+        name = " · ".join(p for p in (facts.display, facts.role) if p)
+        field("Agent", name or "-")
+        model = " ".join(p for p in (facts.model, facts.effort) if p)
+        if model:
+            field("Model", model)
+        state = facts.live or facts.state
+        if state and facts.state_at is not None:
+            state += f" · {fmt_age(now - facts.state_at)}"
+        if facts.live == "blocked" and facts.blocked_kind:
+            state += f" ({facts.blocked_kind})"
+        if state:
+            field("State", state)
+        if facts.step:
+            field("Step", facts.step)
+        if facts.output:
+            block("Output", facts.output)
+    who = tasksmod.waiting_on_of(item)
+    if who:
+        field("Waiting on", who)
+    if tasksmod.is_closed(item):
+        day = tasksmod.closed_on_of(item)
+        at = tasksmod.closed_at_of(item)
+        when = day.isoformat() if day else ""
+        if at is not None:
+            when += time.strftime(" %H:%M", time.localtime(at))
+        field("Closed", when.strip() or "-")
+        outcome = tasksmod.outcome_of(item)
+        if outcome:
+            block("Outcome", outcome)
 
 
 def remind_card(item, pal, width, visual, today, now, view):
@@ -880,6 +992,11 @@ class StatusHeader(Static):
             on = app.view == key
             count = counts.get(key)
             label = f"{n} {title}" + (f" {count}" if count else "")
+            if key == "tasks" and counts.get("tasks_due") is not None \
+                    and (count or counts["tasks_due"]):
+                # the staged layout: rows that need you, then due or overdue
+                label = (f"{n} {title} {count or 0} · "
+                         f"{counts['tasks_due']} due")
             if key == "health" and counts.get("health"):
                 label = f"{n} {title} ⚠{counts['health']}"
             if on:

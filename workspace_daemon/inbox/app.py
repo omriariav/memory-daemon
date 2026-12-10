@@ -22,7 +22,8 @@ from textual.system_commands import SystemCommandsProvider
 from textual.widgets import Input, Static, TextArea
 
 from . import acts as actsmod
-from . import bidi, customactions, feedrules, invites, rowmenu, themes, views
+from . import (bidi, customactions, feedrules, invites, rowmenu, stages,
+               themes, views)
 from . import launcher as launchermod
 from . import context as ctxmod
 from . import health as healthmod
@@ -105,6 +106,9 @@ TASK_KEYS_TOAST = ("A task: d done, D outcome, s due date, x drop, o open, "
 REMIND_TASK_ONLY = "Remind me works on a task (the 3 Tasks view)"
 TAG_TASK_ONLY = "Tags work on a task (the 3 Tasks view)"
 DECISION_REQUIRED = "A decision needs its text. Nothing sent."
+# A row closed today (`meta.closed_on`) is read-only: these acts are refused.
+CLOSED_ROW_ACTS = ("close", "drop", "due", "tag")
+CLOSED_ROW_TOAST = "Closed today: nothing to change on this row"
 SHADOW_WORD = "shadow"
 
 
@@ -409,6 +413,16 @@ class InboxApp(App):
         work_week = settings.get("work_week") or {}
         self.week_start = work_week.get("start")
         self.work_days = work_week.get("days", 5)    # work days from week_start
+        # The Tasks view's layout (0.14.0): `dates` (the sections by due
+        # date) or `stages` (whose move it is; see stages.py).
+        tasks_cfg = settings.get("tasks") or {}
+        self.layout = tasks_cfg.get("layout", "dates")
+        self.stall_min = tasks_cfg.get("stall_min", stages.STALL_MIN_DEFAULT)
+        self.workstreams_cfg = list(tasks_cfg.get("workstreams") or [])
+        saved_stream = getattr(store, "workstream", None)
+        self.workstream = saved_stream() if saved_stream else None
+        self.works = []                    # the staged view's work rows
+        self.work_by_key = {}              # task or agent row key -> Work
         shown_pref = store.get_pref("sessions_strip") \
             if hasattr(store, "get_pref") else None
         self.strip_on = shown_pref != "off"
@@ -589,14 +603,31 @@ class InboxApp(App):
                 return False
         return True
 
+    @property
+    def stages_on(self):
+        """True when the Tasks view uses the staged layout."""
+        return self.layout == "stages"
+
+    @property
+    def stream_on(self):
+        """The workstream the staged Tasks view is filtered to, or None."""
+        return self.workstream if self.stages_on else None
+
     def view_groups(self, view=None):
         """The groups of the view (the open one by default) as the queue
-        shows them: the Feed's routine filter, the text and the source filter
-        applied. The rows are the same `Item` objects in every view."""
+        shows them: the Feed's routine filter, the staged Tasks view's
+        workstream, the text and the source filter applied. The rows are the
+        same `Item` objects in every view."""
         view = view or self.view
         groups = self._views.get(view, [])
         if view == "feed":
             groups = views.only_routine(groups, self.feed_routine)
+        elif view == "tasks" and self.stream_on:
+            keep = {w.row.key for w in stages.in_workstream(
+                self.works, self.workstream)}
+            groups = [replace(g, items=[i for i in g.items if i.key in keep])
+                      for g in groups]
+            groups = [g for g in groups if g.items]
         if not (self.filter_text or self.source_filter):
             return list(groups)
         return [replace(g, items=self._filtered(g.items), tail="")
@@ -620,12 +651,18 @@ class InboxApp(App):
     def view_counts(self):
         """Rows per view for the tab bar (before the text and source
         filters); Health counts what needs you."""
-        return {"inbox": len(views.view_rows(self._views["inbox"])),
-                "waiting": len(views.view_rows(self._views["waiting"])),
-                "tasks": tasksmod.due_count(self.items, self._today()),
-                "feed": self.feed_data.total,
-                "health": self.health_badge(),
-                "agents": len(views.view_rows(self._views["agents"]))}
+        counts = {"inbox": len(views.view_rows(self._views["inbox"])),
+                  "waiting": len(views.view_rows(self._views["waiting"])),
+                  "tasks": tasksmod.due_count(self.items, self._today()),
+                  "feed": self.feed_data.total,
+                  "health": self.health_badge(),
+                  "agents": len(views.view_rows(self._views["agents"]))}
+        if self.stages_on:
+            # Two numbers: the rows that need you, and the overdue or due
+            # today tasks (the date layout's one number).
+            counts["tasks_due"] = counts["tasks"]
+            counts["tasks"] = stages.needs_count(self.works)
+        return counts
 
     def status_lines(self):
         """The `status` lines of every source that sent some, in source order
@@ -684,7 +721,14 @@ class InboxApp(App):
         today = self._today()
         inbox = views.inbox_groups(self.items, today)
         waiting = views.waiting_groups(self.items, now)
-        tasks = views.task_groups(self.items, today, self.week_start)
+        if self.stages_on:
+            self.works = stages.build(self.items, today, now, self.week_start,
+                                      self.stall_min)
+            self.work_by_key = {w.row.key: w for w in self.works}
+            tasks = stages.stage_groups(self.works)
+        else:
+            self.works, self.work_by_key = [], {}
+            tasks = views.task_groups(self.items, today, self.week_start)
         agents = views.agent_groups(self.items)
         data = feed()
         shown = (views.view_rows(inbox) + views.view_rows(waiting)
@@ -708,7 +752,11 @@ class InboxApp(App):
             (k, c.name, c.role, c.state, c.completed)
             for k, (_row, c) in self.task_cards.items()))
         away = tuple(sorted((i.key, i.away) for i in self.items if i.away))
-        return (today, badges, away, tuple(
+        # What a staged row says (cell, chip, age) can change with the rows
+        # in each stage staying the same.
+        worked = tuple((w.row.key, w.cell, w.chip, w.age, w.warn, w.tone)
+                       for w in self.works)
+        return (today, badges, away, worked, tuple(
             (v, tuple((g.key, tuple(i.key for i in g.items)) for g in gs))
             for v, gs in self._views.items()))
 
@@ -928,13 +976,16 @@ class InboxApp(App):
             zero.update(self.zero_text())
         else:
             list_sig = (self.view, self.filter_text, self.source_filter,
-                        self.feed_routine if self.view == "feed" else None)
+                        self.feed_routine if self.view == "feed" else None,
+                        self.stream_on if self.view == "tasks" else None)
             reset = list_sig != self._list_sig
             self._list_sig = list_sig
             q.build(groups, self.pal, now, keep=keep, ghost=ghost,
                     ghost_group=ghost_group, ghost_at=ghost_at,
                     visual=self.bidi, today=self._today(),
-                    reset_scroll=reset, week_start=self.week_start)
+                    reset_scroll=reset, week_start=self.week_start,
+                    works=(self.work_by_key if self.view == "tasks"
+                           and self.stages_on else None))
             # While the queue was hidden (the first poll still running) it
             # lost focus; give it back, or the arrows do nothing until a
             # click. Not while the terminal is in the background: Textual
@@ -953,9 +1004,11 @@ class InboxApp(App):
                 self.feed_routine, self.pal, self.feed_data.total))
         left.border_title = (title + (f"  /{self.filter_text}" if self.filter_text else "")
                              + (f"  [{SOURCES[self.source_filter][2]}]" if self.source_filter else "")
-                             + (f"  [{self.feed_routine}]" if self.view == "feed" and self.feed_routine else ""))
+                             + (f"  [{self.feed_routine}]" if self.view == "feed" and self.feed_routine else "")
+                             + (f"  [#{self.workstream}]" if self.view == "tasks" and self.stream_on else ""))
         left.border_subtitle = f"{len(vis_items)}" if (
-            self.filter_text or self.source_filter or self.feed_routine) else ""
+            self.filter_text or self.source_filter or self.feed_routine
+            or (self.view == "tasks" and self.stream_on)) else ""
         self.sync_current()
         self.tick_header()
         self.update_hints()
@@ -963,10 +1016,12 @@ class InboxApp(App):
     def zero_text(self):
         p = self.pal
         t = Text(justify="center")
-        if (self.filter_text or self.source_filter or (
+        stream = self.view == "tasks" and self.stream_on
+        if (self.filter_text or self.source_filter or stream or (
                 self.view == "feed" and self.feed_routine)) and self.items:
             what = (f"'{self.filter_text}'" if self.filter_text else
                     SOURCES[self.source_filter][2] if self.source_filter
+                    else f"#{self.workstream}" if stream
                     else self.feed_routine)
             t.append(f"No matches for {what}\n\n", Style(bold=True, color=p["warn"]))
             if self.feed_routine == views.SAVED_ROUTINE and self.saved_error:
@@ -1038,10 +1093,11 @@ class InboxApp(App):
         self.query_one("#draft-pane").display = not task
         remind = (self._remind_view(it) if task and self.remind_key == it.key
                   else None)
+        work = self.work_by_key.get(it.key) if task else None
         self.query_one("#thread", ThreadView).show(
             it, self.pal, time.time(), self.bidi,
             self.thread_order == "newest", today=self._today(),
-            remind=remind)
+            remind=remind, work=work)
 
     def show_item(self):
         self.show_thread_only()
@@ -1375,14 +1431,46 @@ class InboxApp(App):
 
     # ---------- filter ----------
     def action_source_filter(self):
-        """f: cycle the sources present; in the Feed, the routines."""
+        """f: cycle the sources present; in the Feed, the routines; in the
+        staged Tasks view, a picker of the workstreams (tags)."""
         if self.view == "feed":
             return self._cycle_routine()
+        if self.view == "tasks" and self.stages_on:
+            return self._pick_workstream()
         present = [k for k in SOURCES if any(i.source == k for i in self.items)]
         order = [None] + present
         cur = order.index(self.source_filter) if self.source_filter in order else 0
         self.source_filter = order[(cur + 1) % len(order)]
         self.notify("Source: " + (SOURCES[self.source_filter][2] if self.source_filter else "all"),
+                    timeout=2, markup=False)
+        self.redraw(keep=None)
+
+    def _pick_workstream(self):
+        """f in the staged Tasks view: `All`, then the tags on its rows with
+        their counts (the `tasks.workstreams` tags first). One choice at a
+        time; it is saved in the state file."""
+        choices = stages.workstream_choices(self.works, self.workstreams_cfg)
+        if len(choices) == 1 and not self.workstream:
+            self.notify("No tags on these rows", timeout=3, markup=False)
+            return
+
+        def chosen(choice):
+            if choice is None:
+                return
+            self._set_workstream(choice["id"] or None)
+        self.push_screen(ChoicePicker("Workstream", choices, self.bidi,
+                                      selected=self.workstream or ""), chosen)
+
+    def _set_workstream(self, tag):
+        """Filter the staged Tasks view to `tag` (None: all) and save it."""
+        self.workstream = tag
+        save = getattr(self.store, "set_workstream", None)
+        if save is not None:
+            try:
+                save(tag)
+            except (OSError, ValueError):
+                pass       # the filter still works; it is not remembered
+        self.notify("Workstream: " + (f"#{tag}" if tag else "all"),
                     timeout=2, markup=False)
         self.redraw(keep=None)
 
@@ -1423,12 +1511,16 @@ class InboxApp(App):
             return
         f = self.query_one("#filter", Input)
         routine = self.view == "feed" and self.feed_routine
-        if self.filter_text or f.has_class("on") or self.source_filter or routine:
+        stream = self.view == "tasks" and self.stream_on
+        if (self.filter_text or f.has_class("on") or self.source_filter
+                or routine or stream):
             f.value = ""
             self.filter_text = ""
             self.source_filter = None
             if routine:
                 self.feed_routine = None
+            if stream:
+                self._set_workstream(None)
             f.remove_class("on")
             self._focus_view()
             self.redraw()
@@ -1780,6 +1872,9 @@ class InboxApp(App):
     def _acts_on(self, it, action):
         """True when the row's source lists the act (False for rows the views
         made, and for every backend without acts)."""
+        if (action in CLOSED_ROW_ACTS and it is not None
+                and tasksmod.is_closed(it)):
+            return False       # a row closed today is read-only
         fn = getattr(self.actions, "act_enabled", None)
         try:
             return bool(fn and fn(it, action))
@@ -3707,6 +3802,9 @@ class InboxApp(App):
         no other act on the row is waiting or running. Otherwise the reason is
         toasted (a source with no `acts:` is read-only)."""
         if it is None:
+            return False
+        if action in CLOSED_ROW_ACTS and tasksmod.is_closed(it):
+            self.notify(CLOSED_ROW_TOAST, timeout=3, markup=False)
             return False
         if not self._acts_on(it, action):
             listed = getattr(self.actions, "act_names", lambda _i: ())(it)

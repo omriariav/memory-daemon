@@ -7,10 +7,29 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
-Groundwork for a staged Tasks view (a later entry adds the view itself). A
-source that sends none of the new keys behaves exactly as before.
+A staged Tasks view, behind a setting, and the optional `meta` keys it reads.
+With no `tasks:` setting and a source that sends none of the new keys, the
+inbox behaves exactly as before.
 
 ### Added
+
+- **`tasks: {layout, workstreams, stall_min}`** in `inbox.yaml`. `layout:
+  stages` turns view `3` into five stages by whose move it is: `NEEDS ME`
+  (an agent that is blocked, in error or finished, and every decision),
+  `MINE`, `DELEGATED`, `WAITING ON OTHERS` and `DONE TODAY`. The default is
+  `dates`: the six date sections, unchanged. A task handed to an agent is one
+  row with the agent chip on it (the agent row is folded in view `3` only).
+  Rows carry a stage cell (`sign off`, `blocked: permission`, `decide`,
+  `waiting 6d`, `closed 09:12`) and the detail pane gains `Stage`, `Agent`,
+  `Model`, `State`, `Step`, `Output`, `Waiting on` and `Closed` parts, each
+  only when it has something to show. See "The staged layout" in
+  [inbox.md](inbox.md#the-staged-layout).
+- **The `f` workstream picker** in the staged layout: `All` and the tags on
+  the rows, with counts; the choice filters the view, shows as `[#tag]`, is
+  kept in the state file and is cleared by `esc`. `tasks.workstreams` lists
+  the tags that come first.
+- **Two tab numbers** in the staged layout: `3 Tasks 3 · 2 due`, the rows in
+  `NEEDS ME` and the overdue or due-today tasks.
 
 - **Optional task `meta` keys**: `waiting_on` (who or what the task waits on),
   `closed_on` (`YYYY-MM-DD`) and `closed_at` (epoch seconds) for a task closed
@@ -24,12 +43,15 @@ source that sends none of the new keys behaves exactly as before.
   `output`, `pane` and `returnable`. Same rule: absent when missing or wrong.
 - **`stages.py`**: the pure rules of the staged view (the stage of a row, the
   join of an agent row to its task row, the sort keys, workstream counts).
-  Nothing in the inbox shows it yet.
 
 ### Changed
 
 - A task row that says it is closed (`closed_on` or `closed_at`) never counts
-  as overdue or due today.
+  as overdue or due today, has no section in the date layout, and is
+  read-only: `d`, `D`, `s`, `x` and `#` refuse it and the footer and the row
+  menu leave them out.
+- In the staged layout `f` opens the workstream picker instead of cycling the
+  sources. The help overlay says so.
 
 ## [0.13.7] - 2026-11-30
 

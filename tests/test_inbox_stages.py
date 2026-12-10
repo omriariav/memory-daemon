@@ -3,11 +3,14 @@ readers they use (tasks.py). No Textual. Synthetic data only: the names below
 are made up."""
 import datetime as dt
 import math
+import tempfile
 import time
 import unittest
 
-from workspace_daemon.inbox import items as itm, launcher, stages, tasks
+from workspace_daemon.inbox import (items as itm, launcher, settings, stages,
+                                    tasks)
 from workspace_daemon.inbox.models import from_v1
+from workspace_daemon.inbox.store import InboxStore
 
 TODAY = dt.date(2030, 1, 10)            # a Thursday
 NOW = time.mktime(dt.datetime(2030, 1, 10, 12, 0).timetuple())
@@ -780,6 +783,69 @@ class DefensiveBuildTest(unittest.TestCase):
         rows = [task(n, due=day(n % 3)) for n in range(8)]
         first = keys(build(*rows))
         self.assertEqual(first, keys(build(*reversed(rows))))
+
+
+class SettingsTest(unittest.TestCase):
+    def tasks(self, raw):
+        return settings.validate({"tasks": raw})["tasks"]
+
+    def test_defaults_keep_the_date_layout(self):
+        self.assertEqual(settings.validate({})["tasks"], {
+            "layout": "dates", "workstreams": [],
+            "stall_min": stages.STALL_MIN_DEFAULT})
+        self.assertEqual(self.tasks({})["layout"], "dates")
+        self.assertEqual(self.tasks(None)["layout"], "dates")
+
+    def test_a_full_block(self):
+        got = self.tasks({"layout": "stages", "stall_min": 45,
+                          "workstreams": ["Alpha", "#beta", "alpha"]})
+        self.assertEqual(got, {"layout": "stages", "stall_min": 45,
+                               "workstreams": ["alpha", "beta"]})
+
+    def test_bad_values_are_settings_errors(self):
+        bad = [{"layout": "grid"}, {"layout": 3}, {"stall_min": 0},
+               {"stall_min": 1441}, {"stall_min": True}, {"stall_min": "9"},
+               {"workstreams": "alpha"}, {"workstreams": [3]},
+               {"workstreams": ["Bad Tag"]}, {"workstreams": ["a"] * 21},
+               {"workstreams": ["x" * 65]}, {"nope": 1}]
+        for raw in bad:
+            with self.assertRaises(settings.SettingsError, msg=raw):
+                settings.validate({"tasks": raw})
+        with self.assertRaises(settings.SettingsError):
+            settings.validate({"tasks": "stages"})
+
+
+class WorkstreamPrefTest(unittest.TestCase):
+    def test_saved_and_cleared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = InboxStore(tmp)
+            self.assertIsNone(store.workstream())
+            store.set_workstream("alpha")
+            self.assertEqual(InboxStore(tmp).workstream(), "alpha")
+            store.set_workstream(None)
+            self.assertIsNone(InboxStore(tmp).workstream())
+            store.set_workstream(None)           # clearing twice is fine
+
+    def test_bad_values_are_refused_and_never_read_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = InboxStore(tmp)
+            for bad in ("Bad Tag", "", "x" * 65, 5, ["a"]):
+                with self.assertRaises(ValueError):
+                    store.set_workstream(bad)
+            store.set_workstream("alpha")
+            path = store.path
+            doc = path.read_text().replace('"alpha"', '"Not A Tag"')
+            path.write_text(doc)
+            self.assertIsNone(InboxStore(tmp).workstream())
+
+    def test_it_lives_beside_the_other_prefs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = InboxStore(tmp)
+            store.set_pref("thread_order", "oldest")
+            store.set_workstream("alpha")
+            again = InboxStore(tmp)
+            self.assertEqual(again.get_pref("thread_order"), "oldest")
+            self.assertEqual(again.workstream(), "alpha")
 
 
 if __name__ == "__main__":

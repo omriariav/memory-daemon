@@ -906,7 +906,7 @@ HELP = [
         ("j / k  ↓ / ↑", "next / previous"), ("g / G", "top / bottom"),
         ("tab / shift+tab", "switch pane (tab on a Feed row: its details)"),
         ("/", "fuzzy filter"),
-        ("f", "filter by source (in the Feed: by routine)"),
+        ("f", "filter by source (in the Feed: by routine; in the staged Tasks view: by workstream)"),
         ("R", "show / hide resolved alerts"),
         ("A", "show all: sources that support it, and Feed rows older than the window"),
         ("S", "Feed, filtered to saved to memory"),

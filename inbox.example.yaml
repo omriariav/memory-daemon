@@ -23,6 +23,16 @@ bidi_mode: auto
 # later; same shape as the daemon's memory.work_week.
 # work_week: {start: sunday, days: 5}
 
+# Tasks view layout (inbox 0.14): `dates` (the default) lists tasks by due
+# date; `stages` groups them by whose move it is (NEEDS ME, MINE, DELEGATED,
+# WAITING ON OTHERS, DONE TODAY) and folds the agent a task was handed to into
+# its row. `f` then picks a workstream (a tag); `workstreams` lists the tags
+# that come first. `stall_min`: minutes before an idle agent is flagged.
+# tasks:
+#   layout: stages
+#   workstreams: [build-bot, nightly-sync]
+#   stall_min: 30
+
 # Gmail links open /mail/u/<N>/: set N to your account's position when it is
 # not the first one signed in to your browser.
 gmail_account: 0

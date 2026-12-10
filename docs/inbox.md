@@ -1649,6 +1649,7 @@ defaults; a broken one prints every problem and exits 2.
 | `bidi_mode` | `auto` | `logical`, `visual` or `auto` (see below) |
 | `thread_order` | `newest` | `newest` or `oldest`: which message the thread pane lists first (see "Thread order") |
 | `work_week` | unset | `{start: <weekday>, days: <1-7>}`, the same shape as the daemon's `memory.work_week`: `start` (required, `monday` to `sunday`, any case) is the first day of your week, `days` (default `5`) how many days work. Unset, `THIS WEEK` in the Tasks view is the next 7 days. Set, it is the days after today and before the next `start` day (on a Wednesday with `sunday`: Thursday to Saturday), anything later is `LATER`, the due cell names a weekday only inside `THIS WEEK`, the `s` picker's `Next Sunday` becomes `Next week` (the next `start` day), and the picker adds `Next work day` (`days` is how many days from `start` work). `days` has no other use yet. A bad value is a settings error |
+| `tasks` | `{layout: dates}` | `{layout: dates\|stages, workstreams: [tag, ...], stall_min: <1-1440>}`, every key optional. `layout` picks the Tasks view's layout: `dates` (the default, the six date sections) or `stages` (see [The staged layout](#the-staged-layout)). `workstreams` are the tags that `f` lists first in the staged layout (lower-case letters, digits and `-`, at most 20). `stall_min` (default 30) is how many minutes an idle, unfinished agent may sit before its chip turns to the warning colour. A bad value is a settings error |
 | `strip_lines` | `4` | 1 to 12: how many status lines the [sessions strip](#the-sessions-strip) shows before `+N more · 6` |
 | `gmail_account` | `0` | integer >= 0: the `/mail/u/N/` index in Gmail links, for when the account is not your first signed-in one |
 | `show_rsvp_replies` | `false` | `true` lists the calendar events of kind `rsvp` (other people answering your invites, shown as `RSVP: <title>`); by default they are left out before the newest row per event is chosen, so the event shows its latest non-RSVP change (`new`, `update` or `cancel`). New, updated and cancelled invites are not affected |
@@ -1808,7 +1809,7 @@ strip sit on top; `1` to `6` switch the view.
 | --- | --- |
 | `1` Inbox | `URGENT` (urgent rows, and Feed rows a rule promotes), `I OWE` (`needs_reply` rows, pending invites included, soonest invite first) and `NUDGE DUE` (waiting rows that can be nudged and have a stored nudge draft). The three groups are always listed, with a dash when empty. A fourth, `DUE TODAY`, follows them when there are overdue or due-today [tasks](#tasks) (todos and decisions, by due date). A fifth, `REVIEW`, lists captures the store refused as near-duplicates (see [Review rows](#review-rows)), newest first, when there are any. |
 | `2` Waiting | the `waiting` rows by person (the item's `sender`, compared without case), the person with the oldest open ask first and each person's oldest ask first. A group header reads `NAME  3 open · oldest 2d`. A bookmark (`meta.via` starting with `track_reaction`, or `meta.cls` `bookmarked`) goes to a last group, `TRACKING`. |
-| `3` Tasks | the task rows of the command sources, by due date (see [Tasks](#tasks)). The tab counts the overdue and due-today ones: `3 Tasks 4`. |
+| `3` Tasks | the task rows of the command sources, by due date (see [Tasks](#tasks)). The tab counts the overdue and due-today ones: `3 Tasks 4`. With `tasks: {layout: stages}` the view is grouped by whose move it is instead, and the tab shows two numbers: `3 Tasks 3 · 2 due` (see [The staged layout](#the-staged-layout)). |
 | `4` Feed | every `fyi` row, by routine (see [Feed](#feed)). |
 | `5` Health | the daemon's state (see [Health](#health)). |
 | `6` Agents | every `meta.kind: agent` row, grouped `NEEDS YOU`, `WORKING` and `DONE` (see [Agents](#agents)). |
@@ -1988,6 +1989,64 @@ row menu `Tags…` only on a task whose source lists `tag`.
 `Next work day` is the first day after today that is one of the `work_week`
 work days (`start` and the `days - 1` days after it): with `sunday` and `5`, on
 a Thursday it is Sunday.
+
+### The staged layout
+
+With `tasks: {layout: stages}` view `3` is grouped by whose move it is, and a
+task that was handed to an agent is one row with the agent on it. Without the
+setting the view is the date layout above, unchanged. The stages, in this
+order (empty ones are hidden):
+
+| Stage | Holds |
+| --- | --- |
+| `NEEDS ME` | an agent that is blocked or in error (`blocked: permission`, `blocked: question`, `blocked: auth`, `error`; the oldest first), an agent that finished and waits for a sign-off (`sign off`), and every decision (`decide`). Decisions due today or overdue come before sign-offs, the other decisions after them (by due date, then age) |
+| `MINE` | the other todos: overdue (oldest due first), due today, then by `meta.priority` (0 first), due date (none last) and creation date |
+| `DELEGATED` | a todo or an agent that is still running. An idle, unfinished agent stays here; it shows `idle 12m` and turns to the warning colour after `tasks.stall_min`. Stalled ones first, then the longest running |
+| `WAITING ON OTHERS` | a todo with `meta.waiting_on`, or a `waiting` or `waiting-<slug>` tag: `waiting 6d` (the age of the task); the oldest first |
+| `DONE TODAY` | a task row closed today (`meta.closed_on`; `closed 09:12` from `meta.closed_at`) and an agent row closed today (`meta.closed` true, `meta.closed_at` today); newest first |
+
+A row goes to the first stage whose rule fits, in the order of the table of
+rules: closed today, then an agent that is blocked or in error, then an agent
+that finished, then a decision, then a running agent, then waiting, then
+mine. An agent also waits for you when its row has no `live_state` and the
+Agents view would list it under `NEEDS YOU` (`meta.bucket` `needs_you`, else
+the section `urgent` or `needs_reply`); a `live_state` of `working` always
+wins over that.
+
+**The join.** An agent row is folded into a task row when its
+`meta.source_key` is the task's id (the task launcher writes it), or when the
+task's `meta.delegated_to` is the agent row's id. Per task the newest open
+card is shown, else the newest finished one. A closed card joins only a
+closed row; a closed row never folds a card that is blocked, in error,
+running or waiting for a sign-off. An agent that waits for you is never
+folded away: when it is not the card shown on its task row, or its task is
+not listed, it is a row of its own. The agent rows stay normal rows in view
+`6`, and in the Inbox when they wait for you; only view `3` folds them. An
+agent row that no task claims is a row of its own (`●`).
+
+A row reads like a task row, with the stage cell (`sign off`, `decide`,
+`blocked: permission`, the due cell, `waiting 6d`, `closed 09:12`) where the
+due cell was. Under it the agent chip (`▶ name · role · state · "step"`, the
+card's `meta.display` when it sends one), the people and the tags. The detail
+pane adds, each only when it has something to show: `Stage`, `Agent` (name and
+role), `Model`, `State` (the live state and its age), `Step`, `Output`,
+`Waiting on`, and `Closed` with the `Outcome` for a row closed today.
+
+A row closed today is read-only: `d`, `D`, `s`, `x` and `#` say so and send
+nothing, and the footer and the row menu leave them out. A closed row never
+counts as overdue or due today, and the date layout does not list it.
+
+**Workstreams.** `f` opens a picker: `All`, then the tags found on the rows of
+the view with how many rows carry each (the `tasks.workstreams` tags first, in
+that order; the other tags marked `other` when some are configured). The
+choice filters the view and shows as `[#tag]` in its title; `esc` or `f` then
+`All` clears it. It is saved in the state file (`prefs`). A joined agent
+follows its task's tags; an agent row with no task has none and shows only
+under `All`. The first tab number does not follow the filter.
+
+**The tab.** `3 Tasks 3 · 2 due`: the rows in `NEEDS ME`, then the open todos
+and decisions that are overdue or due today (the number the date layout
+shows).
 
 ### Remind me
 

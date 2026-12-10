@@ -11,7 +11,8 @@ from pathlib import Path
 
 import yaml
 
-from . import acts, feedrules, health, invites, sources, tasks, themes
+from . import (acts, feedrules, health, invites, sources, stages, tasks,
+               themes)
 from .views import DEFAULT_WINDOW_H
 
 FILE_NAME = "inbox.yaml"
@@ -25,8 +26,11 @@ TOP_KEYS = ("poll_interval_s", "watch_interval_s", "theme", "bidi_mode", "thread
             "summary", "actions", "send", "react", "polish", "copy", "team",
             "slack_open", "show_rsvp_replies", "feed", "health",
             "done_reaction", "nudge_template", "open_with", "strip_lines",
-            "task_launcher", "work_week")
+            "task_launcher", "work_week", "tasks")
 FEED_KEYS = ("window_h", "rules")
+TASKS_KEYS = ("layout", "workstreams", "stall_min")
+TASK_LAYOUTS = ("dates", "stages")
+WORKSTREAMS_MAX = 20
 HEALTH_KEYS = ("heartbeats",)
 HEARTBEAT_KEYS = ("name", "path", "stale_min", "hours")
 HEARTBEAT_NAME = re.compile(r"^[\w.-]{1,24}$")
@@ -135,6 +139,8 @@ DEFAULTS = {
     "feed": {"window_h": DEFAULT_WINDOW_H, "rules": []},
     "strip_lines": 4,   # sessions strip: status lines shown before "+N more"
     "work_week": None,   # no default: THIS WEEK is the next 7 days
+    "tasks": {"layout": "dates", "workstreams": [],
+              "stall_min": stages.STALL_MIN_DEFAULT},
     "task_launcher": None,   # no default: `t` says "no task launcher configured"
     "health": {"heartbeats": []},
 }
@@ -197,6 +203,56 @@ def _check_work_week(raw, problems):
     return None if bad else {"start": name, "days": days}
 
 
+def _check_tasks(raw, problems):
+    """`tasks: {layout: dates|stages, workstreams: [tag, ...], stall_min: n}`.
+    Every key is optional. `workstreams` are lower-kebab tags (a leading `#`
+    is dropped, the case is folded, a repeat counts once)."""
+    out = {"layout": "dates", "workstreams": [],
+           "stall_min": stages.STALL_MIN_DEFAULT}
+    if raw is None:
+        return out
+    if not isinstance(raw, dict):
+        problems.append("tasks must be a mapping: "
+                        "{layout: dates|stages, workstreams: [...], "
+                        "stall_min: <minutes>}")
+        return out
+    for key in raw:
+        if key not in TASKS_KEYS:
+            problems.append(f"tasks: unknown key '{key}'")
+    layout = raw.get("layout", "dates")
+    if layout not in TASK_LAYOUTS:
+        problems.append(f"tasks.layout must be one of "
+                        f"{', '.join(TASK_LAYOUTS)}")
+    else:
+        out["layout"] = layout
+    low, high = stages.STALL_MIN_RANGE
+    stall = raw.get("stall_min", stages.STALL_MIN_DEFAULT)
+    if not isinstance(stall, int) or isinstance(stall, bool) \
+            or not low <= stall <= high:
+        problems.append(f"tasks.stall_min must be an integer from {low} "
+                        f"to {high}")
+    else:
+        out["stall_min"] = stall
+    names = raw.get("workstreams", [])
+    if not isinstance(names, list) or len(names) > WORKSTREAMS_MAX:
+        problems.append(f"tasks.workstreams must be a list of at most "
+                        f"{WORKSTREAMS_MAX} tags")
+        return out
+    tags = []
+    for name in names:
+        tag = (name.strip().lstrip("#").lower()
+               if isinstance(name, str) else None)
+        if (tag is None or len(tag) > tasks.TAG_MAX
+                or not tasks._TAG.match(tag)):
+            problems.append("tasks.workstreams: each entry must be a tag "
+                            "(lower-case letters, digits and -)")
+            return out
+        if tag not in tags:
+            tags.append(tag)
+    out["workstreams"] = tags
+    return out
+
+
 def validate(raw):
     """Normalised settings from a parsed document, or SettingsError."""
     if not isinstance(raw, dict):
@@ -246,6 +302,7 @@ def validate(raw):
         out["strip_lines"] = lines
 
     out["work_week"] = _check_work_week(raw.get("work_week"), problems)
+    out["tasks"] = _check_tasks(raw.get("tasks"), problems)
 
     account = raw.get("gmail_account", DEFAULTS["gmail_account"])
     if not isinstance(account, int) or isinstance(account, bool) or account < 0:
