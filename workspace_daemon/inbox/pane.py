@@ -21,6 +21,7 @@ from collections import namedtuple
 from . import items as itm
 from . import sources
 from . import stages
+from . import tasks
 
 PROTOCOL_VERSION = 1
 ACTIONS = ("peek", "jump")
@@ -41,6 +42,16 @@ def pane_request(action, item):
     return {"v": PROTOCOL_VERSION, "action": action, "item": item}
 
 
+def clean_screen_line(value):
+    """One line of screen text: ANSI and OSC escapes, control characters and
+    bidi overrides removed, as `items.clean_line` does, but leading and inner
+    spaces kept (a screen is indented and in columns) and tabs turned into
+    spaces. Only the end of the line is stripped."""
+    text = itm._ANSI.sub("", value)
+    text = text.replace("\t", "    ").replace("\n", " ").replace("\r", " ")
+    return itm._CONTROLS.sub("", text).rstrip()
+
+
 # --- which row has a pane ----------------------------------------------------
 
 def row_has_pane(item):
@@ -55,11 +66,15 @@ def target_of(item, work=None):
     """The agent row whose pane `V` and `J` use for the selected `item`, or
     None. The row itself when it is an agent row with a pane; a task row uses
     the agent row folded into it (the staged view's `work.agent`, else the
-    agent row started from it, `item.task`) when that one has a pane."""
+    agent row started from it, `item.task`) when that one has a pane. Any
+    other row (a Slack ask, a mail row, even one a task was started from) has
+    none."""
     if item is None:
         return None
     if row_has_pane(item):
         return item
+    if not tasks.is_task(item):      # a Slack or mail row has no pane of its own
+        return None
     agent = getattr(work, "agent", None)
     if agent is None:
         started = getattr(item, "task", None)
@@ -103,8 +118,9 @@ def parse_peek_response(text, keep=LINES_DEFAULT):
 
     `{"v": 1, "ok": bool, "lines": [str], "title": str|null,
     "message": str|null}`. `lines`, `title` and `message` may be left out.
-    Every line is cleaned to one line (ANSI and OSC escapes, control
-    characters and bidi overrides removed) and cut at LINE_MAX; blank lines at
+    Every line is cleaned to one line (`clean_screen_line`: ANSI and OSC
+    escapes, control characters and bidi overrides removed, spaces kept) and
+    cut at LINE_MAX; blank lines at
     the end are dropped (a screen has many) and only the last `keep` lines are
     kept. Returns a `PeekOutcome`. Raises `ItemError` when the answer does not
     follow the format."""
@@ -122,7 +138,7 @@ def parse_peek_response(text, keep=LINES_DEFAULT):
     end = len(raw)
     while end and not itm.clean_line(raw[end - 1]):
         end -= 1
-    lines = [itm.truncate(itm.clean_line(x), LINE_MAX)
+    lines = [itm.truncate(clean_screen_line(x), LINE_MAX)
              for x in raw[max(0, end - keep):end]]
     return PeekOutcome(doc["ok"], lines, title, _message(doc))
 

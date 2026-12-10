@@ -162,9 +162,16 @@ class PaneMixin:
         if gen == self._pane_gen and self.peek_open:
             self._pane_try_start()
 
+    def _pane_visible(self):
+        """True when the Peek pane can be seen: a queue view is open and no
+        other screen (help, the row menu, a confirm) covers it."""
+        return (self.view in views.QUEUE_VIEWS
+                and len(self.screen_stack) <= 1)
+
     def _pane_try_start(self):
         """Start a peek of the shown row if the slot is free."""
-        if self._pane_call is not None or self._pane_blurred:
+        if (self._pane_call is not None or self._pane_blurred
+                or not self._pane_visible()):
             return
         target = self.pane_target()
         if target is None or target.key != self._pane_shown:
@@ -177,6 +184,14 @@ class PaneMixin:
         due, and redraw if the picture changed."""
         if not self.peek_open:
             return
+        if not self._pane_visible():
+            # hidden (another view, or a screen on top): no peek runs, and the
+            # text goes, as it does when the terminal loses focus
+            self._pane_cancel_peek()
+            self._pane_stop_timer()
+            self._pane_state = None
+            self._pane_next = 0.0
+            return
         self.pane_sync()
         if (self._pane_call is None and self._pane_timer is None
                 and not self._pane_blurred and self._pane_on()
@@ -186,6 +201,8 @@ class PaneMixin:
 
     # ---------- the one helper call ----------
     def _pane_launch(self, kind, target):
+        if self._quitting:      # a helper started now would delay the exit
+            return
         cancel = threading.Event()
         self._pane_call = {"kind": kind, "ident": target.key, "cancel": cancel}
         # Not a daemon thread, like the context fetch: quitting sets `cancel`

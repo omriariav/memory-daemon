@@ -202,9 +202,12 @@ which:
 
 The `item` is the agent row (`meta.kind: agent` with `meta.pane: true`). The
 inbox never learns the id of the pane: the command finds the pane again from
-the row, and answers `ok: false` when it cannot. When the selected row is a
-task row, the item is the agent row folded into it (the staged layout) or
-started from it (`t`), when that agent row has a pane.
+the row, and answers `ok: false` when it cannot. The command must use the
+row's `id` to find the pane and treat every other field as untrusted data.
+When the selected row is a task row, the item is the agent row folded into it
+(the staged layout) or started from it (`t`), when that agent row has a pane.
+A Slack, mail or other row that is not a task has no pane, even when a task was
+started from it.
 
 `peek` answers:
 
@@ -227,9 +230,11 @@ started from it (`t`), when that agent row has a pane.
 | `message` | string or null | optional; cleaned to one line and cut at 300 characters. For `jump`, the toast on success; for `peek` with `ok: false`, the reason |
 
 **Caps.** Everything the command prints is untrusted display text (see
-"Untrusted text"). Every line is cleaned to one line with `clean_line` (ANSI
-and OSC escapes, control characters and bidi overrides removed) and cut at 200
-characters. Blank lines at the end are dropped (a screen has many) and only
+"Untrusted text"). Every line is cleaned to one line (ANSI and OSC escapes,
+control characters and bidi overrides removed; tabs become spaces; leading and
+inner spaces are kept, so indentation and columns survive; the end of the line
+is stripped) and cut at 200 characters. `title` and `message` use `clean_line`,
+which also collapses runs of spaces. Blank lines at the end are dropped (a screen has many) and only
 the last `pane.lines` lines are kept (10 to 80, default 40). The raw output is
 limited to 256 KB: the command's process group is stopped past that and the
 pane shows "response is too large". A wrong type, a missing `v` or `ok`, a
@@ -1546,8 +1551,9 @@ An agent row whose source sends `meta.pane: true` has a live pane (a terminal
 tab or window the agent runs in). Two keys work on it, and both need `pane:` in
 `inbox.yaml` (see [Pane protocol](#pane-protocol)); without it they toast "Pane
 not configured". They work on any row that has a pane: an agent row, and a task
-row that has an agent folded into it (the [staged
+row (a `meta.kind: task` row) that has an agent folded into it (the [staged
 layout](#the-staged-layout)) or started from it (`t`); they use that agent row.
+A Slack or mail row that a task was started from has no `J` and no `V`.
 
 - `V` shows or hides the Peek pane, under the detail pane (so the right column
   reads detail, peek, context, draft). It opens at once and reads the pane.
@@ -1567,6 +1573,9 @@ layout](#the-staged-layout)) or started from it (`t`); they use that agent row.
   item (and the context sections), not the peek.
 - A failed read is one line in the pane, and the next one comes at most 10 s
   later.
+- While the Peek pane is not visible (another view, or a screen such as the
+  help or the row menu is open) no peek runs and the text is dropped; it reads
+  again when you are back.
 - `J` jumps to the agent's pane: the command focuses it in the terminal and
   types nothing. There is no confirm dialog, no undo window, no mark and no
   audit-log row: nothing is written. The result is a toast. A second `J` while
@@ -2345,7 +2354,7 @@ At most 10 heartbeats. The files are only `stat`ed.
 Five verbs carry the day: `a` approve, `d` done, `s` later, `t` task and `o`
 open. `enter` opens a menu of everything else the selected row can do. The
 footer shows at most these hints (seven at most; the last two, `enter more` and
-`? help`, always stay, so a crowded footer drops `o open` or `t task` first):
+`? help`, always stay, so a crowded footer drops `J jump` first):
 
 | Hint | Shown when |
 | --- | --- |
@@ -2353,9 +2362,9 @@ footer shows at most these hints (seven at most; the last two, `enter more` and
 | `d done` | always (on a task row only when its source lists `close`) |
 | `s later` | always (on a task row only when its source lists `due`) |
 | `# tags` | on a task row whose source lists `tag` |
-| `J jump` | `pane:` is set and the row has a pane (see [Peek and jump](#peek-and-jump-v-j)) |
 | `t task` | `task_launcher:` is set and the row can start a task (not a digest, saved, review or agent row, an invite or an alert, and not a row whose task is still running) |
 | `o open` | the row has a link, or `slack_open:` gives it one, or the task started from it has finished and has a report link |
+| `J jump` | `pane:` is set and the row has a pane (see [Peek and jump](#peek-and-jump-v-j)) |
 | `enter more` | always (with `pane.enter: jump`, on an agent row with a pane: `enter jump` and `. menu`) |
 | `? help` | always |
 

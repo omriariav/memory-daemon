@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 from workspace_daemon.inbox import items as itm
-from workspace_daemon.inbox import models, pane, settings, sources
+from workspace_daemon.inbox import models, pane, rowmenu, settings, sources
 from workspace_daemon.inbox.actions import FakeActions, LocalActions
 from workspace_daemon.inbox.store import InboxStore
 
@@ -29,7 +29,7 @@ if HAVE_TEXTUAL:
     from workspace_daemon.inbox import app as app_mod
     from workspace_daemon.inbox import paneui
     from workspace_daemon.inbox.app import InboxApp
-    from workspace_daemon.inbox.screens import HelpScreen, RowMenu
+    from workspace_daemon.inbox.screens import HelpScreen, OpsScreen, RowMenu
 
 SIZE = (150, 46)
 DEFAULTS = {"poll_interval_s": 300.0, "theme": "dark", "bidi_mode": "logical"}
@@ -179,7 +179,9 @@ class RowTest(unittest.TestCase):
         self.assertFalse(pane.row_has_pane(None))
 
     def test_a_task_row_uses_the_agent_folded_into_it(self):
-        agent, task = agent_row(1), plain_row(2)
+        agent = agent_row(1)
+        task = plain_row(2, meta={"kind": "task", "task_type": "todo",
+                                  "date": "2030-01-01"})
 
         class Work:
             pass
@@ -194,6 +196,12 @@ class RowTest(unittest.TestCase):
         self.assertIs(pane.target_of(task, None), agent)
         task.task = (agent_row(4, pane_flag=False), object())
         self.assertIsNone(pane.target_of(task, None))
+        # a Slack or mail row a task was started from has no pane of its own
+        slack = plain_row(5)
+        slack.task = (agent, object())
+        self.assertIsNone(pane.target_of(slack, None))
+        work.agent = agent
+        self.assertIsNone(pane.target_of(slack, work))
 
 
 class PeekProtocolTest(unittest.TestCase):
@@ -276,7 +284,23 @@ class PeekProtocolTest(unittest.TestCase):
             self.assertNotIn("\n", text)
             self.assertNotIn("\x00", text)
             self.assertNotIn("‮", text)
-        self.assertEqual(out.lines[0], "red ab cd eevil")
+        # screen lines keep their spaces (the tab becomes four); title and
+        # message are collapsed to single spaces
+        self.assertEqual(out.lines[0], "red ab cd    eevil")
+        self.assertEqual(out.title, "red ab cd eevil")
+        self.assertEqual(out.message, "red ab cd eevil")
+
+    def test_screen_lines_keep_leading_and_inner_spaces(self):
+        out = self.parse({"v": 1, "ok": True, "lines": [
+            "    def f(x):", "        return  x   + 1  ", "a\tb",
+            "\x1b[1m  bold\x1b[0m   tail   "]})
+        self.assertEqual(out.lines, ["    def f(x):", "        return  x   + 1",
+                                     "a    b", "  bold   tail"])
+        long = self.parse({"v": 1, "ok": True,
+                           "lines": [" " * 150 + "x" * 150]}).lines[0]
+        self.assertLessEqual(len(long), pane.LINE_MAX)
+        self.assertEqual(pane.clean_screen_line("\x1b[31m  a  b \u202e\x00"),
+                         "  a  b")
 
     def test_title_and_message_have_caps(self):
         out = self.parse({"v": 1, "ok": False, "title": "T" * 500,
@@ -858,6 +882,63 @@ class PeekTest(FastTick, WorkerCleanup, unittest.IsolatedAsyncioTestCase):
             self.assertFalse(app.peek_open)
             gate.set()
 
+    async def test_no_peek_runs_while_the_pane_is_hidden(self):
+        acts = pane_actions()
+        app = make_app(self.rows(), acts)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, app)
+            await pilot.press("V")
+            await wait_for(pilot, lambda: len(called(acts, "peek")) >= 2)
+            # a screen on top (the help)
+            await pilot.press("question_mark")
+            self.assertTrue(await wait_for(
+                pilot, lambda: isinstance(app.screen, HelpScreen)))
+            await wait_for(pilot, lambda: app._pane_call is None
+                           and app._pane_state is None)
+            n = len(called(acts, "peek"))
+            # negative check: it must not happen
+            await pilot.pause(0.6)
+            self.assertEqual(len(called(acts, "peek")), n)
+            self.assertIsNone(app._pane_state)
+            await pilot.press("escape")
+            self.assertTrue(await wait_for(
+                pilot, lambda: len(called(acts, "peek")) > n))
+            # another view (Health: the right column is not shown)
+            await pilot.press("5")
+            self.assertTrue(await wait_for(pilot, lambda: app.view == "health"))
+            await wait_for(pilot, lambda: app._pane_call is None
+                           and app._pane_state is None)
+            n = len(called(acts, "peek"))
+            # negative check: it must not happen
+            await pilot.pause(0.6)
+            self.assertEqual(len(called(acts, "peek")), n)
+            self.assertIsNone(app._pane_state)
+            await pilot.press("6")
+            self.assertTrue(await wait_for(
+                pilot, lambda: len(called(acts, "peek")) > n
+                and "screen of ag:1" in peek_text(app), tries=200))
+
+    async def test_no_peek_starts_once_the_app_is_quitting(self):
+        acts = pane_actions()
+        app = make_app(self.rows(), acts)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, app)
+            await pilot.press("V")
+            await wait_for(pilot, lambda: "screen of ag:1" in peek_text(app))
+            await wait_for(pilot, lambda: app._pane_call is None)
+            n = len(called(acts, "peek"))
+            app._quitting = True
+            try:
+                app._pane_next = 0.0
+                app._pane_try_start()
+                app._pane_launch("peek", app.pane_target())
+                self.assertIsNone(app._pane_call)
+                # negative check: it must not happen
+                await pilot.pause(0.3)
+                self.assertEqual(len(called(acts, "peek")), n)
+            finally:
+                app._quitting = False
+
     async def test_losing_the_terminal_focus_drops_the_text_and_pauses(self):
         acts = pane_actions()
         app = make_app(self.rows(), acts)
@@ -1333,16 +1414,54 @@ class EnterTest(FastTick, WorkerCleanup, unittest.IsolatedAsyncioTestCase):
             await pilot.press("j")
             self.assertEqual(app.hints()[-2:], [("⏎", "more"), ("?", "help")])
 
-    async def test_a_crowded_footer_never_loses_help(self):
+    def staged_task_app(self, acts):
+        task = plain_dict(7, id="task:7", meta={"kind": "task",
+                                                "task_type": "todo",
+                                                "date": "2030-01-01"})
+        agent = agent_dict(7, source_key="task:7", live_state="working")
+        stages_on = dict(DEFAULTS, tasks={"layout": "stages",
+                                          "workstreams": [], "stall_min": 30})
+        return make_app([task, agent], acts, view="tasks",
+                        settings_=stages_on)
+
+    async def test_a_crowded_footer_never_loses_help_on_any_row(self):
         acts = pane_actions()
         app = make_app(self.rows(), acts)
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, app)
-            with mock.patch.object(app, "_acts_on", return_value=True):
-                for row in app.items:
-                    hints = app.hints()
-                    self.assertEqual(hints[-1], ("?", "help"), row.key)
-                    self.assertLessEqual(len(hints), 7)
+            with mock.patch.object(app, "_acts_on", return_value=True), \
+                    mock.patch.object(rowmenu, "task_ok", return_value=True), \
+                    mock.patch.object(rowmenu, "can_open", return_value=True):
+                for mode in ("menu", "jump"):
+                    acts.pane_enter = mode
+                    for row in app.items:      # every row, not the selected one
+                        hints = rowmenu.verb_hints(app, row)
+                        self.assertEqual(hints[-1], ("?", "help"), row.key)
+                        self.assertLessEqual(len(hints), 7, row.key)
+
+    async def test_j_never_pushes_a_verb_off_a_crowded_task_row(self):
+        acts = pane_actions()
+        app = self.staged_task_app(acts)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, app)
+            row = next(i for i in app.items if i.key == "task:7")
+            self.assertTrue(app.pane_ok(row))
+            with mock.patch.object(app, "_acts_on", return_value=True), \
+                    mock.patch.object(rowmenu, "task_ok", return_value=True), \
+                    mock.patch.object(rowmenu, "can_open", return_value=True):
+                hints = rowmenu.verb_hints(app, row)
+            # d s # t o fill the head: `J` is the one that goes, `o` stays
+            self.assertEqual(hints, [
+                ("d", "done"), ("s", "later"), ("#", "tags"), ("t", "task"),
+                ("o", "open"), ("⏎", "more"), ("?", "help")])
+            self.assertIn("J", {e.key for e in app.row_menu_entries(row)})
+            # with room, `J` shows, after the verbs
+            with mock.patch.object(app, "_acts_on", return_value=False), \
+                    mock.patch.object(rowmenu, "task_ok", return_value=False), \
+                    mock.patch.object(rowmenu, "can_open", return_value=True):
+                hints = rowmenu.verb_hints(app, row)
+            self.assertEqual(hints[-3:], [("J", "jump"), ("⏎", "more"),
+                                          ("?", "help")])
 
     async def test_help_names_the_new_keys(self):
         acts = pane_actions()
@@ -1407,8 +1526,10 @@ class PeekNeverReachesAModelTest(FastTick, WorkerCleanup,
 
     def setUp(self):
         super().setUp()
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory()      # the inbox's base dir
         self.addCleanup(self.tmp.cleanup)
+        self.stub_dir = tempfile.TemporaryDirectory()  # the stub holds the text
+        self.addCleanup(self.stub_dir.cleanup)
         self.model_calls = []
 
     def complete(self, prompt, **kw):
@@ -1422,7 +1543,7 @@ class PeekNeverReachesAModelTest(FastTick, WorkerCleanup,
                  "is_error": False}]
 
     def backend(self):
-        script = Path(self.tmp.name) / "pane.py"
+        script = Path(self.stub_dir.name) / "pane.py"
         script.write_text(textwrap.dedent(f"""
             import json, sys
             json.load(sys.stdin)
@@ -1455,14 +1576,28 @@ class PeekNeverReachesAModelTest(FastTick, WorkerCleanup,
             meta={"kind": "agent", "bucket": "needs_you", "pane": True,
                   "display": "Helper-1"})
 
-    async def test_peek_text_is_in_no_model_prompt(self):
+    async def alive(self, pilot, app):
+        """The peek holds the screen text right now."""
+        return await wait_for(
+            pilot, lambda: app._pane_state is not None
+            and SCREEN_MARK in peek_text(app), tries=200)
+
+    def on_disk(self):
+        """Every file under the inbox's base dir, as text."""
+        out = {}
+        for root, _dirs, files in os.walk(self.tmp.name):
+            for name in files:
+                path = os.path.join(root, name)
+                with open(path, "rb") as fh:
+                    out[path] = fh.read().decode("utf-8", "replace")
+        return out
+
+    async def test_peek_text_is_in_no_model_prompt_and_on_no_disk(self):
         app = make_app([self.row()], self.backend())
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, app)
             await pilot.press("V")
-            self.assertTrue(await wait_for(
-                pilot, lambda: SCREEN_MARK in peek_text(app), tries=200))
-            self.assertIsNotNone(app._pane_state)
+            self.assertTrue(await self.alive(pilot, app))
             # i: the summary, with the context sections
             await pilot.press("i")
             await wait_for(pilot, lambda: any(
@@ -1470,6 +1605,7 @@ class PeekNeverReachesAModelTest(FastTick, WorkerCleanup,
             n = len(self.model_calls)
             self.assertGreaterEqual(n, 1)
             # D: a draft for me is refused on a row that has a draft; clear it
+            self.assertTrue(await self.alive(pilot, app))
             app.current.draft = None
             await pilot.press("D")
             await wait_for(pilot, lambda: len(self.model_calls) > n,
@@ -1477,6 +1613,7 @@ class PeekNeverReachesAModelTest(FastTick, WorkerCleanup,
             n = len(self.model_calls)
             self.assertGreater(n, 1, "D made no model call")
             # P: polish the draft
+            self.assertTrue(await self.alive(pilot, app))
             app.current.draft = "can u send the report"
             await pilot.press("P")
             await wait_for(pilot, lambda: len(self.model_calls) > n,
@@ -1485,18 +1622,39 @@ class PeekNeverReachesAModelTest(FastTick, WorkerCleanup,
             await pilot.press("escape")
             await pilot.pause(0.2)
             # d: the outcome prompt asks the model for a pre-fill
+            self.assertTrue(await self.alive(pilot, app))
             before = len(self.model_calls)
             await pilot.press("d")
             await wait_for(pilot, lambda: len(self.model_calls) > before,
                            tries=200)
             self.assertGreater(len(self.model_calls), before,
                                "the outcome pre-fill made no call")
-            # the peek text was alive the whole time
+            await pilot.press("escape")
+            await pilot.pause(0.2)
             self.assertTrue(app.peek_open)
             for call in self.model_calls:
                 blob = repr(call)
                 self.assertNotIn(SCREEN_MARK, blob)
                 self.assertNotIn(HOSTILE, blob)
+            # the audit log screen (L) and the toasts
+            self.assertTrue(await self.alive(pilot, app))
+            await pilot.press("L")       # the ops log (acts are on)
+            self.assertTrue(await wait_for(
+                pilot, lambda: isinstance(app.screen, OpsScreen)))
+            table = app.screen.query_one("#ops-table")
+            shown = " ".join(repr(table.get_row_at(i))
+                             for i in range(table.row_count))
+            self.assertNotIn(SCREEN_MARK, shown)
+            self.assertNotIn(HOSTILE, shown)
+            self.assertNotIn(SCREEN_MARK, repr(app.audit))
+            self.assertNotIn(SCREEN_MARK, " ".join(toasts(app)))
+            await pilot.press("escape")
+            # nothing the inbox wrote under its base dir holds the screen text
+            files = self.on_disk()
+            self.assertTrue(files, "the inbox wrote no file: the check is empty")
+            for path, text in files.items():
+                self.assertNotIn(SCREEN_MARK, text, path)
+                self.assertNotIn(HOSTILE, text, path)
 
     async def test_peek_text_is_in_no_item_cache_or_context_state(self):
         app = make_app([self.row()], self.backend())

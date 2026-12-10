@@ -56,8 +56,10 @@ inbox behaves exactly as before.
   while it is open and the row stays selected. One helper call runs at a time; a
   new selection, closing the pane, the terminal losing focus and quitting stop
   the call (`SIGTERM` to its process group, `SIGKILL` 5 s later). Lines are
-  cleaned (ANSI, control characters, bidi) and capped (200 characters a line,
-  the last 40 lines, 256 KB raw). The text stays in memory for the selected row
+  cleaned (ANSI, control characters, bidi; indentation and inner spaces are
+  kept) and capped (200 characters a line, the last 40 lines, 256 KB raw). No
+  peek runs while the pane is hidden (another view, or a screen on top) or
+  once the inbox is quitting. The text stays in memory for the selected row
   and is never given to a model: `i`, `I`, `D`, `P` and the outcome pre-fill do
   not see it.
 - **`J` jump** to the agent's pane, on every row that has one. It only focuses:
@@ -87,7 +89,7 @@ inbox behaves exactly as before.
   is refused (give it another letter). The free ones are `B F H K N O Q U W Z`
   and `h l p z`.
 - The footer's last two hints, `enter more` and `? help`, always stay: a row
-  with more hints than fit drops `o open` or `t task`.
+  with more hints than fit drops `J jump` first.
 
 ## [0.13.7] - 2026-11-30
 

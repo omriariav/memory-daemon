@@ -233,8 +233,8 @@ def _closable(app, it):
 
 def verb_hints(app, it):
     """The footer of a selected row: at most FOOTER_MAX hints, in this order:
-    a <label>, d done, s later, # tags, J jump, t task, o open, enter more, ?
-    help (a crowded footer drops the later ones before them, never the last two). A
+    a <label>, d done, s later, # tags, t task, o open, J jump, enter more, ?
+    help (a crowded footer drops the later ones, `J` first, never the last two). A
     task shows `d`, `s` and `#` only when its source lists the act (the keys
     only say so otherwise; `#` is a task's only); `t` shows with a configured
     task launcher on a row that can start one."""
@@ -249,19 +249,21 @@ def verb_hints(app, it):
         hints.append(("s", "later"))
     if tasksmod.is_task(it) and app._acts_on(it, "tag"):
         hints.append(("#", "tags"))
-    # `J` jumps to the agent's pane. With `pane.enter: jump` Enter does it on
-    # an agent row, so the footer says so and `.` is the menu.
+    if task_ok(app, it):
+        hints.append(("t", "task"))
+    if can_open(app, it):
+        hints.append(("o", "open"))
+    # `J` jumps to the agent's pane. It comes after the five verbs, so a
+    # crowded footer drops it first (it is the first entry of the row menu).
+    # With `pane.enter: jump` Enter does it on an agent row, so the footer says
+    # so and `.` is the menu.
     tail = [("⏎", "more"), ("?", "help")]
     if app.pane_ok(it):
         if app.pane_enter_jumps(it):
             tail = [("⏎", "jump"), (".", "menu"), ("?", "help")]
         else:
             hints.append(("J", "jump"))
-    if task_ok(app, it):
-        hints.append(("t", "task"))
-    if can_open(app, it):
-        hints.append(("o", "open"))
-    # the closing hints always stay; a crowded footer drops `o` and `t` first
+    # the closing hints always stay; a crowded footer drops `J` first
     return hints[:FOOTER_MAX - len(tail)] + tail
 
 
