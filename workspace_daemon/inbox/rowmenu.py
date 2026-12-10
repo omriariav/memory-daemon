@@ -179,6 +179,8 @@ def task_refusal(app, it):
         return "A task starts from a single row, not from this one"
     if views.is_agent(it):
         return "This row is a task already"
+    if tasksmod.is_closed(it):
+        return "Closed today: nothing to start from this row"
     meta = it.meta if isinstance(it.meta, dict) else {}
     if it.source == "alert" or meta.get("kind") == "invite":
         return "A task cannot start from an alert or an invite"

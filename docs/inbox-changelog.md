@@ -33,7 +33,6 @@ inbox behaves exactly as before.
   the tags that come first.
 - **Two tab numbers** in the staged layout: `3 Tasks 3 · 2 due`, the rows in
   `NEEDS ME` and the overdue or due-today tasks.
-
 - **Optional task `meta` keys**: `waiting_on` (who or what the task waits on),
   `closed_on` (`YYYY-MM-DD`) and `closed_at` (epoch seconds) for a task closed
   today, `outcome` (the closing note), `priority` (0 to 4, 0 is the highest)
@@ -43,12 +42,20 @@ inbox behaves exactly as before.
 - **Optional agent `meta` keys**: `display` (the name to show), `live_state`
   (`working`, `blocked`, `done`, `error` or `idle`), `blocked_kind`
   (`permission`, `question` or `auth`), `step`, `state_at` (epoch seconds),
-  `output`, `pane` and `returnable`. Same rule: absent when missing or wrong.
+  `output`, `pane`, `returnable` and `stalled`. Same rule: absent when missing or wrong.
 - **`stages.py`**: the pure rules of the staged view (the stage of a row, the
   join of an agent row to its task row, the sort keys, workstream counts).
 
 ### Changed
 
+- An agent that reports `live_state: done` without its card being completed
+  is treated like an idle one in the staged layout (`DELEGATED`, `idle 12m`,
+  the stall warning). The warning also shows when the source sends
+  `meta.stalled: true`.
+- `meta.display`, when a card sends it, is the name in the task badge, the
+  refusal and toast texts and the row menu.
+- A `meta.bucket` that is not a string no longer raises when a card is read.
+- `t` is refused on a row closed today.
 - A task row that says it is closed (`closed_on` or `closed_at`) never counts
   as overdue or due today, has no section in the date layout, and is
   read-only: `d`, `D`, `s`, `x` and `#` refuse it and the footer and the row

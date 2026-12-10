@@ -597,6 +597,38 @@ class StallTest(unittest.TestCase):
         self.assertTrue(work_of(build(t, old), "task:1").warn)
         self.assertFalse(work_of(build(t, old, stall_min=60), "task:1").warn)
 
+    def test_done_without_a_completed_card_is_idle_like(self):
+        t = task(1)
+        a = agent(1, "task:1", live_state="done", state_at=NOW - 45 * 60)
+        w = work_of(build(t, a), "task:1")
+        self.assertEqual(w.stage, stages.DELEGATED)
+        self.assertIn("idle 45m", w.chip)
+        self.assertTrue(w.warn)
+        young = agent(1, "task:1", live_state="done", state_at=NOW - 60)
+        self.assertFalse(work_of(build(t, young), "task:1").warn)
+        lone = work_of(build(agent(2, live_state="done",
+                                   state_at=NOW - 45 * 60)), "ag:2")
+        self.assertEqual((lone.stage, lone.cell, lone.warn),
+                         (stages.DELEGATED, "idle 45m", True))
+
+    def test_done_with_a_completed_card_stays_a_sign_off(self):
+        a = agent(1, "task:1", live_state="done", state="completed",
+                  state_at=NOW - 99999)
+        w = work_of(build(task(1), a), "task:1")
+        self.assertEqual((w.stage, w.cell, w.warn),
+                         (stages.NEEDS, "sign off", False))
+
+    def test_the_source_stalled_flag_warns(self):
+        t = task(1)
+        a = agent(1, "task:1", live_state="working", stalled=True)
+        self.assertTrue(work_of(build(t, a), "task:1").warn)
+        self.assertTrue(work_of(build(agent(2, stalled=True)), "ag:2").warn)
+        for kw in ({"stalled": "yes"}, {"stalled": 1}, {"stalled": False}):
+            self.assertFalse(work_of(build(t, agent(1, "task:1", **kw)),
+                                     "task:1").warn, kw)
+        done = agent(1, "task:1", state="completed", stalled=True)
+        self.assertFalse(work_of(build(t, done), "task:1").warn)
+
     def test_only_an_unfinished_idle_agent_stalls(self):
         t = task(1)
         for kw in ({"live_state": "working", "state_at": NOW - 99999},
@@ -839,6 +871,29 @@ class DefensiveBuildTest(unittest.TestCase):
         rows = [task(n, due=day(n % 3)) for n in range(8)]
         first = keys(build(*rows))
         self.assertEqual(first, keys(build(*reversed(rows))))
+
+
+class CardReadTest(unittest.TestCase):
+    """launcher.card_of reads every agent row on every refresh."""
+
+    def test_a_bad_bucket_does_not_raise(self):
+        for bad in ([], ["x"], {"a": 1}, 5, None, True):
+            a = agent(1, "task:1", bucket=bad)
+            card = launcher.card_of(a)
+            self.assertEqual(card.key, "task:1", bad)
+        self.assertEqual(launcher.index_cards(
+            [agent(1, "task:1", bucket=["x"])])["task:1"][1].state, "")
+
+    def test_display_wins_over_name_in_the_badge(self):
+        a = agent(1, "task:1", display="Analyst-3", name="a3", role="r",
+                  state="in_progress")
+        card = launcher.card_of(a)
+        self.assertEqual(card.name, "Analyst-3")
+        self.assertEqual(launcher.badge_text(card),
+                         "▶ Analyst-3 · r · in progress")
+        for bad in (None, 5, "", "  ", ["x"]):
+            self.assertEqual(launcher.card_of(
+                agent(1, "task:1", display=bad, name="a3")).name, "a3")
 
 
 class SettingsTest(unittest.TestCase):

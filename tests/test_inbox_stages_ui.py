@@ -444,7 +444,7 @@ class ClosedRowTest(Base):
         async with self.session(app) as pilot:
             await settle(pilot, app)
             await go(pilot, app, "task:6")
-            for key in ("d", "x", "s", "number_sign"):
+            for key in ("d", "D", "x", "s", "number_sign"):
                 await pilot.press(key)
                 await pilot.pause()
                 self.assertNotIsInstance(app.screen, ChoicePicker)
@@ -454,6 +454,8 @@ class ClosedRowTest(Base):
             shown = [k for k, _ in app.hints()]
             for gone in ("d", "s", "#"):
                 self.assertNotIn(gone, shown)
+            from workspace_daemon.inbox import rowmenu
+            self.assertIn("Closed today", rowmenu.task_refusal(app, app.current))
 
     async def test_an_open_row_keeps_its_keys(self):
         app = self.app()
@@ -463,6 +465,47 @@ class ClosedRowTest(Base):
             shown = [k for k, _ in app.hints()]
             self.assertIn("d", shown)
             self.assertIn("s", shown)
+
+
+class BadBucketTest(Base):
+    """A card whose `meta.bucket` is a list read on every refresh."""
+
+    async def check(self, settings_):
+        self.src.set_items(rows() + [agent_item(9, source_key="task:1",
+                                                bucket=["x"], state={"a": 1})])
+        app = self.app(settings_=settings_)
+        async with self.session(app) as pilot:
+            await settle(pilot, app)
+            self.assertTrue(app.polled_once)
+            self.assertIn("task:1", keys_of(app))
+
+    async def test_staged_layout(self):
+        await self.check(STAGES_ON)
+
+    async def test_date_layout(self):
+        await self.check(DEFAULTS)
+
+
+class DisplayNameTest(Base):
+    async def test_the_date_layout_badge_uses_display(self):
+        app = self.app(settings_=DEFAULTS)
+        async with self.session(app) as pilot:
+            await settle(pilot, app)
+            self.assertIn("▶ Researcher-1", row_text(app, "task:3"))
+            self.assertNotIn("helper-3", row_text(app, "task:3"))
+
+
+class RenderedPaneTest(Base):
+    async def test_the_pane_shows_the_agent_parts(self):
+        app = self.app()
+        async with self.session(app) as pilot:
+            await settle(pilot, app)
+            await go(pilot, app, "task:4")
+            assert await wait_for(pilot, lambda: "Analyst-3" in str(
+                app.query_one("#thread-body").render()))
+            shown = str(app.query_one("#thread-body").render())
+            self.assertIn("NEEDS ME · sign off", shown)
+            self.assertIn("3 findings", shown)
 
 
 class MidnightTest(Base):

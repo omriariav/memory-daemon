@@ -413,7 +413,7 @@ class InboxApp(App):
         work_week = settings.get("work_week") or {}
         self.week_start = work_week.get("start")
         self.work_days = work_week.get("days", 5)    # work days from week_start
-        # The Tasks view's layout (0.14.0): `dates` (the sections by due
+        # The Tasks view's layout: `dates` (the sections by due
         # date) or `stages` (whose move it is; see stages.py).
         tasks_cfg = settings.get("tasks") or {}
         self.layout = tasks_cfg.get("layout", "dates")
@@ -1469,7 +1469,10 @@ class InboxApp(App):
             try:
                 save(tag)
             except (OSError, ValueError):
-                pass       # the filter still works; it is not remembered
+                # the filter still works; the state file keeps only tags of
+                # lower-case letters, digits and `-`
+                self.notify("Filter not remembered for the next session",
+                            timeout=3, markup=False)
         self.notify("Workstream: " + (f"#{tag}" if tag else "all"),
                     timeout=2, markup=False)
         self.redraw(keep=None)

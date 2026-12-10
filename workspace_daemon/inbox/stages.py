@@ -100,6 +100,7 @@ class AgentFacts:
     blocked_kind: str
     step: str
     state_at: Optional[float]
+    stalled: bool           # the source says it has had no update for a while
     since: float
     output: str
     pane: bool
@@ -136,7 +137,7 @@ def agent_facts(item):
         model=_line(meta, "model", LABEL_MAX),
         effort=_line(meta, "effort", LABEL_MAX), live=live, blocked_kind=kind,
         step=_line(meta, "step", STEP_MAX),
-        state_at=state_at,
+        state_at=state_at, stalled=_flag(meta, "stalled"),
         since=state_at if state_at is not None else float(item.ts),
         output=_line(meta, "output", OUTPUT_MAX),
         pane=_flag(meta, "pane"), returnable=_flag(meta, "returnable"),
@@ -185,10 +186,20 @@ def agent_need(facts, item):
     return (STOPPED, "needs you") if asks else None
 
 
+def resting(facts):
+    """An unfinished agent that is idle, or reports `done` without its card
+    being completed (its turn ended; nobody signed anything off)."""
+    return facts.live in ("idle", "done") and not facts.completed
+
+
 def is_stalled(facts, now, stall_min=STALL_MIN_DEFAULT):
-    """An idle, unfinished agent whose state is older than `stall_min`."""
-    return (facts.live == "idle" and not facts.completed
-            and facts.state_at is not None
+    """An open, unfinished agent the source flags as stalled (`meta.stalled`),
+    or a resting one whose state is older than `stall_min`."""
+    if facts.completed or facts.closed:
+        return False
+    if facts.stalled:
+        return True
+    return (resting(facts) and facts.state_at is not None
             and now - facts.state_at >= stall_min * 60)
 
 
@@ -204,7 +215,7 @@ def source_key_of(item):
 def chip_text(facts, now):
     """The agent chip: `▶ name · role · live state · "step or output"`."""
     state = facts.live or facts.state
-    if facts.live == "idle" and facts.state_at is not None:
+    if resting(facts) and facts.state_at is not None:
         state = f"idle {fmt_age(now - facts.state_at)}"
     quote = facts.output if (facts.completed and facts.output) \
         else (facts.step or facts.output)
@@ -335,7 +346,7 @@ def _lone_work(agent, facts, today, now, stall_min):
         return Work(stage=NEEDS, cell=cell, tone=tone, key=key, need=kind,
                     **base)
     cell = facts.live or facts.state or "working"
-    if facts.live == "idle" and facts.state_at is not None:
+    if resting(facts) and facts.state_at is not None:
         cell = f"idle {fmt_age(now - facts.state_at)}"
     return Work(stage=DELEGATED, cell=cell, tone="muted",
                 key=(1 if not stalled else 0, facts.since, -float(agent.ts),

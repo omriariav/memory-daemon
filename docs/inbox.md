@@ -1859,7 +1859,7 @@ to 40 characters), `live_state` (`working`, `blocked`, `done`, `error` or
 `idle`), `blocked_kind` (`permission`, `question` or `auth`), `step` (the
 current step, one line, up to 120 characters), `state_at` (epoch seconds, when
 `live_state` last changed), `output` (the final summary, one line, up to 300
-characters), `pane` (a pane exists) and `returnable` (the source would take a
+characters), `stalled` (true: no update for a while), `pane` (a pane exists) and `returnable` (the source would take a
 comment back now).
 
 An agent row that waits for you (section `urgent` or `needs_reply`) is in the
@@ -2001,7 +2001,7 @@ order (empty ones are hidden):
 | --- | --- |
 | `NEEDS ME` | an agent that is blocked or in error (`blocked: permission`, `blocked: question`, `blocked: auth`, `error`; the oldest first), an agent that finished (`meta.state` `completed` or `done`) and waits for a sign-off (`sign off`), a note an agent queued for your approval (`approve note`), and every decision (`decide`). Decisions due today or overdue come before sign-offs, the other decisions after them (by due date, then age) |
 | `MINE` | the other todos: overdue (oldest due first), due today, then by `meta.priority` (0 first), due date (none last) and creation date |
-| `DELEGATED` | a todo or an agent that is still running. An idle, unfinished agent stays here; it shows `idle 12m` and turns to the warning colour after `tasks.stall_min`. Stalled ones first, then the longest running |
+| `DELEGATED` | a todo or an agent that is still running. An idle, unfinished agent (or one whose `live_state` is `done` while its card is not completed) stays here; it shows `idle 12m` and turns to the warning colour after `tasks.stall_min`, or at once when the row sends `meta.stalled: true`. Stalled ones first, then the longest running |
 | `WAITING ON OTHERS` | a todo with `meta.waiting_on`, or a `waiting` or `waiting-<slug>` tag: `waiting 6d` (the age of the task); the oldest first |
 | `DONE TODAY` | a task row closed today (`meta.closed_on`; `closed 09:12` from `meta.closed_at`) and an agent row closed today (a closed agent row is one with `meta.bucket: done`; the day is `meta.closed_at` when sent, else the row's own time); newest first |
 
@@ -2048,6 +2048,8 @@ choice filters the view and shows as `[#tag]` in its title; `esc` or `f` then
 `All` clears it. It is saved in the state file (`prefs`). A joined agent
 follows its task's tags; an agent row with no task has none and shows only
 under `All`. The first tab number does not follow the filter.
+
+A row closed today may carry no tags, so a workstream filter hides it.
 
 **The tab.** `3 Tasks 3 · 2 due`: the rows in `NEEDS ME`, then the open todos
 and decisions that are overdue or due today (the number the date layout

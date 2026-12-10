@@ -15,7 +15,7 @@ that holds the title) whose `meta` says what it is:
     last_activity  str | null       (0.12.3, read by "Remind me": one line)
     updated     "YYYY-MM-DD" | epoch seconds | null   (same, when no line)
 
-Optional keys the staged layout of the Tasks view reads (0.14.0; see
+Optional keys the staged layout of the Tasks view reads (see
 stages.py). Each one is read defensively: missing or the wrong type means
 "absent", never an error.
 
