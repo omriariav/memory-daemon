@@ -896,13 +896,20 @@ class SessionTest(BridgeTestCase):
 
     def test_gateway_meta_keys_are_ignored_when_matching(self):
         planned = {"limit": 20, "channel": "C0EXAMPLEA"}
-        self.assertTrue(slack_mcp.same_args(
-            planned, dict(planned, intent="why", llm_model="m")))
-        self.assertFalse(slack_mcp.same_args(planned, dict(planned, intent=5)))
+        hosted = "mcp__claude_ai_Example__read_channel"
+        same = lambda given, plan=planned, tool=hosted: (  # noqa: E731
+            slack_mcp.same_args(plan, given, tool=tool))
+        self.assertTrue(same(dict(planned, intent="why", llm_model="m")))
+        self.assertFalse(same(dict(planned, intent=5)))
+        self.assertFalse(same(dict(planned, intent="x" * 301)))
+        self.assertFalse(same(
+            dict(planned, intent="why"),
+            plan=dict(planned, channel="C0EXAMPLEB")))
+        # not a hosted tool, or no tool name: an unpinned intent is extra
+        self.assertFalse(same(dict(planned, intent="why"),
+                              tool="mcp__local__read_channel"))
         self.assertFalse(slack_mcp.same_args(
-            planned, dict(planned, intent="x" * 301)))
-        self.assertFalse(slack_mcp.same_args(
-            dict(planned, channel="C0EXAMPLEB"), dict(planned, intent="why")))
+            planned, dict(planned, intent="why")))
 
     def test_bridge_failure_propagates(self):
         def boom(*args, **kwargs):

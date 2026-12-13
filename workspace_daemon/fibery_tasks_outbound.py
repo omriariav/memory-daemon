@@ -297,7 +297,7 @@ def write(cfg, base_dir, inserts):
         ) from None
     row = next(
         (r for r in results if r["name"] == tool and not r.get("is_error")
-         and claude_bridge.matches_pins(r.get("input"), pinned)),
+         and claude_bridge.matches_pins(r.get("input"), pinned, tool=tool)),
         None,
     )
     if row is None:
