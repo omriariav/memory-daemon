@@ -73,6 +73,15 @@ FAILED = "failed"
 # non-zero exit, a bad reply): the source may have acted. Its message is only
 # the fixed class of the failure, never free text.
 UNKNOWN = "unknown"
+# A parsed reply that says `"ok": false, "outcome": "unknown"` is also UNKNOWN
+# for a `NEVER_RETRIED` act: the source tried and cannot say whether the
+# comment reached the agent. Its own message is shown only when it is exactly
+# one of these (fixed words, no free text, so nothing of the comment can be in
+# them); any other message is replaced by `UNKNOWN_CLASS`.
+UNKNOWN_SAFE_MESSAGES = ("pasted, NOT sent: check the pane",
+                         "enter unsure: check the pane",
+                         "may have sent: check the pane")
+UNKNOWN_CLASS = "the source is not sure it was sent"
 LEAK_WINDOW = 8
 WITHHELD = "reason withheld: it quotes the comment"
 
@@ -127,6 +136,18 @@ def log_args(action, args):
         note = args.get("note")
         return {"note_chars": len(note) if isinstance(note, str) else 0}
     return args
+
+
+def unknown_outcome(resp):
+    """True for a parsed act reply that is `ok` false with `outcome` exactly
+    `"unknown"`. Any other outcome value (the parser drops it) or none is not."""
+    return resp.get("ok") is False and resp.get("outcome") == "unknown"
+
+
+def unknown_message(message):
+    """What to keep and show for an unknown outcome: the source's message when
+    it is exactly one of UNKNOWN_SAFE_MESSAGES, else the fixed class."""
+    return message if message in UNKNOWN_SAFE_MESSAGES else UNKNOWN_CLASS
 
 
 def _note_of(args):

@@ -359,6 +359,137 @@ class ActLayerTest(ActLayerBase):
         self.assertEqual(self.src.requests(), [])
 
 
+class UnknownOutcomeTest(ActLayerBase):
+    """A parsed `ok` false reply with `"outcome": "unknown"` is the same result
+    as a timeout (UNKNOWN); every other reply is as before (a refusal)."""
+
+    def source_of(self, code, name="u.py"):
+        script = FakeScript(self.tmp.name, name, code)
+        cfg = {"agents": {"argv": script.argv, "timeout_s": 15.0,
+                          "acts": ["return", "relay"]}}
+        return LocalActions(self.store, base_dir=self.base, acts=cfg)
+
+    def reply(self, message="x", note=COMMENT, **fields):
+        """Send a return to a source that answers `{"ok": false, ...}` with
+        `message` plus `fields`."""
+        doc = dict({"ok": False, "shadow": False, "conflict": False,
+                    "message": message}, **fields)
+        a = self.source_of("print(%r)\n" % json.dumps(doc))
+        return a, self.send(a, note=note)
+
+    # the fake source script sits in `self.base` too and holds the reply it
+    # prints, so the leak checks read only the state directory
+
+    def assertNothingKept(self, a):
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(a.pending_count(), 0)
+        self.assertEqual(a.retry_pending(now=time.time() + 10 ** 6).results,
+                         [])
+
+    def test_the_old_reply_shape_is_still_a_refusal(self):
+        a, out = self.reply(message="agent is working")
+        self.assertEqual((out.status, out.message),
+                         (acts.FAILED, "agent is working"))
+        self.assertNothingKept(a)
+        (row,) = a.ops_rows()
+        self.assertEqual(row["result"], "failed")
+
+    def test_outcome_unknown_is_the_unknown_result_and_nothing_is_kept(self):
+        a, out = self.reply(message="may have sent: check the pane",
+                            outcome="unknown")
+        self.assertEqual(out.status, acts.UNKNOWN)
+        self.assertNothingKept(a)
+        (row,) = a.ops_rows()
+        self.assertEqual((row["result"], row["args"]),
+                         ("unknown", {"note_chars": len(COMMENT)}))
+        self.assertNotIn("marmalade", everything_under(self.base / "state"))
+
+    def test_each_safe_message_is_shown_as_it_is(self):
+        self.assertEqual(len(acts.UNKNOWN_SAFE_MESSAGES), 3)
+        self.assertEqual(set(acts.UNKNOWN_SAFE_MESSAGES), {
+            "pasted, NOT sent: check the pane",
+            "enter unsure: check the pane",
+            "may have sent: check the pane"})
+        for n, msg in enumerate(acts.UNKNOWN_SAFE_MESSAGES):
+            a, out = self.reply(message=msg, outcome="unknown")
+            self.assertEqual((out.status, out.message),
+                             (acts.UNKNOWN, msg), msg)
+            self.assertEqual(a.ops_rows()[0]["message"], msg)
+            self.assertNothingKept(a)
+
+    def test_a_safe_message_that_is_also_the_comment_is_still_shown(self):
+        msg = "may have sent: check the pane"
+        _a, out = self.reply(message=msg, outcome="unknown", note=msg)
+        self.assertEqual((out.status, out.message), (acts.UNKNOWN, msg))
+
+    def test_any_other_message_is_replaced_by_the_fixed_class(self):
+        for msg in ("pasted, not sent: check the pane",      # case differs
+                    "may have sent: check the pane.",        # extra text
+                    "may have sent: check the pane " + COMMENT,
+                    "enter unsure", "", "agent is working",
+                    "cannot paste: " + COMMENT,
+                    "\u05e9\u05dc\u05d5\u05dd"):
+            a, out = self.reply(message=msg, outcome="unknown")
+            self.assertEqual((out.status, out.message),
+                             (acts.UNKNOWN, acts.UNKNOWN_CLASS), repr(msg))
+            row = a.ops_rows()[0]          # newest first
+            self.assertEqual(row["message"], acts.UNKNOWN_CLASS)
+            self.assertNotIn("marmalade", json.dumps(row))
+            self.assertNotIn("marmalade", everything_under(self.base / "state"))
+            self.assertNothingKept(a)
+
+    def test_an_unknown_outcome_value_is_a_refusal_as_before(self):
+        for value in ("Unknown", "UNKNOWN", " unknown", "unsure", "failed",
+                      "", None, True, 1, ["unknown"], {"v": "unknown"}):
+            a, out = self.reply(message="agent is working",
+                                outcome=value)
+            self.assertEqual((out.status, out.message),
+                             (acts.FAILED, "agent is working"), repr(value))
+            self.assertNothingKept(a)
+        # the comment scrub still applies to such a refusal
+        _a, out = self.reply(message="cannot paste: " + COMMENT,
+                             outcome="maybe")
+        self.assertEqual(out.status, acts.FAILED)
+        self.assertNotIn("marmalade", out.message)
+
+    def test_outcome_unknown_on_an_ok_reply_is_still_ok(self):
+        a, out = self.reply(message="done", ok=True, outcome="unknown")
+        self.assertEqual((out.status, out.message), (acts.OK, "done"))
+
+    def test_outcome_unknown_wins_over_a_conflict(self):
+        # a contradictory reply: the safe side of a double send is "check"
+        _a, out = self.reply(message="may have sent: check the pane",
+                             outcome="unknown", conflict=True)
+        self.assertEqual(out.status, acts.UNKNOWN)
+
+    def test_a_conflict_without_the_outcome_is_still_a_conflict(self):
+        _a, out = self.reply(message="newer", conflict=True)
+        self.assertEqual(out.status, acts.CONFLICT)
+
+    def test_other_acts_ignore_the_outcome_and_keep_their_retry(self):
+        a = self.source_of(
+            "print(json.dumps({'ok': False, 'shadow': False, "
+            "'conflict': False, 'message': 'try later', "
+            "'outcome': 'unknown'}))\n")
+        out = a.send_act(agent_row(1), "relay", {"note": "x"})
+        self.assertEqual((out.status, out.message),
+                         (acts.PENDING, "try later"))
+        self.assertEqual(len(self.pending()), 1)
+
+    def test_the_fixed_texts_hold_no_comment_text_to_scrub(self):
+        self.assertFalse(acts.leaks(acts.UNKNOWN_CLASS, {"note": COMMENT}))
+        for msg in acts.UNKNOWN_SAFE_MESSAGES:
+            self.assertEqual(acts.unknown_message(msg), msg)
+        self.assertEqual(acts.unknown_message("x"), acts.UNKNOWN_CLASS)
+        self.assertTrue(acts.unknown_outcome({"ok": False,
+                                              "outcome": "unknown"}))
+        self.assertFalse(acts.unknown_outcome({"ok": True,
+                                               "outcome": "unknown"}))
+        self.assertFalse(acts.unknown_outcome({"ok": False}))
+        self.assertFalse(acts.unknown_outcome({"ok": False,
+                                               "outcome": "other"}))
+
+
 # ---------------------------------------------------------------- pilot layer
 
 if HAVE_TEXTUAL:
@@ -749,6 +880,73 @@ class SendTest(PilotBase):
             self.assertEqual(len(self.asrc.requests()), 1 if mode == "exit"
                              else 2)       # never sent again (badjson adds 1)
             self.asrc.configure("ok")
+
+    def unknown_reply(self, message, outcome="unknown"):
+        (self.asrc.root / "config.json").write_text(json.dumps(
+            {"mode": "unknown", "message": message, "outcome": outcome}))
+
+    async def test_outcome_unknown_says_it_may_have_reached_the_agent(self):
+        for msg in acts.UNKNOWN_SAFE_MESSAGES:
+            self.unknown_reply(msg)
+            app = self.app()
+            async with self.session(app) as pilot:
+                await settle(pilot, app)
+                await go(pilot, app, "ag:2")
+                await self.ask(pilot, app)
+                self.assertTrue(await wait_for(pilot, lambda: any(
+                    "no answer" in t for t in toasts(app))), msg)
+                text = " ".join(toasts(app))
+                self.assertIn(f"return: no answer ({msg}); it may have "
+                              "reached the agent, check the pane", text)
+                self.assertNotIn("not returned", text)
+                await wait_for(pilot, lambda: any(
+                    r["status"] == "unknown" for r in app.audit))
+                self.assertTrue(any(r["status"] == "unknown"
+                                    for r in app.audit), msg)
+                await pilot.pause(0.3)
+                self.assertFalse(any("not synced" in t for t in toasts(app)))
+            # no retry prompt, nothing pending, never sent again
+            self.assertEqual(acts.PendingOps(self.base).all(), [], msg)
+            self.assertEqual(app.act_pending, 0, msg)
+            self.assertEqual(len([r for r in self.asrc.requests()
+                                  if r["action"] == "return"]), 1, msg)
+            self.assertEqual(self.leaked(app), [], msg)
+            rows = [r for r in app.actions.ops_rows()
+                    if r["action"] == "return"]
+            self.assertEqual([r["result"] for r in rows][:1], ["unknown"])
+            (self.asrc.root / "requests.jsonl").unlink()
+
+    async def test_outcome_unknown_with_an_unsafe_message_shows_the_class(
+            self):
+        self.unknown_reply("cannot paste: " + COMMENT)
+        app = self.app()
+        async with self.session(app) as pilot:
+            await settle(pilot, app)
+            await go(pilot, app, "ag:2")
+            await self.ask(pilot, app)
+            self.assertTrue(await wait_for(pilot, lambda: any(
+                "no answer" in t for t in toasts(app))))
+            text = " ".join(toasts(app))
+            self.assertIn(f"no answer ({acts.UNKNOWN_CLASS}); it may have "
+                          "reached the agent, check the pane", text)
+            self.assertNotIn("cannot paste", text)
+            await pilot.pause(0.3)
+        self.assertEqual(self.leaked(app), [])
+        self.assertEqual(acts.PendingOps(self.base).all(), [])
+        self.assertTrue(any(r["status"] == "unknown" for r in app.audit))
+
+    async def test_an_unknown_outcome_value_is_shown_as_not_returned(self):
+        self.unknown_reply("agent is working", outcome="maybe")
+        app = self.app()
+        async with self.session(app) as pilot:
+            await settle(pilot, app)
+            await go(pilot, app, "ag:2")
+            await self.ask(pilot, app)
+            self.assertTrue(await wait_for(pilot, lambda: any(
+                "not returned" in t for t in toasts(app))))
+            self.assertNotIn("no answer", " ".join(toasts(app)))
+        self.assertTrue(any(r["status"] == "not returned" for r in app.audit))
+        self.assertEqual(acts.PendingOps(self.base).all(), [])
 
     async def test_a_conflict_says_the_agent_changed(self):
         self.asrc.configure("conflict")
