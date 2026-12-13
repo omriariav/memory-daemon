@@ -29,7 +29,7 @@ from .. import state as daemon_state
 # listed on their own: they are sent as the inverse of `close`, `drop` and
 # `mute`. 0.12.0 (tasks) adds `drop` and `due`; the inverse of `due` is `due`
 # with the date it had before (`inverse_args`). 0.13.7 adds `tag` (add and
-# remove a task's tags); it has no inverse: tag again to undo it. Unreleased:
+# remove a task's tags); it has no inverse: tag again to undo it. 0.15.0:
 # `return` (a one-line comment back to an agent); it has no inverse and is
 # never retried (`NEVER_RETRIED`).
 ACT_SETTINGS = ("close", "snooze", "mute", "waits_on", "relay", "drop", "due",

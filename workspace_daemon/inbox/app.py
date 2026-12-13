@@ -1982,9 +1982,15 @@ class InboxApp(PaneMixin, App):
             # A `return` whose reply could not be read: the source may have
             # pasted it. Nothing is kept and nothing is retried.
             p.audit["status"] = "unknown"
-            self.notify(f"return: no answer ({res.detail}); it may have "
-                        "reached the agent, check the pane", title="Return",
-                        severity="error", timeout=15, markup=False)
+            if res.detail in actsmod.UNKNOWN_SAFE_MESSAGES:
+                # the source's own fixed words (they already say what to do;
+                # "may have reached the agent" would contradict "NOT sent")
+                text = f"return: {res.detail}"
+            else:
+                text = (f"return: no answer ({res.detail}); it may have "
+                        "reached the agent, check the pane")
+            self.notify(text, title="Return", severity="error", timeout=15,
+                        markup=False)
         elif res.sync == actsmod.FAILED:
             # A `return` the source refused (a parsed `ok: false`): nothing
             # was sent, nothing is kept.

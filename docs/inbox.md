@@ -697,13 +697,14 @@ live agent, so it is the strictest one:
   (<class>); it may have reached the agent, check the pane` (the audit says
   `unknown`): the source may already have acted, so send the comment again only
   after you looked. A parsed reply `{"ok": false, "outcome": "unknown", ...}`
-  is the same unknown result (same toast and audit, nothing kept, no retry
-  prompt): the source tried and cannot say whether the comment reached the
-  agent. Of such a reply the inbox shows the source's message only when it is
-  exactly `pasted, NOT sent: check the pane`, `enter unsure: check the pane` or
-  `may have sent: check the pane`; any other message is replaced by `the source
-  is not sure it was sent`. Any other `outcome` value, or none, is a refusal as
-  before. Both are gone after the toast. A `conflict` (the agent changed since you looked) says so
+  is the same unknown result (audit `unknown`, nothing kept, no retry prompt):
+  the source tried and cannot say whether the comment reached the agent. When
+  the source's message is exactly `pasted, NOT sent: check the pane`, `enter
+  unsure: check the pane` or `may have sent: check the pane`, the toast is just
+  `return: <that message>`; any other message is replaced by `the source is
+  not sure it was sent`, with the generic `no answer` toast above. Any other
+  `outcome` value, or none, is a refusal as before. Both are gone after the
+  toast. A `conflict` (the agent changed since you looked) says so
   and is not retried. A `return` found in the pending file, whatever put it
   there, is removed unsent. It never counts in `N not synced`. A kill of the
   inbox during the call leaves no inbox record; only the source's own log
@@ -2695,7 +2696,7 @@ header and the help overlay show the inbox version.
   as JSON on stdin; a retry reuses the op id and never runs on the UI thread.
   `D` makes a no-tools bridge call over the thread and never sends;
   `done_reaction` uses the pinned react call.
-- `return` (unreleased) sends your own one-line comment to the source of an
+- `return` (0.15.0) sends your own one-line comment to the source of an
   agent row. It is the strictest act: required, plain text, one line, shown
   only on a row the source marks `returnable`, cancelled by quitting inside
   the undo window, never written to the pending file, never retried, with no

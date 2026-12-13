@@ -894,10 +894,12 @@ class SendTest(PilotBase):
                 await go(pilot, app, "ag:2")
                 await self.ask(pilot, app)
                 self.assertTrue(await wait_for(pilot, lambda: any(
-                    "no answer" in t for t in toasts(app))), msg)
+                    f"return: {msg}" in t for t in toasts(app))), msg)
                 text = " ".join(toasts(app))
-                self.assertIn(f"return: no answer ({msg}); it may have "
-                              "reached the agent, check the pane", text)
+                self.assertIn(f"return: {msg}", text)
+                # the generic text would contradict "NOT sent"
+                self.assertNotIn("it may have reached the agent", text)
+                self.assertNotIn("no answer (", text)
                 self.assertNotIn("not returned", text)
                 await wait_for(pilot, lambda: any(
                     r["status"] == "unknown" for r in app.audit))
