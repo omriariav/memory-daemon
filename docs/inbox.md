@@ -526,11 +526,12 @@ sources:
 ```
 
 `acts` lists any of `close`, `snooze`, `mute`, `waits_on`, `relay`, `drop`,
-`due`, `tag` (each once; omitted or `[]` means none; `drop`, `due` and `tag`
-are for [tasks](#tasks)). Each act is active only on rows of the source that
-lists it. `reopen` and `unmute` are never listed: they are the inverses of
-`close`, `drop` and `mute`, sent from the ops log (below); the inverse of `due`
-is `due` with the date it had; `tag` has no inverse (tag again to undo it).
+`due`, `tag`, `return` (each once; omitted or `[]` means none; `drop`, `due`
+and `tag` are for [tasks](#tasks); `return` is for [agent rows](#agents)). Each
+act is active only on rows of the source that lists it. `reopen` and `unmute`
+are never listed: they are the inverses of `close`, `drop` and `mute`, sent
+from the ops log (below); the inverse of `due` is `due` with the date it had;
+`tag` has no inverse (tag again to undo it); `return` has none either.
 Rows the views make (the
 digest and the saved-to-memory rows) never send acts.
 
@@ -569,6 +570,7 @@ says, it answers `conflict` instead of applying the act. `meta` larger than
 | `reopen` | `{}` | `u` in the ops log, on a `close` |
 | `unmute` | `{}` | `u` in the ops log, on a `mute` |
 | `tag` | `{"add": [tags], "remove": [tags]}` (a [task](#tasks) act, 0.13.7; both lists are always present, each at most 10, lower-kebab tags, none in both) | `#` |
+| `return` | `{"note": "<one line of plain text, 1 to 300 characters>"}` (an [agent row](#agents) act; the `id` and `meta` are those of the agent row, not of a task row that you pressed `B` on) | `B` |
 
 ### The response and what the inbox does
 
@@ -586,8 +588,8 @@ The call runs in a worker thread after the 5 s undo window: the interface never
 waits for a source. `u` inside the window cancels the op before anything is
 sent. Quitting inside the window commits a local mark (`d`, `s`, a mute) and
 keeps its op in the pending file, to be sent by the next session; it never
-waits for a source. A `w` or `!` has no local mark and is cancelled on quit,
-like a send.
+waits for a source. A `w`, `!` or `B` has no local mark and is cancelled on
+quit, like a send.
 
 A conflict can only undo a local mark: `d`, `s` and a mute have one (the
 inbox restores the row); `w` and `!` have none, so they only toast.
@@ -615,6 +617,9 @@ be remembered).
   events (a `tag` says what to add and remove, not what is true) and are never
   replaced), and so does a successful inverse from the ops log: a stale
   retry must not undo or contradict what you decided since.
+- **A `return` is never in the pending file** and is never retried (see
+  [Return a comment to an agent](#return-a-comment-to-an-agent-b)); the
+  written-before-the-call rule above does not apply to it.
 - **A conflict on a retry puts the local mark back only if it is still the one
   the op was made with**: a mark made after the op was queued (a later snooze,
   say) is a newer decision and stays.
@@ -644,6 +649,62 @@ be remembered).
 - `!` opens a one-line note box (it may be empty) and sends `relay`, which
   hands the row over to the work session of the source's owner. There is no
   local mark.
+
+### Return a comment to an agent (`B`)
+
+`B` sends one line of your own words back to the agent of the selected row (the
+`return` act). It is the only act whose text a later step may put in front of a
+live agent, so it is the strictest one:
+
+- **Where it shows.** `B` is in the footer and the row menu only on a row whose
+  agent has `meta.returnable: true` (see [Agents](#agents)) **and** whose
+  source lists `return`. On any other row the key says there is nothing to
+  return and does nothing. `r` is still refresh everywhere.
+- **Which row it goes to.** An agent row goes to itself. A task row goes to the
+  agent row folded into it (the staged layout) or the card started from it (the
+  date layout): the request carries the agent row's `id` and `meta` and goes to
+  the agent row's source, which need not be the task row's source. A task
+  closed today never offers it.
+- **The prompt.** `Comment to <name>:`. The line is required (an empty or blank
+  line stays open and says so), plain text only (a control or format
+  character, a bidi override included, is refused), one line (a line break or
+  a tab becomes a space; a pasted text of several lines is joined with
+  spaces) and at most 300 characters (a paste that would make it longer is
+  refused). `esc` cancels.
+- **Undo.** `enter` queues it with the usual 5 s undo window; `u` cancels it
+  and nothing is sent. The row says `returning…` while it waits and while the
+  call runs; it does not move.
+- **Quit.** Quitting inside the undo window **cancels** it (like `w` and `!`).
+  It is never kept for the next session.
+- **Never retried.** The op is **not** written to the pending file, neither
+  before nor after the call: a retry minutes later could act on a screen that
+  has changed. Two failures are told apart. A **refusal** (a parsed reply with
+  `ok` false) is shown once as `not returned: <reason>`: nothing was sent. A
+  reply that **could not be read** (a timeout, a kill, a non-zero exit, a bad
+  reply) is shown once as `return: no answer (<class>); it may have reached the
+  agent, check the pane` (the audit says `unknown`): the source may already
+  have acted, so send the comment again only after you looked. Both are gone
+  after the toast. A `conflict` (the agent changed since you looked) says so
+  and is not retried. A `return` found in the pending file, whatever put it
+  there, is removed unsent. It never counts in `N not synced`. A kill of the
+  inbox during the call leaves no inbox record; only the source's own log
+  shows it.
+- **No inverse.** Nothing in the ops log undoes it.
+- **The comment is not logged.** The ops log row keeps the act, the item id,
+  the source and the result, and `{"note_chars": <length>}` in place of the
+  args. The audit rows and the toasts say `Comment to <name>` and a length,
+  never the text. The `meta` of the row is not logged for this act. From a
+  reply that could not be read only the fixed class is kept (`timed out after
+  20s`, `exit 1`, `bad response`), never the source's stderr. In a parsed
+  reply a whole copy of the comment becomes `…`, and a message that still
+  holds 8 or more characters of the comment (the whole comment when it is
+  shorter), typed or JSON-escaped, is replaced by a fixed reason before it is
+  logged or shown. The text is held only
+  from the prompt to the call, and goes to the source on stdin only.
+
+The source decides at act time whether it can take the comment (it checks the
+agent again; `meta.returnable` is only a hint for the keys) and answers `ok`
+with a short message, or `ok` false with the reason.
 
 ### Close with an outcome (`d`)
 
@@ -699,7 +760,8 @@ source (ok or shadow) asks to confirm, then sends the inverse (`reopen`,
 `seen.ts` set to now) and drops the local mark, so the row returns; there is no
 undo window and the inverse is not retried. A row an inverse already undid
 offers no second `u`; a failed inverse leaves it undoable. Other rows have no
-inverse (a `tag` op among them). `a` shows the session audit log (what `L` shows without acts), `esc` closes.
+inverse (a `tag` op and a `return` among them). A `return` row shows no args
+but `{"note_chars": n}`: the comment text is never logged. `a` shows the session audit log (what `L` shows without acts), `esc` closes.
 
 ### Draft for me (`D`)
 
@@ -1438,7 +1500,7 @@ argv unchanged for every other caller.)
 
 The key of an `actions:` entry (`p` in the example) runs the flow below on the
 selected item. The key must be a letter the inbox does not use itself; the
-free ones are `h l p z` and `B F H K N O Q U W Z`, and
+free ones are `h l p z` and `F H K N O Q U W Z`, and
 validation refuses any other (and a key or label used twice). `t` is not free
 since 0.13.3: it starts a task from a row (see [Start a task](#start-a-task-t)).
 An old `actions:` entry on `t` is refused with a message that says so; give it
@@ -1984,7 +2046,9 @@ current step, one line, up to 120 characters), `state_at` (epoch seconds, when
 `live_state` last changed), `output` (the final summary, one line, up to 300
 characters), `stalled` (true: no update for a while), `pane` (a pane exists: `V` peeks at it and `J` jumps to
 it, see [Peek and jump](#peek-and-jump-v-j)) and `returnable` (the source would take a
-comment back now).
+comment back now: `B` shows on the row, and on the task row the agent is folded into, when it is `true`
+and the source lists the `return` act; see
+[Return a comment to an agent](#return-a-comment-to-an-agent-b)).
 
 An agent row that waits for you (section `urgent` or `needs_reply`) is in the
 Inbox as well, as any such row is. An agent row that does not (a `fyi` row:
@@ -2356,7 +2420,7 @@ At most 10 heartbeats. The files are only `stat`ed.
 Five verbs carry the day: `a` approve, `d` done, `s` later, `t` task and `o`
 open. `enter` opens a menu of everything else the selected row can do. The
 footer shows at most these hints (seven at most; the last two, `enter more` and
-`? help`, always stay, so a crowded footer drops `J jump` first):
+`? help`, always stay, so a crowded footer drops `J jump` first, then `B return`):
 
 | Hint | Shown when |
 | --- | --- |
@@ -2366,6 +2430,7 @@ footer shows at most these hints (seven at most; the last two, `enter more` and
 | `# tags` | on a task row whose source lists `tag` |
 | `t task` | `task_launcher:` is set and the row can start a task (not a digest, saved, review or agent row, an invite or an alert, and not a row whose task is still running) |
 | `o open` | the row has a link, or `slack_open:` gives it one, or the task started from it has finished and has a report link |
+| `B return` | the row's agent has `meta.returnable: true` and its source lists `return` (an agent row, or a task row with an agent folded into it or started from it) |
 | `J jump` | `pane:` is set and the row has a pane (see [Peek and jump](#peek-and-jump-v-j)) |
 | `enter more` | always (with `pane.enter: jump`, on an agent row with a pane: `enter jump` and `. menu`) |
 | `? help` | always |
@@ -2397,7 +2462,7 @@ It calls the same methods as the keys, so nothing about an action changes.
 - It lists, when valid for the row: approve (`a`), RSVP decline and tentative
   (`X`, `T`), edit (`e`), done (`d`), snooze or due date (`s`), draft for me
   (`D`), polish (`P`), react (`E`), the source's acts (`w` waits on, `!`
-  relay, `x` mute the conversation), in the Feed `x` mute, `-` less like this
+  relay, `B` return a comment to the row's agent, `x` mute the conversation), in the Feed `x` mute, `-` less like this
   and `M` rules, on a task `x` drop, `#` tags (when its source lists `tag`) and `m` remind me, open (`o`), copy (`y`,
   `Y`), save to memory (`m`, only when `save:` is set and the row is not in
   memory yet), context and summary (`c`, `C`, `i`, `I`, only when configured),
@@ -2434,7 +2499,7 @@ everything now (inside the context pane, fetch its context again),
 `R` show or hide resolved alerts, `A` show all (see below), `S` the Feed's
 saved-to-memory routine, in the Feed `x` mute, `-` less like this and `M` the
 rules, `y` copy the item, `Y` copy its group,
-`w` waits on, `!` relay and `D` draft for me, and in a row whose source lists `mute` `x` also mutes the conversation (all in [Acts](#acts)),
+`w` waits on, `!` relay, `B` return a comment to an agent and `D` draft for me, and in a row whose source lists `mute` `x` also mutes the conversation (all in [Acts](#acts)),
 `L` audit log (the ops log with acts on), `b` Hebrew order, `v` thread order (newest or oldest first;
 saved), `ctrl+t` theme, `ctrl+p` palette, `?` help,
 `q` quit. With `pane:` set, `V` peeks at an agent's pane, `J` jumps to it and
@@ -2611,6 +2676,12 @@ header and the help overlay show the inbox version.
   as JSON on stdin; a retry reuses the op id and never runs on the UI thread.
   `D` makes a no-tools bridge call over the thread and never sends;
   `done_reaction` uses the pinned react call.
+- `return` (unreleased) sends your own one-line comment to the source of an
+  agent row. It is the strictest act: required, plain text, one line, shown
+  only on a row the source marks `returnable`, cancelled by quitting inside
+  the undo window, never written to the pending file, never retried, with no
+  inverse, and its text is kept out of the ops log, the audit rows and the
+  toasts. The inbox only sends it; the source checks again and decides.
 - The outcome prompt (0.13.1) sends only the text you accepted, after the undo
   window, as the `outcome` arg of a `close`. Its model pre-fill has no tools,
   treats the thread as data, runs with an 8 s timeout, and never fills over

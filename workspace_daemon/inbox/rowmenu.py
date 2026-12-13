@@ -14,8 +14,9 @@ from . import items as itm_items
 from . import tasks as tasksmod
 from . import views
 
-# a send, d, s, #, t, o, enter and ?: eight hints, but no row has all of them
-# (`a` is never on a task, `#` only on a task)
+# a send, d, s, #, t, o, B, J, enter and ?: ten hints, but no row has all of
+# them (`a` is never on a task, `#` only on a task); `enter` and `?` always
+# stay, so a crowded footer drops J first, then B
 FOOTER_MAX = 7
 
 # The menu's groups, in the order they are listed.
@@ -51,7 +52,8 @@ KEY_TITLES = {
     "e": ("Edit draft",), "d": ("Mark done",), "s": ("Snooze…",),
     "X": ("Decline invite",), "T": ("Tentative",), "E": ("React to message",),
     "P": ("Polish draft",), "D": ("Draft for me",), "w": ("Waits on…",),
-    "!": ("Relay to work session…",), "o": ("Open link",),
+    "!": ("Relay to work session…",), "B": ("Return to agent…",),
+    "o": ("Open link",),
     "y": ("Copy item",), "Y": ("Copy section",),
     "t": ("Start a task…",), ">": ("Go to task",),
     "c": ("Toggle context pane",), "C": ("Refresh context",),
@@ -227,17 +229,28 @@ def can_open_source(app, it):
         return False
 
 
+def return_ok(app, it):
+    """True when the footer and the menu offer `B`: the row has an agent that
+    its source marks `returnable` and the source lists the `return` act."""
+    fn = getattr(app, "return_target", None)
+    try:
+        return it is not None and fn is not None and fn(it) is not None
+    except Exception:
+        return False
+
+
 def _closable(app, it):
     return not tasksmod.is_task(it) or app._acts_on(it, "close")
 
 
 def verb_hints(app, it):
     """The footer of a selected row: at most FOOTER_MAX hints, in this order:
-    a <label>, d done, s later, # tags, t task, o open, J jump, enter more, ?
-    help (a crowded footer drops the later ones, `J` first, never the last two). A
-    task shows `d`, `s` and `#` only when its source lists the act (the keys
-    only say so otherwise; `#` is a task's only); `t` shows with a configured
-    task launcher on a row that can start one."""
+    a <label>, d done, s later, # tags, t task, o open, B return, J jump,
+    enter more, ? help (a crowded footer drops the later ones, `J` first, then
+    `B`, never the last two). A task shows `d`, `s` and `#` only when its
+    source lists the act (the keys only say so otherwise; `#` is a task's
+    only); `t` shows with a configured task launcher on a row that can start
+    one."""
     hints = []
     label = approve_label(app, it)
     if label:
@@ -253,17 +266,19 @@ def verb_hints(app, it):
         hints.append(("t", "task"))
     if can_open(app, it):
         hints.append(("o", "open"))
-    # `J` jumps to the agent's pane. It comes after the five verbs, so a
-    # crowded footer drops it first (it is the first entry of the row menu).
-    # With `pane.enter: jump` Enter does it on an agent row, so the footer says
-    # so and `.` is the menu.
+    # `B` returns a comment to the agent. `J` jumps to the agent's pane. Both
+    # come after the five verbs, so a crowded footer drops `J` first, then `B`
+    # (`J` is the first entry of the row menu). With `pane.enter: jump` Enter
+    # does it on an agent row, so the footer says so and `.` is the menu.
     tail = [("⏎", "more"), ("?", "help")]
+    if return_ok(app, it):
+        hints.append(("B", "return"))
     if app.pane_ok(it):
         if app.pane_enter_jumps(it):
             tail = [("⏎", "jump"), (".", "menu"), ("?", "help")]
         else:
             hints.append(("J", "jump"))
-    # the closing hints always stay; a crowded footer drops `J` first
+    # the closing hints always stay; a crowded footer drops `J` first, then `B`
     return hints[:FOOTER_MAX - len(tail)] + tail
 
 
@@ -312,6 +327,11 @@ def build_entries(app, it):
     if in_feed and not task and not review:
         add(G_FEED, "M", "Feed rules…", app.action_rules,
             detail="the rules from inbox.yaml and the ones made here")
+
+    # return a comment to the row's agent (a task row too: its folded agent)
+    if return_ok(app, it):
+        add(G_ACT, "B", "Return to agent…", app.action_return_to_agent,
+            detail="a one-line comment; never logged, never retried")
 
     # start a task, and the task started from this row
     if task_ok(app, it):

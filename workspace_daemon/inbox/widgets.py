@@ -36,6 +36,23 @@ class WordInput(Input):
     ]
 
 
+class LineInput(WordInput):
+    """A one-line `Input` that keeps all of a pasted text, not only its first
+    line: the lines are joined with a space. `max_length` still refuses an
+    insert that would make the line too long."""
+
+    def _on_paste(self, event):
+        text = " ".join((event.text or "").split())
+        if text:
+            selection = self.selection
+            if selection.is_empty:
+                self.insert_text_at_cursor(text)
+            else:
+                self.replace(text, *selection)
+        event.prevent_default()      # Input's own handler keeps one line only
+        event.stop()
+
+
 class WordTextArea(TextArea):
     """`TextArea` with the same Option word jumps. Textual already binds
     alt+backspace and alt+delete to the word deletes, so they are not here."""
@@ -384,6 +401,12 @@ class Queue(OptionList):
         return t
 
     def _row(self, it, width, pal, now, visual):
+        t = self._row_body(it, width, pal, now, visual)
+        if getattr(it, "returning", False):   # a comment waits or is being sent
+            t.append("\n   returning…", Style(color=pal["warn"], italic=True))
+        return t
+
+    def _row_body(self, it, width, pal, now, visual):
         work = getattr(self, "works", {}).get(it.key)
         if work is not None:
             return self._work_row(it, work, width, pal, visual)

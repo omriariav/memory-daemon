@@ -599,6 +599,7 @@ if HAVE_TEXTUAL:
         active = 0
         max_active = 0
         linger = 0.0            # seconds a cancelled peek takes to stop
+        linger_gate = None      # or: a cancelled peek stops when this is set
         ignore_cancel = False   # a cancelled peek still returns its screen
 
         def _enter(self, kind, item, cancel):
@@ -619,7 +620,10 @@ if HAVE_TEXTUAL:
                     if cancel.is_set():
                         # a real helper needs a moment to die; one that has
                         # already printed its answer may still deliver it
-                        time.sleep(self.linger)
+                        if self.linger_gate is not None:
+                            self.linger_gate.wait(10)
+                        else:
+                            time.sleep(self.linger)
                         if not self.ignore_cancel:
                             return pane.PeekOutcome(False, [], None,
                                                     "cancelled")
@@ -810,7 +814,11 @@ class PeekTest(FastTick, WorkerCleanup, unittest.IsolatedAsyncioTestCase):
         gate1, gate2 = threading.Event(), threading.Event()
         acts.gates["ag:1"] = gate1     # ag:1 never answers by itself
         acts.gates["ag:2"] = gate2
-        acts.linger = 0.4              # it takes a moment to stop ...
+        # it needs a moment to stop: it stops when the test lets it, not
+        # after a wall-clock time that a loaded machine can overrun ...
+        stopped = threading.Event()
+        acts.linger_gate = stopped
+        self.addCleanup(stopped.set)
         acts.ignore_cancel = True      # ... and then it still answers
         app = make_app(self.rows(), acts)
         async with app.run_test(size=SIZE) as pilot:
@@ -823,9 +831,11 @@ class PeekTest(FastTick, WorkerCleanup, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(first_cancel.is_set(),
                             "the old call was not asked to stop")
             self.assertIsNone(app._pane_state)       # its text went at once
-            # negative check: the next call waits for the old one (0.4 s)
+            # negative check: the next call waits for the old one, which is
+            # still stopping, however long this pause really takes
             await pilot.pause(0.2)
             self.assertEqual(called(acts, "peek"), ["ag:1"])
+            stopped.set()                            # the old call ends now
             self.assertTrue(await wait_for(
                 pilot, lambda: called(acts, "peek") == ["ag:1", "ag:2"]))
             # ag:1 has answered by now; that answer must not be drawn
@@ -1503,6 +1513,41 @@ class EnterTest(FastTick, WorkerCleanup, unittest.IsolatedAsyncioTestCase):
                 hints = rowmenu.verb_hints(app, row)
             self.assertEqual(hints[-3:], [("J", "jump"), ("⏎", "more"),
                                           ("?", "help")])
+
+    async def test_an_agent_row_with_a_pane_and_a_return_shows_o_then_b_then_j(self):
+        acts = pane_actions()
+        app = make_app([agent_dict(1, returnable=True)], acts)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, app)
+            row = app.items[0]
+            self.assertTrue(app.pane_ok(row))
+            with mock.patch.object(app, "_acts_on", return_value=True), \
+                    mock.patch.object(rowmenu, "task_ok", return_value=False), \
+                    mock.patch.object(rowmenu, "can_open", return_value=True):
+                hints = rowmenu.verb_hints(app, row)
+                # room for all: d s o B J, then the two closing hints
+                self.assertEqual(hints, [
+                    ("d", "done"), ("s", "later"), ("o", "open"),
+                    ("B", "return"), ("J", "jump"), ("⏎", "more"),
+                    ("?", "help")])
+                # with `pane.enter: jump` the tail is longer: `J` goes first
+                acts.pane_enter = "jump"
+                hints = rowmenu.verb_hints(app, row)
+                self.assertEqual(hints, [
+                    ("d", "done"), ("s", "later"), ("o", "open"),
+                    ("B", "return"), ("⏎", "jump"), (".", "menu"),
+                    ("?", "help")])
+            # one more verb in front (`t`): `J` is dropped, then `B` stays
+            with mock.patch.object(app, "_acts_on", return_value=True), \
+                    mock.patch.object(rowmenu, "task_ok", return_value=True), \
+                    mock.patch.object(rowmenu, "can_open", return_value=True):
+                acts.pane_enter = "menu"
+                hints = rowmenu.verb_hints(app, row)
+                self.assertEqual(hints, [
+                    ("d", "done"), ("s", "later"), ("t", "task"),
+                    ("o", "open"), ("B", "return"), ("⏎", "more"),
+                    ("?", "help")])
+                self.assertEqual(len(hints), rowmenu.FOOTER_MAX)
 
     async def test_help_names_the_new_keys(self):
         acts = pane_actions()

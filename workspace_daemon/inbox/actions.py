@@ -665,9 +665,13 @@ class LocalActions:
                "action": request["action"], "id": request["id"],
                "who": str(who)[:acts_mod.WHO_MAX],
                "where": str(where)[:acts_mod.WHO_MAX], "source": source,
-               "args": request.get("args") or {},
-               "meta": acts_mod.small_meta(request.get("meta"),
-                                           acts_mod.LOG_META_MAX_BYTES),
+               "args": acts_mod.log_args(request["action"],
+                                         request.get("args")),
+               # a never-retried act logs no meta: the agent's own lines
+               # (`step`, `output`) could quote the comment
+               "meta": ({} if request["action"] in acts_mod.NEVER_RETRIED
+                        else acts_mod.small_meta(
+                            request.get("meta"), acts_mod.LOG_META_MAX_BYTES)),
                "result": status,
                "message": str(message)[:200]}
         if inverse_of:
@@ -699,7 +703,9 @@ class LocalActions:
         op_id) and removed once the source answers ok, shadow or conflict. An
         inverse is not retried, so it is not kept."""
         dropped, kept, now = 0, True, time.time()
-        keep = inverse_of is None and self._pending_ops is not None
+        never = request["action"] in acts_mod.NEVER_RETRIED
+        keep = (inverse_of is None and self._pending_ops is not None
+                and not never)
         if keep:
             entry = {"op_id": request["op_id"], "request": request,
                      "source": source, "action": request["action"],
@@ -714,6 +720,21 @@ class LocalActions:
             except OSError:
                 kept = False
         status, resp = self._call(source, request)
+        if never:
+            # Nothing was kept, so nothing is retried. A reply that could not
+            # be read (a timeout, a kill, a non-zero exit, a bad reply) is
+            # UNKNOWN, the source may have acted, and only its fixed class is
+            # kept: its stderr could quote the comment. A parsed refusal is
+            # FAILED. A parsed message is cleaned of the comment (scrub).
+            unparsed = resp.get("unparsed")
+            if unparsed:
+                resp = dict(resp, message=unparsed)
+                status = acts_mod.UNKNOWN
+            else:
+                resp = dict(resp, message=acts_mod.scrub(
+                    resp["message"], request.get("args")))
+                if status == acts_mod.PENDING:
+                    status = acts_mod.FAILED
         if keep and kept:
             try:
                 if status == acts_mod.PENDING:
@@ -769,6 +790,13 @@ class LocalActions:
             if cancel is not None and cancel.is_set():
                 break
             source, request = entry.get("source"), entry.get("request")
+            if (isinstance(request, dict)
+                    and request.get("action") in acts_mod.NEVER_RETRIED):
+                try:       # never retried, whatever put it here: it is not sent
+                    self._pending_ops.remove(entry["op_id"])
+                except (OSError, KeyError):
+                    pass
+                continue
             if source not in self.acts_cfg or not isinstance(request, dict):
                 continue
             try:     # stamp the try first: another pane skips it, a crash keeps it
@@ -803,8 +831,9 @@ class LocalActions:
     def queue_act(self, item, action, args=None, meta=None):
         """Keep an op for a later retry without calling the source (the app is
         quitting, so nothing may block). Returns True when it was stored."""
-        if not self.act_enabled(item, action) or self._pending_ops is None:
-            return False
+        if (not self.act_enabled(item, action) or self._pending_ops is None
+                or action in acts_mod.NEVER_RETRIED):
+            return False       # a `return` is never kept: quitting cancels it
         meta = act_meta(item) if meta is None else meta
         request = acts_mod.build_request(
             acts_mod.new_op_id(), action, item.key, meta, item.ts, args)

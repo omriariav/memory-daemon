@@ -120,6 +120,7 @@ class Item:
     local_due: Optional[tuple] = None   # UI-only (tasks): `(date or None,)`, a due date set here that the list has not caught up with yet
     local_tags: Optional[tuple] = None   # UI-only (tasks): the tags after an edit made here that the list has not caught up with yet (`()` = none left)
     tags_syncing: bool = False     # UI-only (tasks): the op behind `local_tags` has not been taken by the source yet
+    returning: bool = False        # UI-only: a comment to this row's agent waits out its undo window or is being sent
     away: str = ""                 # UI-only: the away badge text (`away_text`, set with the app's date), "" when not away
     task: Optional[tuple] = field(default=None, repr=False, compare=False)   # UI-only: `(agent row, launcher.Card)` of the task started from this row
     members: List["Item"] = field(default_factory=list, repr=False,

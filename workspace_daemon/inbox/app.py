@@ -40,8 +40,8 @@ from .models import (SOURCES, Item, copy_item_text, copy_section_markdown,
 from .screens import (ActionBusy, AuditScreen, ChoicePicker, ConfirmSend,
                       ConfirmWrite, DateScreen, HelpScreen, NoteScreen, OutcomeScreen,
                       OpsScreen,
-                      PolishScreen, RowMenu, RulesScreen, SnoozePicker,
-                      TagScreen, TaskScreen)
+                      PolishScreen, ReturnScreen, RowMenu, RulesScreen,
+                      SnoozePicker, TagScreen, TaskScreen)
 from .sources import (SourceResult, annotate_memory, merge, units_answers,
                       units_memory_index)
 from .mrkdwn import to_slack_mrkdwn
@@ -86,7 +86,7 @@ RSVP_KEYS = {
 # Kinds that act outside the inbox: quitting inside the undo window cancels
 # them (nothing is sent), unlike the local marks, which quitting commits.
 EXTERNAL_KINDS = ("send", "nudge", "draft", "rsvp", "save", "action", "react",
-                  "waits_on", "relay", "due", "tag", "task")
+                  "waits_on", "relay", "due", "tag", "return", "task")
 # 0.10.0 acts. `done`, `snooze` and `mute` write a local mark and then tell the
 # source (quitting commits the mark and keeps the op for a retry: it never
 # calls the source); `waits_on` and `relay` have no local mark (they are in
@@ -96,7 +96,9 @@ EXTERNAL_KINDS = ("send", "nudge", "draft", "rsvp", "save", "action", "react",
 # quitting inside the undo window. 0.13.7: `tag` is the same kind of act as
 # `due` (the new tags show at once, kept in memory until the list refresh).
 ACT_MARK_KINDS = ("done", "snooze", "mute", "drop")
-NO_MARK_ACT_KINDS = ("waits_on", "relay", "due", "tag")
+# Unreleased: `return` has no mark either (the row only says `returning…`
+# while it waits), is cancelled by quitting and is never kept for a retry.
+NO_MARK_ACT_KINDS = ("waits_on", "relay", "due", "tag", "return")
 ACT_KINDS = ACT_MARK_KINDS + NO_MARK_ACT_KINDS
 ACTS_OFF = ("Acts are not enabled for this source (set acts: on its command "
             "source in inbox.yaml)")
@@ -107,6 +109,9 @@ TASK_KEYS_TOAST = ("A task: d done, D outcome, s due date, x drop, o open, "
 REMIND_TASK_ONLY = "Remind me works on a task (the 3 Tasks view)"
 TAG_TASK_ONLY = "Tags work on a task (the 3 Tasks view)"
 DECISION_REQUIRED = "A decision needs its text. Nothing sent."
+RETURN_NOT_NOW = ("Nothing to return: this row has no agent that can take "
+                  "a comment now")
+RETURN_BAD_TEXT = "A comment is one line of plain text"
 # A row closed today (`meta.closed_on`) is read-only: these acts are refused.
 CLOSED_ROW_ACTS = ("close", "drop", "due", "tag")
 CLOSED_ROW_TOAST = "Closed today: nothing to change on this row"
@@ -164,6 +169,7 @@ class Pending:
     act_meta: object = None   # 0.12.0: the request meta fixed at enqueue (a due move: the date shown before it)
     react: str = ""           # 0.10.0: done reaction emoji sent after the act
     fields: dict = field(default_factory=dict)   # 0.13.3 task: the launch fields fixed at enqueue
+    target: object = None     # return: the agent row the act goes to (the row shown may be its task row)
 
 
 THIS_ITEM = "This item"
@@ -251,6 +257,7 @@ class InboxApp(PaneMixin, App):
         Binding("m", "save_memory", show=False),
         Binding("w", "waits_on", show=False), Binding("D", "draft_me", show=False),
         Binding("exclamation_mark", "relay", show=False),
+        Binding("B", "return_to_agent", show=False),
         Binding("E", "react", show=False), Binding("P", "polish", show=False),
         Binding("c", "context", show=False), Binding("C", "context_refresh", show=False),
         Binding("V", "peek", show=False), Binding("J", "jump", show=False),
@@ -773,6 +780,7 @@ class InboxApp(PaneMixin, App):
         """Rebuild the views from the fetched rows: hide marked and pending
         items, wake snoozed ones that are due, apply the Feed rules."""
         busy_keys = self._busy_keys()
+        returning = self._returning_keys()
         now = time.time()
         self.task_cards = launchermod.index_cards(self.all_rows)
         today = self._today()
@@ -783,6 +791,7 @@ class InboxApp(PaneMixin, App):
             mark = self._tag_marks.get(i.key, {})
             i.local_tags = mark.get("tags")
             i.tags_syncing = bool(mark) and mark.get("settled_at") is None
+            i.returning = i.key in returning
             # One mark for "this is in memory": saved here with `m`, or
             # saved by the daemon (meta.memory_id).
             i.saved = self.store.is_saved(i.key) or bool(i.memory_id)
@@ -812,6 +821,17 @@ class InboxApp(PaneMixin, App):
             if p.hide and not (p.done and p in self.pending):
                 out.add(p.item.key)
                 out.update(m.key for m in p.item.members)
+        return out
+
+    def _returning_keys(self):
+        """Rows that say `returning…`: the row shown and the agent row of a
+        `return` that waits out its undo window or is running."""
+        out = set()
+        for p in list(self.pending) + list(self.running):
+            if p.kind == "return" and not (p.done and p in self.pending):
+                out.add(p.item.key)
+                if p.target is not None:
+                    out.add(p.target.key)
         return out
 
     @property
@@ -1733,9 +1753,10 @@ class InboxApp(PaneMixin, App):
         this runs in a worker, never on the UI thread."""
         if not res.ok or not (p.act or p.react):
             return res
-        a, it = self.actions, p.item
+        # A `return` goes to the agent row, which may not be the row shown.
+        a, it = self.actions, p.target or p.item
         if not send:                      # quitting: nothing may block
-            if p.act:
+            if p.act and p.act not in actsmod.NEVER_RETRIED:
                 a.queue_act(it, p.act, p.act_args, p.act_meta)
             return res
         note, out = [], None
@@ -1825,6 +1846,8 @@ class InboxApp(PaneMixin, App):
             self.running.remove(p)
         p.audit["status"] = "committed" if res.ok else "failed"
         p.audit["detail"] = (p.audit["detail"] + " · " + res.detail).strip(" ·")
+        if p.kind == "return":
+            p.act_args = {}       # the comment is not kept once it was sent
         self.last_committed = p
         if p.kind == "due":
             self._due_settled(p, res)
@@ -1939,7 +1962,12 @@ class InboxApp(PaneMixin, App):
                     else self.current_key)
         what = p.act or p.kind
         who = (p.item.gist if tasksmod.is_task(p.item) else p.item.who)
-        if res.sync == actsmod.CONFLICT:
+        if res.sync == actsmod.CONFLICT and p.kind == "return":
+            p.audit["status"] = "conflict"
+            self.notify("The agent changed since you looked; nothing was "
+                        "returned. Refresh and try again.", title="Return",
+                        severity="warning", timeout=8, markup=False)
+        elif res.sync == actsmod.CONFLICT:
             p.audit["status"] = "conflict"
             self.notify(self._conflict_text(
                 {"task": tasksmod.is_task(p.item)}), title="Not applied",
@@ -1950,6 +1978,20 @@ class InboxApp(PaneMixin, App):
                         f"({res.detail}). The source never got it; do it "
                         "again once it works.", title="Op lost",
                         severity="error", timeout=12, markup=False)
+        elif res.sync == actsmod.UNKNOWN:
+            # A `return` whose reply could not be read: the source may have
+            # pasted it. Nothing is kept and nothing is retried.
+            p.audit["status"] = "unknown"
+            self.notify(f"return: no answer ({res.detail}); it may have "
+                        "reached the agent, check the pane", title="Return",
+                        severity="error", timeout=15, markup=False)
+        elif res.sync == actsmod.FAILED:
+            # A `return` the source refused (a parsed `ok: false`): nothing
+            # was sent, nothing is kept.
+            p.audit["status"] = "not returned"
+            self.notify(f"not returned: {res.detail or 'no reason given'}",
+                        title="Return", severity="warning", timeout=10,
+                        markup=False)
         elif res.sync == actsmod.PENDING:
             p.audit["status"] = "not synced"
             self.notify(f"{what}: saved here, not synced: {res.detail}\n"
@@ -1962,11 +2004,12 @@ class InboxApp(PaneMixin, App):
                 else "synced"
             self.notify(f"{word}: {what} · {who}", title="Source",
                         timeout=4, markup=False)
-            if (p.kind == "waits_on" or (
+            if (p.kind in ("waits_on", "return") or (
                     p.kind in ("due", "tag") and res.sync == actsmod.OK)
                     ) and self.polled_once:
                 self.poll(quiet=True, names=(
-                    {p.item.origin} if self.units is not None else None))
+                    {(p.target or p.item).origin} if self.units is not None
+                    else None))
         if res.note:
             self.notify(res.note, timeout=6, markup=False,
                         severity="warning" if "ailed" in res.note
@@ -4011,6 +4054,75 @@ class InboxApp(PaneMixin, App):
                           act="relay", act_args={"note": note})
         self.push_screen(NoteScreen("Relay", it.who, actsmod.NOTE_MAX), noted)
 
+    # ---------- return a comment to an agent (unreleased) ----------
+    def return_target(self, it):
+        """The agent row a `return` from `it` goes to, or None. An agent row
+        goes to itself; a task row goes to the agent row folded into it (the
+        staged layout) or the card started from it. Only an open agent whose
+        source marked it `meta.returnable` counts, and only when that
+        source lists the `return` act."""
+        if it is None or views.is_synthetic(it):
+            return None             # (not `_synthetic`: that one toasts)
+        work = None
+        if tasksmod.is_task(it):
+            if tasksmod.is_closed(it):
+                return None
+            work = self.work_by_key.get(it.key)
+            if work is not None and work.agent is None:
+                return None         # the staged view joined no agent to it
+        agent = stages.agent_behind(it, work)
+        if agent is None or (agent.meta or {}).get("kind") != "agent":
+            return None
+        facts = stages.agent_facts(agent)
+        if not facts.returnable or facts.closed:
+            return None
+        return agent if self._acts_on(agent, "return") else None
+
+    def action_return_to_agent(self):
+        """B: send a one-line comment back to the agent of the selected row
+        (the `return` act). The comment is required; it is never logged, never
+        kept for a retry and never sent if you quit inside the undo window."""
+        it = self.current
+        target = self.return_target(it)
+        if target is None:
+            self.notify(RETURN_NOT_NOW, timeout=4, severity="warning",
+                        markup=False)
+            return
+        if any(p.kind == "return" and (p.target or p.item).key == target.key
+               and not p.done for p in self.pending) or any(
+                p.kind == "return" and (p.target or p.item).key == target.key
+                for p in self.running):
+            self.notify("A comment to this agent is already in progress",
+                        timeout=3, markup=False)
+            return
+        name = stages.display_of(target)
+
+        def noted(text):
+            if text is None:
+                self.notify("Cancelled. Nothing sent.", timeout=2, markup=False)
+                return
+            note = actsmod.clean_note(text)
+            if not note or not note.isprintable():
+                self.notify(RETURN_BAD_TEXT + ". Nothing sent.", timeout=4,
+                            severity="warning", markup=False)
+                return
+            # A refresh while the prompt was open may have changed the row: it
+            # goes to the agent the prompt named, as the row says it is now.
+            fresh = self.return_target(self._rows.get(it.key))
+            if fresh is None or fresh.key != target.key:
+                self.notify(RETURN_NOT_NOW, timeout=4, severity="warning",
+                            markup=False)
+                return
+            # The comment is in `act_args` and nowhere else here: not in the
+            # toast, the audit row or any label (only its length).
+            p = self._enqueue("return", it, f"Comment to {name}", hide=False,
+                              detail=f"{len(note)} characters",
+                              act="return", act_args={"note": note})
+            p.target = fresh
+            self.refilter(redraw=False)
+            self.redraw(keep=self.current_key)
+        self.push_screen(ReturnScreen(name, actsmod.NOTE_MAX), noted)
+
     def _pick_duration(self, it, scope, action):
         choices = [{"id": str(n), "label": label, "detail": ""}
                    for n, (label, _s) in enumerate(feedrules.DURATIONS)]
@@ -4570,6 +4682,7 @@ class InboxApp(PaneMixin, App):
             ("Draft for me", "D: write a reply from the thread, never sends (needs summary: or polish:)", self.action_draft_me),
             ("Waits on…", "w: who the next move is with (needs acts: waits_on on the source)", self.action_waits_on),
             ("Relay to work session…", "!: hand the item over with a note (needs acts: relay on the source)", self.action_relay),
+            ("Return to agent…", "B: send a one-line comment back to the row's agent (needs acts: return on its source and meta.returnable)", self.action_return_to_agent),
             ("Remind me", "m on a task: where it came from, the original words, related items (read-only)", self.action_remind),
             ("Edit tags…", "# on a task: add or remove tags, +foo -bar (needs acts: tag on the source)", self.action_tag),
             ("Toggle context pane", "c: context for the selected item (needs context: in inbox.yaml)", self.action_context),
