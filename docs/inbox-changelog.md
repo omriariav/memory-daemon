@@ -7,6 +7,92 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-13
+
+A staged Tasks view, behind a setting, and the optional `meta` keys it reads.
+With no `tasks:` setting and a source that sends none of the new keys, the
+inbox behaves exactly as before.
+
+### Added
+
+- **`tasks: {layout, workstreams, stall_min}`** in `inbox.yaml`. `layout:
+  stages` turns view `3` into five stages by whose move it is: `NEEDS ME`
+  (an agent that is blocked, in error or finished, and every decision),
+  `MINE`, `DELEGATED`, `WAITING ON OTHERS` and `DONE TODAY`. The default is
+  `dates`: the six date sections, unchanged. A task handed to an agent is one
+  row with the agent chip on it (the agent row is folded in view `3` only).
+  Rows carry a stage cell (`sign off`, `blocked: permission`, `decide`,
+  `waiting 6d`, `closed 09:12`) and the detail pane gains `Stage`, `Agent`,
+  `Model`, `State`, `Step`, `Output`, `Waiting on` and `Closed` parts, each
+  only when it has something to show. See "The staged layout" in
+  [inbox.md](inbox.md#the-staged-layout).
+- **`meta.kind: agent_note` rows** count as agent rows in the staged layout
+  (a `NEEDS ME` row, `approve note`). The Agents view and the Inbox list them
+  as before.
+- **The `f` workstream picker** in the staged layout: `All` and the tags on
+  the rows, with counts; the choice filters the view, shows as `[#tag]`, is
+  kept in the state file and is cleared by `esc`. `tasks.workstreams` lists
+  the tags that come first.
+- **Two tab numbers** in the staged layout: `3 Tasks 3 · 2 due`, the rows in
+  `NEEDS ME` and the overdue or due-today tasks.
+- **Optional task `meta` keys**: `waiting_on` (who or what the task waits on),
+  `closed_on` (`YYYY-MM-DD`) and `closed_at` (epoch seconds) for a task closed
+  today, `outcome` (the closing note), `priority` (0 to 4, 0 is the highest)
+  and `delegated_to` (the id of the agent row the task was handed to). A
+  `waiting` or `waiting-<slug>` tag means the same as `waiting_on`. Each key
+  is read defensively: missing or the wrong type is absent, never an error.
+- **Optional agent `meta` keys**: `display` (the name to show), `live_state`
+  (`working`, `blocked`, `done`, `error` or `idle`), `blocked_kind`
+  (`permission`, `question` or `auth`), `step`, `state_at` (epoch seconds),
+  `output`, `pane`, `returnable` and `stalled`. Same rule: absent when missing or wrong.
+- **`stages.py`**: the pure rules of the staged view (the stage of a row, the
+  join of an agent row to its task row, the sort keys, workstream counts).
+- **`pane:`** in `inbox.yaml` (`argv`, `timeout_s`, `refresh_s`, `lines`,
+  `enter`) and the pane protocol: a helper command that serves two calls, `peek`
+  (the last lines of an agent's screen, read-only) and `jump` (focus the pane,
+  type nothing). Off until set. See "Pane protocol" in
+  [inbox.md](inbox.md#pane-protocol).
+- **`V` peek** for a row that has a pane (`meta.pane: true` on an agent row, or
+  the agent folded into or started from a task row): a read-only Peek pane under
+  the detail pane that reads the screen again every `pane.refresh_s` seconds
+  while it is open and the row stays selected. One helper call runs at a time; a
+  new selection, closing the pane, the terminal losing focus and quitting stop
+  the call (`SIGTERM` to its process group, `SIGKILL` 5 s later). Lines are
+  cleaned (ANSI, control characters, bidi; indentation and inner spaces are
+  kept) and capped (200 characters a line, the last 40 lines, 256 KB raw). No
+  peek runs while the pane is hidden (another view, or a screen on top) or
+  once the inbox is quitting. The text stays in memory for the selected row
+  and is never given to a model: `i`, `I`, `D`, `P` and the outcome pre-fill do
+  not see it.
+- **`J` jump** to the agent's pane, on every row that has one. It only focuses:
+  no confirm, no undo window, no mark. "Jump to pane" is the first entry of the
+  row menu.
+- **`pane.enter: jump`** (default `menu`): `enter` jumps on an agent row that
+  has a pane. `.` opens the row menu on any row, and the palette keeps "Row
+  menu".
+
+### Changed
+
+- An agent that reports `live_state: done` without its card being completed
+  is treated like an idle one in the staged layout (`DELEGATED`, `idle 12m`,
+  the stall warning). The warning also shows when the source sends
+  `meta.stalled: true`.
+- `meta.display`, when a card sends it, is the name in the task badge, the
+  refusal and toast texts and the row menu.
+- A `meta.bucket` that is not a string no longer raises when a card is read.
+- `t` is refused on a row closed today.
+- A task row that says it is closed (`closed_on` or `closed_at`) never counts
+  as overdue or due today, has no section in the date layout, and is
+  read-only: `d`, `D`, `s`, `x` and `#` refuse it and the footer and the row
+  menu leave them out.
+- In the staged layout `f` opens the workstream picker instead of cycling the
+  sources. The help overlay says so.
+- `V` and `J` are keys of the inbox now, so an `actions:` entry on `V` or `J`
+  is refused (give it another letter). The free ones are `B F H K N O Q U W Z`
+  and `h l p z`.
+- The footer's last two hints, `enter more` and `? help`, always stay: a row
+  with more hints than fit drops `J jump` first.
+
 ## [0.13.7] - 2026-11-30
 
 Tasks can carry tags, and a task source that lists the new `tag` act lets you

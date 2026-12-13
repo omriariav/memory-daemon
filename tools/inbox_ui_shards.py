@@ -45,6 +45,7 @@ MODULES = {
     "tests.test_inbox_open_with": 0.8,
     "tests.test_inbox_tasks": 0.6,
     "tests.test_inbox_tasks_ui": 30.1,
+    "tests.test_inbox_stages_ui": 16.3,
     "tests.test_inbox_tags_ui": 40.0,
     "tests.test_inbox_word_keys": 3.0,
     "tests.test_inbox_scrollback": 11.0,
@@ -56,6 +57,7 @@ MODULES = {
     "tests.test_inbox_agents_ui": 25.0,
     "tests.test_inbox_start_task_ui": 30.0,
     "tests.test_inbox_away": 30.0,
+    "tests.test_inbox_pane": 38.0,
 }
 
 # Inbox test modules the plain `test` job already runs (they need no Textual).
@@ -65,6 +67,7 @@ PLAIN_ONLY = {
     "tests.test_inbox_launcher",
     "tests.test_inbox_readside",
     "tests.test_inbox_review",
+    "tests.test_inbox_stages",
     "tests.test_inbox_version",
     "tests.test_inbox_watch",
 }

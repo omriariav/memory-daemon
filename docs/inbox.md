@@ -184,6 +184,79 @@ stdin, never in argv, and is untrusted: a command that writes or queries with
 it must treat it as data. A command is never retried by the inbox; a failure
 is cached for 30 s so the pane does not rerun a broken command on every key.
 
+## Pane protocol
+
+`V` peeks at the screen of an agent's pane and `J` jumps to it (see [Peek and
+jump](#peek-and-jump-v-j)). Both run the command configured as `pane:` in
+`inbox.yaml`. There is no default: without `pane:` the inbox runs nothing and
+the keys say "Pane not configured". The command is any program, run without a
+shell (`~` at the start of an argument is expanded). It is called with **no
+extra arguments**, receives one JSON object on stdin and prints one JSON
+object on one line on stdout. One program serves both calls; `action` says
+which:
+
+```json
+{"v": 1, "action": "peek", "item": { ...the item v1 dict, as listed... }}
+{"v": 1, "action": "jump", "item": { ...the item v1 dict, as listed... }}
+```
+
+The `item` is the agent row (`meta.kind: agent` with `meta.pane: true`). The
+inbox never learns the id of the pane: the command finds the pane again from
+the row, and answers `ok: false` when it cannot. The command must use the
+row's `id` to find the pane and treat every other field as untrusted data.
+When the selected row is a task row, the item is the agent row folded into it
+(the staged layout) or started from it (`t`), when that agent row has a pane.
+A Slack, mail or other row that is not a task has no pane, even when a task was
+started from it.
+
+`peek` answers:
+
+```json
+{"v": 1, "ok": true, "title": "build-bot · working", "lines": ["reading page 4 of 9", "..."], "message": null}
+```
+
+`jump` answers:
+
+```json
+{"v": 1, "ok": true, "message": "focused"}
+```
+
+| Field | Type | Rule |
+| --- | --- | --- |
+| `v` | int | required, exactly `1` |
+| `ok` | bool | required; `false` shows `message` instead of the lines (peek) or in a toast (jump) |
+| `lines` | list | `peek` only, optional (empty when left out): strings, the pane's text, top to bottom |
+| `title` | string or null | `peek` only, optional; shown above the lines (cleaned to one line, cut at 80 characters) |
+| `message` | string or null | optional; cleaned to one line and cut at 300 characters. For `jump`, the toast on success; for `peek` with `ok: false`, the reason |
+
+**Caps.** Everything the command prints is untrusted display text (see
+"Untrusted text"). Every line is cleaned to one line (ANSI and OSC escapes,
+control characters and bidi overrides removed; tabs become spaces up to the next
+multiple of 4; leading and inner spaces are kept, so indentation and columns
+survive; the end of the line is stripped) and cut at 200 characters. `title`
+and `message` use `clean_line`, which also collapses runs of spaces. Blank
+lines at the end are dropped (a screen has many) and only the last
+`pane.lines` lines are kept (10 to 80, default 40). The raw output is
+limited to 256 KB: the command's process group is stopped past that and the
+pane shows "response is too large". A wrong type, a missing `v` or `ok`, a
+`lines` that is not a list of strings, or output that is not JSON shows "bad
+response: ..." instead of partial text.
+
+**`peek` must be read-only and `jump` must only focus.** `peek` runs on its
+own, every `pane.refresh_s` seconds while the pane is open and the row stays
+selected. Neither call may type, send, answer a prompt or change anything:
+`jump` moves the focus to the agent's pane and does nothing else, which is why
+it has no confirm dialog and no undo window. The command must exit within
+`timeout_s` (default 10, 2 to 60) or, on `SIGTERM`, stop and wait for any child
+processes it started before it exits. A timeout, a new selection, closing the
+pane, the terminal losing focus and quitting all send `SIGTERM` to the whole
+process group and `SIGKILL` 5 s later, whatever is still running (the same
+handling as the context command). A non-zero exit shows `exit N` and the tail
+of stderr. Item text reaches the command only as JSON on stdin, never in argv.
+**One call runs at a time**: a call is never started while another one runs,
+and nothing is queued behind it. A command is never retried by the inbox; a
+failed `peek` is tried again at most every 10 s while the pane stays open.
+
 ## Actions protocol
 
 `actions:` in `inbox.yaml` adds generic, confirmed write actions, one key each.
@@ -1365,7 +1438,7 @@ argv unchanged for every other caller.)
 
 The key of an `actions:` entry (`p` in the example) runs the flow below on the
 selected item. The key must be a letter the inbox does not use itself; the
-free ones are `h l p z` and `B F H J K N O Q U V W Z`, and
+free ones are `h l p z` and `B F H K N O Q U W Z`, and
 validation refuses any other (and a key or label used twice). `t` is not free
 since 0.13.3: it starts a task from a row (see [Start a task](#start-a-task-t)).
 An old `actions:` entry on `t` is refused with a message that says so; give it
@@ -1472,6 +1545,48 @@ asks again even when one is cached. It needs `summary:` in `inbox.yaml`
 - The summary leaves your machine: the item text goes to the model, like any
   other bridge run. Only configure `summary:` if that is acceptable for the
   items your sources list.
+
+### Peek and jump (`V`, `J`)
+
+An agent row whose source sends `meta.pane: true` has a live pane (a terminal
+tab or window the agent runs in). Two keys work on it, and both need `pane:` in
+`inbox.yaml` (see [Pane protocol](#pane-protocol)); without it they toast "Pane
+not configured". They work on any row that has a pane: an agent row, and a task
+row (a `meta.kind: task` row) that has an agent folded into it (the [staged
+layout](#the-staged-layout)) or started from it (`t`); they use that agent row.
+A Slack or mail row that a task was started from has no `J` and no `V`.
+
+- `V` shows or hides the Peek pane, under the detail pane (so the right column
+  reads detail, peek, context, draft). It opens at once and reads the pane.
+  While it is open and the same row stays selected it reads again every
+  `pane.refresh_s` seconds, one call at a time. A new selection stops the call
+  that runs (`SIGTERM` to its process group, then `SIGKILL` 5 s later) and the
+  old text goes; the new row is read after about 400 ms (moving quickly
+  through the queue reads only where you stop). A row with no pane shows "This
+  row has no pane" and nothing runs; `V` on such a row does not open the pane.
+- The pane is read-only: it has no cursor and no input, and it says
+  `read-only`. `tab` reaches it and `j`/`k`, `g`/`G` scroll it.
+- The text is kept in memory only, for the selected row only. It is dropped
+  when the selection changes, when the pane closes and when the terminal loses
+  focus (the refresh stops until it is back, in a terminal that reports
+  focus). It is never written to disk, to the ops log or to any log, and it is
+  never given to a model: `i`, `I`, `D`, `P` and the outcome pre-fill read the
+  item (and the context sections), not the peek.
+- A failed read is one line in the pane, and the next one comes at most 10 s
+  later.
+- While the Peek pane is not visible (another view, or a screen such as the
+  help or the row menu is open) no peek runs and the text is dropped, and the
+  pane shows "Hidden: it reads again when you are back."; it reads again when
+  you are back.
+- `J` jumps to the agent's pane: the command focuses it in the terminal and
+  types nothing. There is no confirm dialog, no undo window, no mark and no
+  audit-log row: nothing is written. The result is a toast. A second `J` while
+  one runs is refused; a peek that runs is stopped first. "Jump to pane" is
+  also the first entry of the row menu (`enter`, `enter`).
+- `pane.enter: jump` makes `enter` jump on an agent row that has a pane. The
+  menu then opens with `.` (which opens it on every row) and from the `ctrl+p`
+  palette ("Row menu"). On every other row, `enter` still opens the menu. The
+  default is `menu`: `enter` is the same on every row.
 
 ### Mail label filter
 
@@ -1649,6 +1764,7 @@ defaults; a broken one prints every problem and exits 2.
 | `bidi_mode` | `auto` | `logical`, `visual` or `auto` (see below) |
 | `thread_order` | `newest` | `newest` or `oldest`: which message the thread pane lists first (see "Thread order") |
 | `work_week` | unset | `{start: <weekday>, days: <1-7>}`, the same shape as the daemon's `memory.work_week`: `start` (required, `monday` to `sunday`, any case) is the first day of your week, `days` (default `5`) how many days work. Unset, `THIS WEEK` in the Tasks view is the next 7 days. Set, it is the days after today and before the next `start` day (on a Wednesday with `sunday`: Thursday to Saturday), anything later is `LATER`, the due cell names a weekday only inside `THIS WEEK`, the `s` picker's `Next Sunday` becomes `Next week` (the next `start` day), and the picker adds `Next work day` (`days` is how many days from `start` work). `days` has no other use yet. A bad value is a settings error |
+| `tasks` | `{layout: dates}` | `{layout: dates\|stages, workstreams: [tag, ...], stall_min: <1-1440>}`, every key optional. `layout` picks the Tasks view's layout: `dates` (the default, the six date sections) or `stages` (see [The staged layout](#the-staged-layout)). `workstreams` are the tags that `f` lists first in the staged layout (lower-case letters, digits and `-`, at most 20). `stall_min` (default 30) is how many minutes an idle, unfinished agent may sit before its chip turns to the warning colour. A bad value is a settings error |
 | `strip_lines` | `4` | 1 to 12: how many status lines the [sessions strip](#the-sessions-strip) shows before `+N more · 6` |
 | `gmail_account` | `0` | integer >= 0: the `/mail/u/N/` index in Gmail links, for when the account is not your first signed-in one |
 | `show_rsvp_replies` | `false` | `true` lists the calendar events of kind `rsvp` (other people answering your invites, shown as `RSVP: <title>`); by default they are left out before the newest row per event is chosen, so the event shows its latest non-RSVP change (`new`, `update` or `cancel`). New, updated and cancelled invites are not affected |
@@ -1657,6 +1773,7 @@ defaults; a broken one prints every problem and exits 2.
 | `rsvp` | off | calendar RSVP through the Claude bridge (below) |
 | `save` | off | the command `m` runs to save an item (below) |
 | `context` | off | the command the Context pane (`c`) runs (below) |
+| `pane` | off | the command `V` (peek) and `J` (jump) run, and what `enter` does on an agent row (below) |
 | `actions` | none | custom confirmed write actions, one key each (below) |
 | `summary` | off | the AI summary (`i`) through the Claude bridge (below) |
 | `send` | off | real Slack send for replies and nudges; `mode` send / draft / both (see "Slack send" and "Draft and copy") |
@@ -1717,6 +1834,13 @@ See [Actions protocol](#actions-protocol).
 `context:` (no default; omit it and the Context pane is off): `argv` (list, no
 shell) and `timeout_s` (2 to 60, default 20; a timeout stops the command with
 `SIGTERM`, then `SIGKILL` 5 s later). See [Context protocol](#context-protocol).
+
+`pane:` (no default; omit it and `V` and `J` are off): `argv` (list, no
+shell), `timeout_s` (2 to 60, default 10), `refresh_s` (1 to 30, default 3: how
+often an open peek is read again), `lines` (10 to 80, default 40: how many of
+the last lines the peek keeps) and `enter` (`menu`, the default, or `jump`:
+what `enter` does on an agent row that has a pane, see [Peek and
+jump](#peek-and-jump-v-j)). See [Pane protocol](#pane-protocol).
 
 `summary:` (no default; omit it and the summary is off; `summary: {}` enables
 it with these defaults):
@@ -1808,7 +1932,7 @@ strip sit on top; `1` to `6` switch the view.
 | --- | --- |
 | `1` Inbox | `URGENT` (urgent rows, and Feed rows a rule promotes), `I OWE` (`needs_reply` rows, pending invites included, soonest invite first) and `NUDGE DUE` (waiting rows that can be nudged and have a stored nudge draft). The three groups are always listed, with a dash when empty. A fourth, `DUE TODAY`, follows them when there are overdue or due-today [tasks](#tasks) (todos and decisions, by due date). A fifth, `REVIEW`, lists captures the store refused as near-duplicates (see [Review rows](#review-rows)), newest first, when there are any. |
 | `2` Waiting | the `waiting` rows by person (the item's `sender`, compared without case), the person with the oldest open ask first and each person's oldest ask first. A group header reads `NAME  3 open · oldest 2d`. A bookmark (`meta.via` starting with `track_reaction`, or `meta.cls` `bookmarked`) goes to a last group, `TRACKING`. |
-| `3` Tasks | the task rows of the command sources, by due date (see [Tasks](#tasks)). The tab counts the overdue and due-today ones: `3 Tasks 4`. |
+| `3` Tasks | the task rows of the command sources, by due date (see [Tasks](#tasks)). The tab counts the overdue and due-today ones: `3 Tasks 4`. With `tasks: {layout: stages}` the view is grouped by whose move it is instead, and the tab shows two numbers: `3 Tasks 3 · 2 due` (see [The staged layout](#the-staged-layout)). |
 | `4` Feed | every `fyi` row, by routine (see [Feed](#feed)). |
 | `5` Health | the daemon's state (see [Health](#health)). |
 | `6` Agents | every `meta.kind: agent` row, grouped `NEEDS YOU`, `WORKING` and `DONE` (see [Agents](#agents)). |
@@ -1851,6 +1975,16 @@ absent), and `old rules` (`meta.rules_stale` true). The rows are the same
 objects as in the other views, so the row menu, the keys and the undo work as
 on any row. Agents honours the Feed's mute: an agent row that a Feed rule hides
 (a `hide` rule, see [Feed](#feed)) is hidden here too.
+
+A row may also send these optional `meta` keys (read defensively: missing or
+the wrong type is absent): `display` (the name to show instead of `name`, up
+to 40 characters), `live_state` (`working`, `blocked`, `done`, `error` or
+`idle`), `blocked_kind` (`permission`, `question` or `auth`), `step` (the
+current step, one line, up to 120 characters), `state_at` (epoch seconds, when
+`live_state` last changed), `output` (the final summary, one line, up to 300
+characters), `stalled` (true: no update for a while), `pane` (a pane exists: `V` peeks at it and `J` jumps to
+it, see [Peek and jump](#peek-and-jump-v-j)) and `returnable` (the source would take a
+comment back now).
 
 An agent row that waits for you (section `urgent` or `needs_reply`) is in the
 Inbox as well, as any such row is. An agent row that does not (a `fyi` row:
@@ -1900,6 +2034,14 @@ title) whose `meta` says so:
 | `source_ids` | `[strings]` |
 | `last_activity` | optional one line (up to 200 characters): the task's last activity, read by [Remind me](#remind-me) |
 | `updated` | optional `"YYYY-MM-DD"` or epoch seconds: used for the last activity when there is no `last_activity` (`meta.last_seen_ts` is the next fallback) |
+| `waiting_on` | optional string: who or what the task waits on (up to 60 characters). A tag `waiting` (reads as `someone`) or `waiting-<slug>` (`waiting-it-desk` reads `it desk`) says the same |
+| `closed_on`, `closed_at` | optional `"YYYY-MM-DD"` and epoch seconds: the task was closed that day. A row with either is a closed row: read-only, and never overdue or due today. `closed_on` falls back to the local day of `closed_at` |
+| `outcome` | optional string: the closing note of a closed row (one line, up to 300 characters) |
+| `priority` | optional integer 0 to 4, 0 the highest; anything else reads as absent |
+| `delegated_to` | optional string: the `id` of the agent row the task was handed to |
+
+The optional keys are read defensively, like `tags`: a missing or wrong-typed
+value is absent, never an error.
 
 `link` is the item's own field. Task rows never appear in the Feed, in Waiting
 or in the Inbox's URGENT, I OWE and NUDGE DUE. Their text is untrusted display
@@ -1971,6 +2113,71 @@ row menu `Tags…` only on a task whose source lists `tag`.
 `Next work day` is the first day after today that is one of the `work_week`
 work days (`start` and the `days - 1` days after it): with `sunday` and `5`, on
 a Thursday it is Sunday.
+
+### The staged layout
+
+With `tasks: {layout: stages}` view `3` is grouped by whose move it is, and a
+task that was handed to an agent is one row with the agent on it. Without the
+setting the view is the date layout above, unchanged. The stages, in this
+order (empty ones are hidden):
+
+| Stage | Holds |
+| --- | --- |
+| `NEEDS ME` | an agent that is blocked or in error (`blocked: permission`, `blocked: question`, `blocked: auth`, `error`; the oldest first), an agent that finished (`meta.state` `completed` or `done`) and waits for a sign-off (`sign off`), a note an agent queued for your approval (`approve note`), and every decision (`decide`). Decisions due today or overdue come before sign-offs, the other decisions after them (by due date, then age) |
+| `MINE` | the other todos: overdue (oldest due first), due today, then by `meta.priority` (0 first), due date (none last) and creation date |
+| `DELEGATED` | a todo or an agent that is still running. An idle, unfinished agent (or one whose `live_state` is `done` while its card is not completed) stays here; it shows `idle 12m` and turns to the warning colour after `tasks.stall_min`, or at once when the row sends `meta.stalled: true`. Stalled ones first, then the longest running |
+| `WAITING ON OTHERS` | a todo with `meta.waiting_on`, or a `waiting` or `waiting-<slug>` tag: `waiting 6d` (the age of the task); the oldest first |
+| `DONE TODAY` | a task row closed today (`meta.closed_on`; `closed 09:12` from `meta.closed_at`) and an agent row closed today (a closed agent row is one with `meta.bucket: done`; the day is `meta.closed_at` when sent, else the row's own time); newest first |
+
+A row goes to the first stage whose rule fits, in the order of the table of
+rules: closed today, then an agent that is blocked or in error, then an agent
+that finished, then a decision, then a running agent, then waiting, then
+mine. An agent also waits for you when its row has no `live_state` and the
+Agents view would list it under `NEEDS YOU` (`meta.bucket` `needs_you`, else
+the section `urgent` or `needs_reply`); a `live_state` of `working` always
+wins over that.
+
+**The join.** An agent row is folded into a task row when its
+`meta.source_key` is the task's id (the task launcher writes it), or when the
+task's `meta.delegated_to` is the agent row's id. Per task the newest open
+card is shown, else the newest finished one. A closed card joins only a
+closed row; a closed row never folds a card that is blocked, in error,
+running or waiting for a sign-off. An agent that waits for you is never
+folded away: when it is not the card shown on its task row, or its task is
+not listed, it is a row of its own. The agent rows stay normal rows in view
+`6`, and in the Inbox when they wait for you; only view `3` folds them. An
+agent row that no task claims is a row of its own (`●`).
+
+A row whose `meta.kind` is `agent_note` (a note an agent queued for your
+approval; `meta.name` is the agent) counts as an agent row for the stages
+only: it is a `NEEDS ME` row of its own, never folded into a task, and the
+other views list it as before.
+
+A row reads like a task row, with the stage cell (`sign off`, `decide`,
+`blocked: permission`, the due cell, `waiting 6d`, `closed 09:12`) where the
+due cell was. Under it the agent chip (`▶ name · role · state · "step"`, the
+card's `meta.display` when it sends one), the people and the tags. The detail
+pane adds, each only when it has something to show: `Stage`, `Agent` (name and
+role), `Model`, `State` (the live state and its age), `Step`, `Output`,
+`Waiting on`, and `Closed` with the `Outcome` for a row closed today.
+
+A row closed today is read-only: `d`, `D`, `s`, `x` and `#` say so and send
+nothing, and the footer and the row menu leave them out. A closed row never
+counts as overdue or due today, and the date layout does not list it.
+
+**Workstreams.** `f` opens a picker: `All`, then the tags found on the rows of
+the view with how many rows carry each (the `tasks.workstreams` tags first, in
+that order; the other tags marked `other` when some are configured). The
+choice filters the view and shows as `[#tag]` in its title; `esc` or `f` then
+`All` clears it. It is saved in the state file (`prefs`). A joined agent
+follows its task's tags; an agent row with no task has none and shows only
+under `All`. The first tab number does not follow the filter.
+
+A row closed today may carry no tags, so a workstream filter hides it.
+
+**The tab.** `3 Tasks 3 · 2 due`: the rows in `NEEDS ME`, then the open todos
+and decisions that are overdue or due today (the number the date layout
+shows).
 
 ### Remind me
 
@@ -2148,7 +2355,8 @@ At most 10 heartbeats. The files are only `stat`ed.
 
 Five verbs carry the day: `a` approve, `d` done, `s` later, `t` task and `o`
 open. `enter` opens a menu of everything else the selected row can do. The
-footer shows at most these hints (seven at most, and a row can have all seven):
+footer shows at most these hints (seven at most; the last two, `enter more` and
+`? help`, always stay, so a crowded footer drops `J jump` first):
 
 | Hint | Shown when |
 | --- | --- |
@@ -2158,7 +2366,8 @@ footer shows at most these hints (seven at most, and a row can have all seven):
 | `# tags` | on a task row whose source lists `tag` |
 | `t task` | `task_launcher:` is set and the row can start a task (not a digest, saved, review or agent row, an invite or an alert, and not a row whose task is still running) |
 | `o open` | the row has a link, or `slack_open:` gives it one, or the task started from it has finished and has a report link |
-| `enter more` | always |
+| `J jump` | `pane:` is set and the row has a pane (see [Peek and jump](#peek-and-jump-v-j)) |
+| `enter more` | always (with `pane.enter: jump`, on an agent row with a pane: `enter jump` and `. menu`) |
 | `? help` | always |
 
 What the three verbs do by row:
@@ -2205,6 +2414,11 @@ It calls the same methods as the keys, so nothing about an action changes.
   are only in the palette and the help, and keep their keys.
 - `tab` switches pane. On a Feed row `tab` moves to the details (`enter`
   used to; it opens the menu now).
+- `.` opens the same menu on any row. It matters with `pane.enter: jump`,
+  where `enter` jumps on an agent row that has a pane (see [Peek and
+  jump](#peek-and-jump-v-j)).
+- On a row that has a pane (with `pane:` set) the first entry is `J` "Jump to
+  pane", and `V` "Peek at pane" is listed under Open and copy.
 
 Every key listed below still works as before.
 
@@ -2223,7 +2437,8 @@ rules, `y` copy the item, `Y` copy its group,
 `w` waits on, `!` relay and `D` draft for me, and in a row whose source lists `mute` `x` also mutes the conversation (all in [Acts](#acts)),
 `L` audit log (the ops log with acts on), `b` Hebrew order, `v` thread order (newest or oldest first;
 saved), `ctrl+t` theme, `ctrl+p` palette, `?` help,
-`q` quit.
+`q` quit. With `pane:` set, `V` peeks at an agent's pane, `J` jumps to it and
+`.` always opens the row menu (see [Peek and jump](#peek-and-jump-v-j)).
 
 Up to 0.8 `1`-`4` jumped to a section and `S` opened a Saved screen; `[`/`]`
 and the Feed replace them.
@@ -2380,6 +2595,16 @@ header and the help overlay show the inbox version.
 - The Context pane and the summary are read-only and never ask for
   confirmation. The context command is yours and must be read-only; the summary
   runs the bridge with no tools at all and treats item text as data.
+- Peek and jump (`pane:`) are read-only and never ask for confirmation. `V`
+  reads the screen of an agent's pane every few seconds, one call at a time,
+  only while its pane is open and the row stays selected; the text is cleaned,
+  capped, kept in memory for that row only, dropped on a selection change, on
+  close and when the terminal loses focus, never written anywhere and never
+  given to a model (`i`, `I`, `D`, `P` and the outcome pre-fill do not see it).
+  `J` only focuses: it types nothing and changes nothing, so it has no confirm,
+  no undo window and no mark. The `pane:` command is yours and must obey that;
+  it runs without a shell, gets the item on stdin only, and a timeout or quit
+  stops its whole process group.
 - Every action lands in the audit log (`L`).
 - Acts (0.10.0) are off until a source lists `acts:`. They go out only after
   the undo window, from a worker, to the command you configured, with the item

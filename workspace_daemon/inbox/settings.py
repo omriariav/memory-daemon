@@ -11,7 +11,8 @@ from pathlib import Path
 
 import yaml
 
-from . import acts, feedrules, health, invites, sources, tasks, themes
+from . import (acts, feedrules, health, invites, sources, stages, tasks,
+               themes)
 from .views import DEFAULT_WINDOW_H
 
 FILE_NAME = "inbox.yaml"
@@ -25,8 +26,11 @@ TOP_KEYS = ("poll_interval_s", "watch_interval_s", "theme", "bidi_mode", "thread
             "summary", "actions", "send", "react", "polish", "copy", "team",
             "slack_open", "show_rsvp_replies", "feed", "health",
             "done_reaction", "nudge_template", "open_with", "strip_lines",
-            "task_launcher", "work_week")
+            "task_launcher", "work_week", "tasks", "pane")
 FEED_KEYS = ("window_h", "rules")
+TASKS_KEYS = ("layout", "workstreams", "stall_min")
+TASK_LAYOUTS = ("dates", "stages")
+WORKSTREAMS_MAX = 20
 HEALTH_KEYS = ("heartbeats",)
 HEARTBEAT_KEYS = ("name", "path", "stale_min", "hours")
 HEARTBEAT_NAME = re.compile(r"^[\w.-]{1,24}$")
@@ -66,13 +70,16 @@ DEFAULT_TASK_EFFORTS = ("low", "medium", "high")
 DEFAULT_TASK_TIMEOUT_S = 30
 DEFAULT_TASK_DRAFT_TIMEOUT_S = 90
 CONTEXT_KEYS = ("argv", "timeout_s")
+PANE_KEYS = ("argv", "timeout_s", "refresh_s", "lines", "enter")
+PANE_ENTER = ("menu", "jump")
 SUMMARY_KEYS = ("model", "timeout_s", "max_budget_usd")
 # Every letter the inbox binds to a key of its own (app.InboxApp.BINDINGS; a
 # test keeps this list equal to it). An `actions:` key must be another letter.
-RESERVED_KEYS = frozenset("jkgGfaedsnortLbyYRXTmcCiIASquvEPxMwD")
+RESERVED_KEYS = frozenset("jkgGfaedsnortLbyYRXTmcCiIASquvEPxMwD"
+                          "VJ")
 # Bound keys that are not letters (an `actions:` key must be a letter, so
 # these can never clash; listed so the docs and a test can name them).
-RESERVED_NONLETTER_KEYS = frozenset("!><")
+RESERVED_NONLETTER_KEYS = frozenset("!><.")
 ACTION_KEY_CHOICES = tuple(sorted(
     c for c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
     if c not in RESERVED_KEYS))
@@ -98,6 +105,9 @@ DEFAULT_POLISH_CACHE_H = 24
 MAX_TONE_ARGS_CHARS = 4000
 DEFAULT_SAVE_TIMEOUT_S = 30
 DEFAULT_CONTEXT_TIMEOUT_S = 20
+DEFAULT_PANE_TIMEOUT_S = 10
+DEFAULT_PANE_REFRESH_S = 3
+DEFAULT_PANE_LINES = 40
 DEFAULT_ACTION_TIMEOUT_S = 60
 DEFAULT_SUMMARY_TIMEOUT_S = 90
 DEFAULT_SUMMARY_BUDGET_USD = 0.05
@@ -120,6 +130,7 @@ DEFAULTS = {
     "rsvp": None,   # no default: RSVP stays off until configured
     "save": None,   # no default: save stays off until configured
     "context": None,   # no default: the Context pane needs a command
+    "pane": None,      # no default: peek (V) and jump (J) need a command
     "summary": None,   # no default: the AI summary stays off until configured
     "actions": [],     # no default: no custom action until configured
     "send": None,      # no default: replies and nudges are demo-only until set
@@ -135,6 +146,8 @@ DEFAULTS = {
     "feed": {"window_h": DEFAULT_WINDOW_H, "rules": []},
     "strip_lines": 4,   # sessions strip: status lines shown before "+N more"
     "work_week": None,   # no default: THIS WEEK is the next 7 days
+    "tasks": {"layout": "dates", "workstreams": [],
+              "stall_min": stages.STALL_MIN_DEFAULT},
     "task_launcher": None,   # no default: `t` says "no task launcher configured"
     "health": {"heartbeats": []},
 }
@@ -197,6 +210,56 @@ def _check_work_week(raw, problems):
     return None if bad else {"start": name, "days": days}
 
 
+def _check_tasks(raw, problems):
+    """`tasks: {layout: dates|stages, workstreams: [tag, ...], stall_min: n}`.
+    Every key is optional. `workstreams` are lower-kebab tags (a leading `#`
+    is dropped, the case is folded, a repeat counts once)."""
+    out = {"layout": "dates", "workstreams": [],
+           "stall_min": stages.STALL_MIN_DEFAULT}
+    if raw is None:
+        return out
+    if not isinstance(raw, dict):
+        problems.append("tasks must be a mapping: "
+                        "{layout: dates|stages, workstreams: [...], "
+                        "stall_min: <minutes>}")
+        return out
+    for key in raw:
+        if key not in TASKS_KEYS:
+            problems.append(f"tasks: unknown key '{key}'")
+    layout = raw.get("layout", "dates")
+    if layout not in TASK_LAYOUTS:
+        problems.append(f"tasks.layout must be one of "
+                        f"{', '.join(TASK_LAYOUTS)}")
+    else:
+        out["layout"] = layout
+    low, high = stages.STALL_MIN_RANGE
+    stall = raw.get("stall_min", stages.STALL_MIN_DEFAULT)
+    if not isinstance(stall, int) or isinstance(stall, bool) \
+            or not low <= stall <= high:
+        problems.append(f"tasks.stall_min must be an integer from {low} "
+                        f"to {high}")
+    else:
+        out["stall_min"] = stall
+    names = raw.get("workstreams", [])
+    if not isinstance(names, list) or len(names) > WORKSTREAMS_MAX:
+        problems.append(f"tasks.workstreams must be a list of at most "
+                        f"{WORKSTREAMS_MAX} tags")
+        return out
+    tags = []
+    for name in names:
+        tag = (name.strip().lstrip("#").lower()
+               if isinstance(name, str) else None)
+        if (tag is None or len(tag) > tasks.TAG_MAX
+                or not tasks._TAG.match(tag)):
+            problems.append("tasks.workstreams: each entry must be a tag "
+                            "(lower-case letters, digits and -)")
+            return out
+        if tag not in tags:
+            tags.append(tag)
+    out["workstreams"] = tags
+    return out
+
+
 def validate(raw):
     """Normalised settings from a parsed document, or SettingsError."""
     if not isinstance(raw, dict):
@@ -246,6 +309,7 @@ def validate(raw):
         out["strip_lines"] = lines
 
     out["work_week"] = _check_work_week(raw.get("work_week"), problems)
+    out["tasks"] = _check_tasks(raw.get("tasks"), problems)
 
     account = raw.get("gmail_account", DEFAULTS["gmail_account"])
     if not isinstance(account, int) or isinstance(account, bool) or account < 0:
@@ -263,6 +327,7 @@ def validate(raw):
     out["rsvp"] = _check_rsvp(raw.get("rsvp"), problems)
     out["save"] = _check_save(raw.get("save"), problems)
     out["context"] = _check_context(raw.get("context"), problems)
+    out["pane"] = _check_pane(raw.get("pane"), problems)
     out["summary"] = _check_summary(raw.get("summary"), problems)
     out["actions"] = _check_actions(raw.get("actions"), problems)
     out["send"] = _check_send(raw.get("send"), problems)
@@ -612,6 +677,41 @@ def _check_context(raw, problems):
     if len(problems) > start:
         return None
     return {"argv": list(argv), "timeout_s": float(timeout)}
+
+
+def _check_pane(raw, problems):
+    """The `pane:` block as a clean dict, or None (absent or invalid)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        problems.append("pane must be a mapping")
+        return None
+    start = len(problems)
+    for key in raw:
+        if key not in PANE_KEYS:
+            problems.append(f"pane: unknown key '{key}'")
+    argv = raw.get("argv")
+    if (not isinstance(argv, list) or not argv
+            or not all(isinstance(a, str) and a for a in argv)):
+        problems.append("pane.argv must be a non-empty list of strings "
+                        "(no shell)")
+    timeout = raw.get("timeout_s", DEFAULT_PANE_TIMEOUT_S)
+    if not _num(timeout) or not 2 <= timeout <= 60:
+        problems.append("pane.timeout_s must be 2 to 60")
+    refresh = raw.get("refresh_s", DEFAULT_PANE_REFRESH_S)
+    if not _num(refresh) or not 1 <= refresh <= 30:
+        problems.append("pane.refresh_s must be 1 to 30")
+    lines = raw.get("lines", DEFAULT_PANE_LINES)
+    if (not isinstance(lines, int) or isinstance(lines, bool)
+            or not 10 <= lines <= 80):
+        problems.append("pane.lines must be an integer from 10 to 80")
+    enter = raw.get("enter", "menu")
+    if not isinstance(enter, str) or enter not in PANE_ENTER:
+        problems.append("pane.enter must be menu or jump")
+    if len(problems) > start:
+        return None
+    return {"argv": list(argv), "timeout_s": float(timeout),
+            "refresh_s": float(refresh), "lines": lines, "enter": enter}
 
 
 def _check_summary(raw, problems):

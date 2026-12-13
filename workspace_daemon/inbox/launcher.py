@@ -464,10 +464,12 @@ def card_of(item):
     state = text("state").replace("_", " ")
     completed = (meta.get("state") in COMPLETED_STATES
                  or bucket == "done")
-    if not state:
+    if not state and isinstance(bucket, str):
         state = {"needs_you": "needs you", "working": "working",
                  "done": "done"}.get(bucket, "")
-    return Card(sk, text("name", item.who), text("role"), state, completed,
+    # `display` (the name to show) wins over `name` in the badge, the toasts
+    # and the menu, which all read the card's name.
+    return Card(sk, text("display") or text("name", item.who), text("role"), state, completed,
                 item.link if itm.valid_link(item.link) else None)
 
 
