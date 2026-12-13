@@ -5,7 +5,6 @@ import re
 import unicodedata
 from pathlib import Path
 from string import Formatter
-from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
@@ -1737,12 +1736,13 @@ def _validate_calendar_cache(rid, cfg):
             f"{rid}: maintenance.events_window_days must be a number "
             "from 0 (no event diff) to 31"
         )
-    if "timezone" in cfg:
+    if "timezone" in cfg and cfg["timezone"] != "local":
         try:
             ZoneInfo(cfg["timezone"])
         except (TypeError, ValueError, ZoneInfoNotFoundError):
             problems.append(
-                f"{rid}: maintenance.timezone must be a valid IANA timezone"
+                f"{rid}: maintenance.timezone must be a valid IANA timezone "
+                "or 'local'"
             )
     domains = cfg.get("internal_domains", [])
     if not _str_list(domains) or any(
@@ -2673,11 +2673,7 @@ def _validate_mila_match(source, prefix):
                 )
             if match.get("provider") == "ollama":
                 base_url = match.get("base_url", local_llm.DEFAULT_BASE_URL)
-                host = urlparse(base_url).hostname if isinstance(base_url, str) else None
-                scheme = urlparse(base_url).scheme if isinstance(base_url, str) else None
-                if scheme not in ("http", "https") or host not in (
-                    "localhost", "127.0.0.1", "::1"
-                ):
+                if not local_llm.is_loopback_url(base_url):
                     problems.append(
                         f"{prefix}.match.base_url must be an http(s) URL on "
                         "localhost (transcripts must stay on this machine)"

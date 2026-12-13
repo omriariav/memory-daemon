@@ -1267,6 +1267,26 @@ class RunnerTest(unittest.TestCase):
         self.connector.errors = lambda tool, a: False
         self.assertEqual(runner.run(self.base, [spec])["processed"], 1)
 
+    def test_near_duplicate_skip_does_not_hold_the_cursor(self):
+        # #68: the store's near-duplicate refusal (exit 2) is an already
+        # captured outcome. A real memory failure holds the cursor at the
+        # thread; the same thread skipped as a near-duplicate must release it.
+        spec = routine(self.base / "vault")
+        spec["memory"] = {"store": "/store", "type": "note"}
+        held = gmail_mcp._rfc3339(T3)
+        with mock.patch.object(
+                memory_sink, "capture", side_effect=RuntimeError("store down")):
+            totals = runner.run(self.base, [spec])
+        self.assertEqual(totals["errors"], 1)
+        self.assertEqual(self.cursor(spec), held)
+        outcome = {"memory": "duplicate_skipped", "memory_entry_id": None,
+                   "memory_duplicate_of": "2026-01-02-example-entry-one"}
+        with mock.patch.object(
+                memory_sink, "capture", return_value=outcome):
+            totals = runner.run(self.base, [spec])
+        self.assertEqual((totals["processed"], totals["errors"]), (1, 0))
+        self.assertNotEqual(self.cursor(spec), held)
+
     def test_listing_failure_holds_the_cursor(self):
         spec = routine(self.base / "vault")
         self.connector.search = lambda a: "garbage"

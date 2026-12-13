@@ -26,6 +26,7 @@ Validation discipline (nothing model-invented reaches the store unchecked):
   government-ID-like numbers are replaced by `[ID]` before any model call and
   before saving (`memory.redact_ids`); see personal.py
 """
+import contextlib
 import datetime
 import json
 import re
@@ -38,6 +39,7 @@ from . import action_review_queue
 from . import claude_bridge
 from . import due_phrases
 from . import identity as identity_providers
+from . import meeting_merge
 from . import owner_todos
 from . import person_resolver
 from . import personal
@@ -49,6 +51,10 @@ MEMORY_TYPES = {
     "event", "decision", "todo", "pending-decision", "1on1", "hiring",
     "incident", "achievement", "feedback", "meeting", "note", "summary",
 }
+# What a routine may be configured to capture as. "summary" is a digest the
+# store files apart, never a capture; a model that answers it is coerced to
+# "note" in capture() (see #69), so MEMORY_TYPES still lists it.
+CAPTURE_TYPES = MEMORY_TYPES - {"summary"}
 AUTO_TAG = "auto-captured"
 # The CLI never rewrites these in place (it refuses and asks for a linked
 # outcome entry), so the hand-logged guard leaves them on the regular path.
@@ -91,7 +97,7 @@ other text, with exactly these keys:
             If the note contains the standalone line
             "{no_owner_action_marker}", set this false.
   "type": one of: event, decision, todo, pending-decision, 1on1, hiring,
-          incident, achievement, feedback, meeting, note, summary
+          incident, achievement, feedback, meeting, note
           (use "meeting" only for an actual meeting record; an email report or
           channel discussion is a "note", "decision", or "event"; use "todo"
           or "pending-decision" only when owner_attention is true)
@@ -394,6 +400,7 @@ def validate(routine):
         "extract_model", "owner_todos", "person_briefs",
         "person_resolver", "person_resolver_timeout", "internal_domains",
         "person_alias_lookup", "work_week", "due_dates",
+        "max_error_attempts", "extraction_may_veto",
     }
     if unknown:
         problems.append(
@@ -403,10 +410,11 @@ def validate(routine):
     if not store or not str(store).startswith("/"):
         problems.append(f"{rid}: memory.store must be an absolute path to the store instance")
     etype = cfg.get("type", "note")
-    if etype not in MEMORY_TYPES:
+    if etype not in CAPTURE_TYPES:
         problems.append(
-            f"{rid}: memory.type {etype!r} is not a known entry type "
-            f"({', '.join(sorted(MEMORY_TYPES))})"
+            f"{rid}: memory.type {etype!r} is not a known capture type "
+            f"({', '.join(sorted(CAPTURE_TYPES))}); summaries are digests, "
+            "not captures"
         )
     tags = cfg.get("tags")
     if tags is not None and not isinstance(tags, list):
@@ -422,13 +430,28 @@ def validate(routine):
         problems.append(f"{rid}: memory.person_alias_lookup must be true or false")
     if "due_dates" in cfg and not isinstance(cfg["due_dates"], bool):
         problems.append(f"{rid}: memory.due_dates must be true or false")
+    if "extraction_may_veto" in cfg and not isinstance(
+        cfg["extraction_may_veto"], bool
+    ):
+        problems.append(
+            f"{rid}: memory.extraction_may_veto must be true or false"
+        )
+    attempts = cfg.get("max_error_attempts")
+    if "max_error_attempts" in cfg and (
+        not isinstance(attempts, int) or isinstance(attempts, bool)
+        or attempts < 1
+    ):
+        problems.append(
+            f"{rid}: memory.max_error_attempts must be a whole number "
+            "of at least 1"
+        )
     problems.extend(due_phrases.validate(cfg, rid))
     problems.extend(identity_providers.validate(cfg, rid))
     problems.extend(personal.validate(cfg, rid))
     problems.extend(owner_todos.validate(cfg, rid))
     problems.extend(person_resolver.validate(cfg, rid))
     from . import person_briefs  # late import: person_briefs imports this module
-    problems.extend(person_briefs.validate(cfg, rid, MEMORY_TYPES))
+    problems.extend(person_briefs.validate(cfg, rid, CAPTURE_TYPES))
     confirmed = cfg.get("operator_confirmed_source_ids")
     if confirmed is not None and (
         not isinstance(confirmed, list)
@@ -487,48 +510,66 @@ def _head_and_tail(output, limit=300):
     return f"{text[:limit]} … {text[-limit:]}"
 
 
-def _store_entries(store, needles=()):
+def _store_entries(store, needles=(), cache=None):
     """Yield (frontmatter, body) for every entry file in the default store and
     every graph store. Files without a readable frontmatter mapping are skipped.
     With `needles`, a file whose raw text contains none of them is skipped
     before YAML parsing (callers match the exact value afterwards, so the
     result is the same, only cheaper).
+    With a `cache` dict (one per capture, before its own write), the file
+    list, each file's text and each parsed entry are read at most once across
+    the calls that share it.
     Raises OSError, UnicodeError or yaml.YAMLError on an unreadable file."""
-    root = Path(store)
-    entry_roots = [root / "memory" / "entries"]
-    graphs = root / "memory-graphs"
-    if graphs.is_dir():
-        entry_roots.extend(
-            path / "entries"
-            for path in graphs.iterdir()
-            if path.is_dir()
-        )
-    paths = [
-        path
-        for entry_root in entry_roots
-        if entry_root.is_dir()
-        for path in entry_root.rglob("*.md")
-        if path.is_file()
-    ]
+    paths = cache.get("paths") if cache is not None else None
+    if paths is None:
+        root = Path(store)
+        entry_roots = [root / "memory" / "entries"]
+        graphs = root / "memory-graphs"
+        if graphs.is_dir():
+            entry_roots.extend(
+                path / "entries"
+                for path in graphs.iterdir()
+                if path.is_dir()
+            )
+        paths = [
+            path
+            for entry_root in entry_roots
+            if entry_root.is_dir()
+            for path in entry_root.rglob("*.md")
+            if path.is_file()
+        ]
+        if cache is not None:
+            cache["paths"] = paths
+    texts = cache.setdefault("raw", {}) if cache is not None else {}
+    parsed = cache.setdefault("parsed", {}) if cache is not None else {}
     for path in paths:
         try:
-            raw = path.read_text(encoding="utf-8")
+            raw = texts.get(path)
+            if raw is None:
+                raw = path.read_text(encoding="utf-8")
+                if cache is not None:
+                    texts[path] = raw
             # Matches the raw text, so a source id that YAML writes escaped
             # would be missed; accepted for slack, gmail and gdrive ids.
             if needles and not any(needle in raw for needle in needles):
                 continue
-            if not raw.startswith("---"):
-                continue
-            parts = raw.split("---", 2)
-            if len(parts) != 3:
-                continue
-            frontmatter = yaml.safe_load(parts[1]) or {}
+            if path in parsed:
+                entry = parsed[path]
+            else:
+                entry = None
+                if raw.startswith("---"):
+                    parts = raw.split("---", 2)
+                    if len(parts) == 3:
+                        frontmatter = yaml.safe_load(parts[1]) or {}
+                        if isinstance(frontmatter, dict):
+                            entry = (frontmatter, parts[2])
+                if cache is not None:
+                    parsed[path] = entry
         except (OSError, UnicodeError, yaml.YAMLError) as exc:
             exc.store_path = str(path)  # for a diagnostic; same exception
             raise
-        if not isinstance(frontmatter, dict):
-            continue
-        yield frontmatter, parts[2]
+        if entry is not None:
+            yield entry
 
 
 def _carries_source_id(frontmatter, source_id):
@@ -563,7 +604,7 @@ def entries_with_source_ids(store, source_ids, prefix=False):
     return found
 
 
-def _followed_ids(store, entry_ids):
+def _followed_ids(store, entry_ids, cache=None):
     """The subset of `entry_ids` that some entry lists in its `follows`.
 
     The CLI's chain index calls an open todo / pending decision resolved once
@@ -572,7 +613,7 @@ def _followed_ids(store, entry_ids):
     """
     wanted = set(entry_ids)
     followed = set()
-    for frontmatter, _ in _store_entries(store, needles=wanted):
+    for frontmatter, _ in _store_entries(store, needles=wanted, cache=cache):
         follows = frontmatter.get("follows") or []
         if isinstance(follows, list):
             followed.update(wanted.intersection(
@@ -580,7 +621,7 @@ def _followed_ids(store, entry_ids):
     return followed
 
 
-def capture_guard(store, source_id, etype, rid=None):
+def capture_guard(store, source_id, etype, rid=None, cache=None):
     """Decide whether a capture of `etype` must use the derived `:auto` id.
 
     Returns (use_auto, hand_logged_ids). The guard keys on AUTO_TAG: daemon
@@ -612,7 +653,8 @@ def capture_guard(store, source_id, etype, rid=None):
     plain = []
     sticky = False
     try:
-        for frontmatter, _ in _store_entries(store, needles=(source_id,)):
+        for frontmatter, _ in _store_entries(
+                store, needles=(source_id,), cache=cache):
             tags = frontmatter.get("tags")
             tagged = isinstance(tags, list) and AUTO_TAG in tags
             if _carries_source_id(frontmatter, auto_id):
@@ -625,7 +667,8 @@ def capture_guard(store, source_id, etype, rid=None):
             entry_id for entry_id, kind, _ in plain
             if kind in OPEN_ITEM_TYPES
         ]
-        open_ids = (set(candidates) - _followed_ids(store, candidates)
+        open_ids = (set(candidates) - _followed_ids(
+                        store, candidates, cache=cache)
                     if candidates else set())
     except (OSError, UnicodeError, yaml.YAMLError, TypeError):
         log(f"routine={rid} memory WARN: could not read the store to check "
@@ -756,6 +799,72 @@ def linkable_extra_source_ids(store, source_id, extra_ids, etype, rid=None):
         if target([source_id, *accepted, extra]) == base:
             accepted.append(extra)
     return accepted
+
+
+def _refreshed_entry_ids(store, source_ids, etype, cache=None):
+    """Ids of the entry an `add --type <etype> --source-ids <source_ids>`
+    rewrites in place, as the store resolves it (see `_simulated_target`): a
+    same-type refresh or a lone note retyped. Empty when the add writes a new
+    entry, would be refused, or the store cannot be read.
+
+    Such an entry must never be its own `--follows` target: the store refuses
+    a self link. An OPEN todo / pending decision is not rewritten in place
+    when the add names it in `--follows` (the store checks the open-item
+    anchor first and refuses, and the outcome re-add then creates a new entry
+    that follows it), so it is not counted here: its follows link stays.
+    """
+    wanted = [value for value in source_ids if isinstance(value, str) and value]
+    if not wanted:
+        return set()
+    try:
+        carriers = []
+        for frontmatter, _ in _store_entries(
+                store, needles=wanted, cache=cache):
+            entry_id = frontmatter.get("id")
+            ids = frontmatter.get("source_ids") or []
+            if (not isinstance(entry_id, str) or not isinstance(ids, list)
+                    or not all(isinstance(value, str) for value in ids)
+                    or not set(ids).intersection(wanted)):
+                continue
+            kind = frontmatter.get("type")
+            carriers.append(
+                (str(frontmatter.get("date") or ""), entry_id,
+                 kind if isinstance(kind, str) else "", set(ids)))
+        candidates = [entry_id for _, entry_id, kind, _ in carriers
+                      if kind in OPEN_ITEM_TYPES]
+        open_ids = (set(candidates) - _followed_ids(
+                        store, candidates, cache=cache)
+                    if candidates else set())
+    except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+        return set()
+    target = _simulated_target(carriers, open_ids, etype)
+    if target[0] == "write" and target[1] not in open_ids:
+        return {target[1]}
+    return set()
+
+
+def _refreshed_outcome_ids(store, item, source_id, rid=None, cache=None):
+    """Ids of the outcome entry the next capture of this chat-day (or thread)
+    refreshes in place (see `_route_to_outcome`) whatever type the model
+    answers, as a set. Only a plain note qualifies: the store rewrites a lone
+    note in place for any type. An open todo / pending decision (a follows
+    link to it is a legitimate outcome) or an entry of another type (a
+    different type splits off a new entry) is left offered; the follows guard
+    at the add decides those once the type is known. Empty when the capture
+    is not routed to an entry, or creates a new one."""
+    routed = _route_to_outcome(store, item, source_id, rid, cache=cache)
+    if not routed or routed[2]:
+        return set()
+    try:
+        carriers = [
+            frontmatter for frontmatter, _ in _store_entries(
+                store, needles=(routed[0],), cache=cache)
+            if _carries_source_id(frontmatter, routed[0])]
+    except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+        return set()
+    if carriers and all(f.get("type") == "note" for f in carriers):
+        return {f["id"] for f in carriers if isinstance(f.get("id"), str)}
+    return set()
 
 
 def auto_source_id_for(source_id):
@@ -1556,6 +1665,34 @@ class ExtractionInvalid(ValueError):
     """Both extraction attempts answered, but with invalid output."""
 
 
+class MemoryRefused(RuntimeError):
+    """The store refused an add for a reason that retrying cannot change.
+
+    `kind` names the refusal: `follows_newer`, `follows_self`,
+    `follows_loop`, `follows_missing` (the `--follows` validation),
+    `outcome_refused` (the outcome re-add that follows an open todo was
+    refused too) or `open_todo_anchor` (the source id anchors an open todo
+    and no outcome re-add exists for this source or candidate). The runner
+    parks the candidate at once instead of retrying it every run.
+    """
+
+    def __init__(self, message, kind):
+        super().__init__(message)
+        self.kind = kind
+
+
+# Failed memory adds of one candidate version before the runner parks it.
+DEFAULT_MAX_ERROR_ATTEMPTS = 5
+
+
+def max_error_attempts(routine):
+    """`memory.max_error_attempts` (a whole number of at least 1), else 5."""
+    value = memory_cfg(routine).get("max_error_attempts")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return DEFAULT_MAX_ERROR_ATTEMPTS
+
+
 def due_dates_enabled(routine):
     """`memory.due_dates: true` sends a todo / pending-decision's due date to
     the store with `add --due` (the store must support the flag)."""
@@ -1718,12 +1855,23 @@ def _saved_title_fallback(item, summary):
     The summary's first sentence when it is a real one; else a neutral title
     from the source kind and date; else "Saved item".
     """
-    candidate = _summary_title(summary)
-    if candidate != "untitled" and not says_not_worth_keeping(candidate):
-        return candidate
     meta = item.get("frontmatter") or {}
-    day = str(item.get("date") or "").strip()[:10]
     base = "Saved Slack message" if meta.get("slack_channel") else "Saved item"
+    return _summary_or_neutral_title(
+        item, summary, base, says_not_worth_keeping
+    )
+
+
+def _summary_or_neutral_title(item, summary, base, is_verdict):
+    """The summary's first sentence unless it is empty or a verdict.
+
+    Otherwise `base` plus the item date (or `base` alone). Never raw message
+    text.
+    """
+    candidate = _summary_title(summary)
+    if candidate != "untitled" and not is_verdict(candidate):
+        return candidate
+    day = str(item.get("date") or "").strip()[:10]
     return f"{base} {day}" if day else base
 
 
@@ -1810,6 +1958,111 @@ def _owner_domains(cfg, own_email):
         return configured
     domain = own_email.rsplit("@", 1)[-1] if "@" in own_email else ""
     return set() if domain in PUBLIC_MAIL_DOMAINS or not domain else {domain}
+
+
+def _shared_with_superseded(store, source_id):
+    """Whether two or more entries carry `source_id` and one of them is an old
+    MI check note tagged `merged` (see tools/backfill_meeting_merge.py: the
+    note keeps the ids the entry also received). An unreadable store is False
+    (the CLI stays the authority)."""
+    try:
+        rows = [f for f, _ in _store_entries(store, needles=(source_id,))
+                if _carries_source_id(f, source_id)]
+    except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+        return False
+    return len(rows) >= 2 and any(
+        isinstance(f.get("tags"), list)
+        and meeting_merge.SUPERSEDED_TAG in f["tags"] for f in rows)
+
+
+def _meeting_write_lock(item, meta):
+    """The per-event merge lock for a meeting capture that knows its calendar
+    event (shared with the merge paths, so a capture and a merge of one entry
+    never run together); a no-op for everything else."""
+    event_id = meta.get("calendar_event_id")
+    if owner_todos.is_meeting_item(item) and isinstance(event_id, str) \
+            and event_id:
+        return meeting_merge.event_lock(llm_base_dir(), event_id)
+    return contextlib.nullcontext()
+
+
+def _keep_merged_sections(store, source_id, etype, item, body, rid):
+    """(body to write, action) for a meeting capture; `action` is None or
+    `("hold", entry id, reason)`: the capture must not write (and is retried,
+    at most 3 times per recording); `("append", entry id, title)`: `body` is
+    the entry's own text plus the corrected capture as its own section, and
+    the title stays; `("done", entry id)`: that correction is already there.
+
+    Finds the entry the CLI would write to: among the entries that carry
+    `source_id`, the earliest `(date, id)` one of the same type, else, when
+    every carrier is a note, the earliest (the CLI retypes a lone note in
+    place, as `_simulated_target` does). When that entry holds merge sections
+    of the other recording source, they are appended to the new body, so a
+    re-corrected transcript keeps what the other source added, also when the
+    capture changes the entry's type. The capture is held (nothing written)
+    when
+    - `merged-by-<this source>` tags the entry: this source was itself folded
+      into an entry another capture owns (`folded`);
+    - the id is also carried by an old note tagged `merged` (a backfilled
+      MI check note): the store would have two targets (`shared_id`).
+    When the merge ledger holds the entry and its body hash differs from the
+    stored body (or the entry was marked hand-edited before), the owner's
+    edits must survive and the correction must not be lost: nothing is
+    rewritten and nothing is held; the corrected capture is appended as
+    `## Mila correction (<date>)`, once per recording version. An unreadable
+    store changes nothing (the CLI stays the authority, as in
+    `capture_guard`)."""
+    if not (source_id and owner_todos.is_meeting_item(item)):
+        return body, None
+    own = item.get("source_kind") or ""
+    rows = []
+    try:
+        for frontmatter, existing in _store_entries(
+                store, needles=(source_id,)):
+            entry_id = frontmatter.get("id")
+            if (_carries_source_id(frontmatter, source_id)
+                    and isinstance(entry_id, str)):
+                rows.append((str(frontmatter.get("date") or ""), entry_id,
+                             frontmatter, existing))
+    except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+        log(f"routine={rid} memory WARN: could not read the store to check "
+            f"for merged sections on source_id={source_id}")
+        return body, None
+    rows.sort(key=lambda row: (row[0], row[1]))
+    superseded = [r for r in rows if isinstance(r[2].get("tags"), list)
+                  and meeting_merge.SUPERSEDED_TAG in r[2]["tags"]]
+    if len(rows) >= 2 and superseded:
+        return body, ("hold", superseded[0][1], "shared_id")
+    same = [r for r in rows if r[2].get("type") == etype]
+    if same:
+        target = same[0]
+    elif rows and all(r[2].get("type") == "note" for r in rows):
+        target = rows[0]
+    else:
+        return body, None
+    _date, entry_id, frontmatter, existing = target
+    tags = frontmatter.get("tags")
+    if isinstance(tags, list) and meeting_merge.MERGED_TAG.format(own) in tags:
+        return body, ("hold", entry_id, "folded")
+    event_id = (item.get("frontmatter") or {}).get("calendar_event_id")
+    last = meeting_merge.event_record(llm_base_dir(), event_id) \
+        if isinstance(event_id, str) and event_id else {}
+    if last.get("entry_id") == entry_id and (
+            last.get("hand_edited")
+            or (last.get("body_hash")
+                and last["body_hash"] != meeting_merge.body_hash(existing))):
+        # Edited by hand since the daemon's last write: not rewritten, not
+        # held. The corrected capture is appended as its own marker section
+        # (once per recording version).
+        version = str(item.get("id") or source_id)
+        if meeting_merge.has_correction(existing, version):
+            return body, ("done", entry_id)
+        day = utc_now_iso()[:10]
+        return (meeting_merge.append_correction(
+            existing.strip(), version, day, body, own),
+            ("append", entry_id, str(frontmatter.get("title") or ""),
+             str(frontmatter.get("type") or "")))
+    return meeting_merge.carry_sections(existing, body, own), None
 
 
 def capture(routine, item, summary, dry_run=False):
@@ -1961,6 +2214,11 @@ def capture(routine, item, summary, dry_run=False):
     verified_owners, unresolved_owners = _verified_owner_people(
         item, rid, identity, provider, canon=canon
     )
+    # One cache for the store reads that precede this capture's own write: a
+    # file is read and parsed once however many of them look at it. It is
+    # emptied once the extraction is over (see the `finally` below), so reads
+    # made before the model call are never reused after it.
+    scan_cache = {}
     if extract:
         try:
             todo_names, todo_titles = (), ()
@@ -1977,7 +2235,10 @@ def capture(routine, item, summary, dry_run=False):
                 invitees_only=invitees_only, saved=saved_request,
             )
             entry.update(_extract(
-                routine, item, summary, store, **extract_args
+                routine, _without_refreshed_outcome(
+                    store, item, source_id, rid, active_chat_followup,
+                    scan_cache),
+                summary, store, **extract_args
             ))
             extraction_succeeded = True
         except claude_bridge.GUARD_STOPS:
@@ -2003,6 +2264,11 @@ def capture(routine, item, summary, dry_run=False):
                 return {"memory": "skipped_extract_failed", "memory_warn": 1}
             # Never title a plain note with the raw message text.
             entry["title"] = _summary_title(summary)
+        finally:
+            # The model call can take long and the store can change meanwhile
+            # (an entry that settles a todo, say): what the offer filter read
+            # before it must not be reused by the guard and the routing after.
+            scan_cache.clear()
 
     if (
         not entry.get("worthy", True)
@@ -2024,6 +2290,35 @@ def capture(routine, item, summary, dry_run=False):
             "saved request overrode extraction veto"
         )
         entry["worthy"] = True
+    if (
+        not entry.get("worthy", True)
+        and cfg.get("extraction_may_veto", True) is False
+        and not active_chat_followup
+    ):
+        # The summary step kept the item (a "NOT MEMORY-WORTHY" summary has
+        # already returned above), and the routine says its instruction
+        # decides: the extraction still supplies title, type, people and tags.
+        log(
+            f"routine={rid} memory source_id={source_id}: "
+            "extraction veto ignored (memory.extraction_may_veto is false)"
+        )
+        entry["worthy"] = True
+        # A vetoing answer words its body (and often its title) as the
+        # verdict; the summary step decided to keep the item, so it is the
+        # body.
+        entry["body"] = summary
+        title = entry.get("title")
+        if (
+            not isinstance(title, str)
+            or not title.strip()
+            or body_says_not_worth_keeping(title)
+        ):
+            kind = str(item.get("source_kind") or "").strip()
+            entry["title"] = _summary_or_neutral_title(
+                item, summary,
+                f"{kind.capitalize()} item" if kind else "Captured item",
+                body_says_not_worth_keeping,
+            )
     if not entry.get("worthy", True) and not active_chat_followup:
         log(
             f"routine={rid} memory source_id={source_id}: "
@@ -2038,6 +2333,13 @@ def capture(routine, item, summary, dry_run=False):
 
     # --- validate everything the model returned -----------------------------
     etype = entry.get("type") if entry.get("type") in MEMORY_TYPES else cfg.get("type", "note")
+    if etype == "summary":
+        # Summaries are digests the store keeps in summaries/, never captures.
+        # An update that turned an existing note into one would relocate its
+        # file and orphan the original (#69), so a capture is a note.
+        log(f"routine={rid} memory: type summary is not a capture type; "
+            "using note")
+        etype = "note"
     has_no_owner_marker = _has_no_owner_action_marker(summary)
     # A save reaction is the owner affirming attention themselves.
     owner_attention_denied = has_no_owner_marker or (
@@ -2286,7 +2588,8 @@ def capture(routine, item, summary, dry_run=False):
             "memory_duplicate_of": model_duplicate,
         }
 
-    use_auto, hand_logged = capture_guard(store, source_id, etype, rid)
+    use_auto, hand_logged = capture_guard(
+        store, source_id, etype, rid, cache=scan_cache)
     original_source_id = None
     if use_auto:
         # A hand-written entry the CLI would overwrite carries this source id
@@ -2305,6 +2608,26 @@ def capture(routine, item, summary, dry_run=False):
         reason = (f"hand-logged {', '.join(hand_logged)} carries this source id"
                   if hand_logged else "an earlier capture used the derived id")
         log(f"routine={rid} memory: {reason}; capturing under a derived id")
+
+    # A chat-day (or Slack thread) whose open todo an outcome already settled:
+    # the next capture goes down the chain to its leaf, never to the
+    # (resolved) todo or to another resolved entry.
+    routed_follow = None
+    routed_outcome = None
+    creates = False
+    routed = (
+        None if active_chat_followup
+        else _route_to_outcome(
+            store, item, original_source_id or source_id, rid,
+            cache=scan_cache))
+    if routed:
+        original_source_id = original_source_id or source_id
+        source_id, routed_follow, creates = routed
+        routed_outcome = source_id
+        log(f"routine={rid} memory: {original_source_id} anchors a settled "
+            f"todo; capturing under {source_id}"
+            + (f" following {routed_follow}" if creates
+               else " (refreshing the current outcome entry)"))
 
     args = ["add", "--type", etype, "--title", title, "--date", item.get("date", "")]
     if people:
@@ -2341,7 +2664,21 @@ def capture(routine, item, summary, dry_run=False):
             if isinstance(related_entry, dict)
         }
         model_follows = list(dict.fromkeys(entry.get("follows") or []))
-        follows = [value for value in model_follows if value in related_ids]
+        # The store refuses a `--follows` target dated after the entry, so an
+        # offered one that is newer than this item is dropped up front (the
+        # refusal stays a backstop, see _deterministic_refusal).
+        item_date = str(item.get("date") or "")[:10]
+        newer = {
+            related_entry.get("id")
+            for related_entry in meta.get("related_memory_entries") or []
+            if isinstance(related_entry, dict)
+            and item_date
+            and str(related_entry.get("date") or "")[:10] > item_date
+        }
+        follows = [
+            value for value in model_follows
+            if value in related_ids and value not in newer
+        ]
         dropped_follows = [
             value for value in model_follows if value not in related_ids
         ]
@@ -2350,12 +2687,41 @@ def capture(routine, item, summary, dry_run=False):
                 f"routine={rid} memory: dropped unoffered follows targets "
                 f"{dropped_follows}"
             )
+        dropped_newer = [
+            value for value in model_follows
+            if value in related_ids and value in newer
+        ]
+        if dropped_newer:
+            log(
+                f"routine={rid} memory: dropped follows targets dated "
+                f"after the item {dropped_newer}"
+            )
+        if routed_follow and routed_follow not in follows:
+            follows.append(routed_follow)
+        if follows:
+            # The add rewrites an existing entry in place when one carries the
+            # source id (a refresh of the current outcome entry, say): that
+            # entry can never follow itself, so it never goes in `--follows`.
+            own = _refreshed_entry_ids(
+                store, [source_id, *linked_extras], etype, scan_cache
+            ) if source_id else set()
+            self_links = [value for value in follows if value in own]
+            if self_links:
+                log(
+                    f"routine={rid} memory: dropped follows targets that are "
+                    f"the entry being refreshed {self_links}"
+                )
+                follows = [value for value in follows if value not in own]
         if follows:
             args += ["--follows", ",".join(follows)]
             log(
                 f"routine={rid} memory: linking resolution to "
                 f"{', '.join(follows)}"
             )
+    if routed_outcome and creates:
+        entry_id = _outcome_entry_id(args, routed_outcome)
+        if entry_id:
+            args += ["--id", entry_id]
     if active_chat_followup:
         # The underlying Chat fact may already exist in memory, but the user's
         # explicit follow-up intent is a separate actionable record. Its
@@ -2372,20 +2738,79 @@ def capture(routine, item, summary, dry_run=False):
             + (f" extra_source_ids={linked_extras}" if linked_extras else ""))
         return {"memory": "dry_run"}
 
-    r = _cli(store, args, stdin_text=body, timeout=300)
-    # Failures of this thread are recorded under the id the item derives, so
-    # the runner clears them by that id once the derived capture succeeds.
-    thread_source_id = original_source_id
-    retry = _open_todo_outcome_retry(args, r, item, source_id)
-    if retry:
-        thread_source_id = original_source_id or source_id
-        args, source_id, todo_id = retry
-        linked_extras = []  # the retry replaces the whole --source-ids value
-        log(
-            f"routine={rid} memory: {todo_id} is an open todo anchored on "
-            f"this thread; logging the reply as a new entry {source_id}"
-        )
+    with _meeting_write_lock(item, meta):
+        # A meeting entry may carry a section the other recording source
+        # folded in (see meeting_merge): rewriting the entry keeps it, and a
+        # source that was itself folded into the entry never rewrites it.
+        body, action = _keep_merged_sections(
+            store, source_id, etype, item, body, rid)
+        if action and action[0] == "hold":
+            # Held, not settled: the next run decides again (a Mila capture
+            # then takes the merge path), so the correction is not lost. At
+            # most MAX_ATTEMPTS times per recording, then it settles.
+            _kind, hold_id, why = action
+            count = meeting_merge.bump_attempts(
+                llm_base_dir(), f"hold:{item.get('id') or source_id}")
+            if count >= meeting_merge.MAX_ATTEMPTS:
+                log(f"routine={rid} memory: {source_id} not written, entry "
+                    f"{hold_id} is a merged record ({why}); held "
+                    f"{count} times, settled as skipped_merge_hold")
+                return {
+                    "memory": "skipped_merge_hold",
+                    "memory_entry_id": hold_id,
+                    "memory_source_id": source_id,
+                    "memory_merge_hold": why,
+                }
+            log(f"routine={rid} memory: {source_id} not written, entry "
+                f"{hold_id} is a merged record ({why}); held "
+                f"(attempt {count} of {meeting_merge.MAX_ATTEMPTS})")
+            return {
+                "memory": "held_merged_entry",
+                "memory_held": True,
+                "memory_entry_id": hold_id,
+                "memory_source_id": source_id,
+                "memory_merge_hold": why,
+            }
+        if action and action[0] == "done":
+            log(f"routine={rid} memory: {source_id} was already appended to "
+                f"the hand-edited entry {action[1]}; nothing to write")
+            return {
+                "memory": "unchanged",
+                "memory_entry_id": action[1],
+                "memory_source_id": source_id,
+                "memory_merge_correction": "present",
+            }
+        if action and action[0] == "append":
+            # The owner edited this merged entry: its title and text stay; the
+            # corrected capture rides along as its own section (`body` is
+            # now the old text plus that section).
+            title = action[2] or title
+            args[args.index("--title") + 1] = title
+            if action[3]:
+                # the entry keeps its own type (the capture may name another
+                # and the store would retype a lone note in place)
+                args[args.index("--type") + 1] = action[3]
+                etype = action[3]
+            meeting_merge.mark_hand_edited(
+                llm_base_dir(), meta.get("calendar_event_id"), action[1])
+            log(f"routine={rid} memory: {action[1]} was edited by hand; "
+                "appending the corrected capture as its own section")
         r = _cli(store, args, stdin_text=body, timeout=300)
+        # Failures of this thread are recorded under the id the item derives,
+        # so the runner clears them by that id once the derived capture
+        # succeeds.
+        thread_source_id = original_source_id
+        retry = _open_todo_outcome_retry(args, r, item, source_id)
+        if retry:
+            thread_source_id = original_source_id or source_id
+            args, source_id, todo_id = retry
+            linked_extras = []  # the retry replaces the whole --source-ids
+            log(
+                f"routine={rid} memory: {todo_id} is an open todo anchored "
+                f"on this thread; logging the reply as a new entry "
+                f"{source_id}"
+            )
+            r = _cli(store, args, stdin_text=body, timeout=300)
     out = (r.stdout or "") + (r.stderr or "")
     # Some store failures happen after the entry file was written. Preserve
     # any such write before deciding whether the result is an error.
@@ -2427,10 +2852,19 @@ def capture(routine, item, summary, dry_run=False):
                 f"source_id={source_id}"
             )
         elif r.returncode != 0:
-            raise RuntimeError(
+            message = (
                 f"memory add failed (exit {r.returncode}): "
                 f"{_head_and_tail(out)}"
             )
+            refusal = _deterministic_refusal(
+                out, source_id if retry or routed_outcome else None)
+            if refusal:
+                log(
+                    f"routine={rid} memory: the store refused {source_id} "
+                    f"({refusal}); retrying cannot change that"
+                )
+                raise MemoryRefused(message, refusal)
+            raise RuntimeError(message)
         else:
             raise RuntimeError(
                 "memory add returned no entry id or recognized verdict: "
@@ -2454,6 +2888,16 @@ def capture(routine, item, summary, dry_run=False):
             rid, "duplicate", duplicate_of, source_id, title, people,
             details=details,
         )
+    if verdict in ("created", "updated", "verified") and entry_id \
+            and meta.get("calendar_event_id"):
+        # Keep the merge ledger's body hash current (no-op for an event that
+        # was never merged), so a later merge can tell a hand edit.
+        try:
+            meeting_merge.note_body(
+                llm_base_dir(), meta["calendar_event_id"], entry_id, body)
+        except OSError as exc:
+            log(f"routine={rid} memory WARN: merge ledger not updated "
+                f"({type(exc).__name__})")
     if verdict in ("created", "updated", "verified"):
         _emit_capture_event(
             rid, "new" if verdict == "created" else "update",
@@ -2498,6 +2942,29 @@ def capture(routine, item, summary, dry_run=False):
             bool(ptag) and ptag in tags, title=title,
         ))
     return outcome
+
+
+def _without_refreshed_outcome(store, item, source_id, rid, skip=False,
+                               cache=None):
+    """The item as the extraction should see it: the outcome entry that this
+    capture certainly refreshes in place (see `_refreshed_outcome_ids`) is not
+    offered among the related entries, so the model cannot name it in
+    `follows` (a self link, which the store refuses). Other related entries
+    stay. `item` itself when nothing is removed."""
+    meta = item.get("frontmatter") or {}
+    related = meta.get("related_memory_entries")
+    if skip or not source_id or not isinstance(related, list) or not related:
+        return item
+    refreshed = _refreshed_outcome_ids(store, item, source_id, rid, cache)
+    if not refreshed:
+        return item
+    kept = [entry for entry in related
+            if not (isinstance(entry, dict) and entry.get("id") in refreshed)]
+    if len(kept) == len(related):
+        return item
+    log(f"routine={rid} memory: not offering {sorted(refreshed)} as a "
+        "follows target (this capture refreshes it)")
+    return dict(item, frontmatter=dict(meta, related_memory_entries=kept))
 
 
 def _accepted_duplicate_of(entry, meta, etype, extraction_succeeded,
@@ -2578,30 +3045,383 @@ def _near_duplicate_match(out):
 
 _OPEN_ANCHOR_RE = re.compile(r"✗ (\S+) already anchors the open \S+ (\S+) —")
 _REPLY_TS_RE = re.compile(r"@(\d+\.\d+)")
+# The part of a WhatsApp candidate id after "@": a digest of the chat-day's
+# content (whatsapp_source._content_digest), the candidate's version.
+_CONTENT_DIGEST_RE = re.compile(r"[0-9a-f]{16}")
+# A Gmail message id (16 hex characters, as gmail_mcp checks them): the
+# suffix of a Gmail outcome's own source id.
+_GMAIL_MESSAGE_ID_RE = re.compile(r"[0-9a-f]{16}")
+# The store CLI prints `✗ <message>` for EVERY error, transient ones too (a
+# lock, drifted graph copies, a taken id, git or disk trouble), so only these
+# named refusals count as deterministic. They come from the CLI's follows
+# validation (src/chains.ts validateFollowsTargets).
+_FOLLOWS_NEWER_RE = re.compile(
+    r"✗ --follows: target '[^']*' \([^)]*\) must not be newer than")
+_FOLLOWS_SELF_RE = re.compile(r"✗ --follows: '[^']*' cannot follow itself")
+_FOLLOWS_LOOP_RE = re.compile(
+    r"✗ --follows: linking '[^']*' → '[^']*' would create a cycle")
+_FOLLOWS_MISSING_RE = re.compile(r"✗ --follows: no entry with id '[^']*'")
+
+
+def _outcome_source_id(item, source_id):
+    """Own source id for the outcome of a chat candidate, or None.
+
+    Slack: the thread root's id plus the reply's timestamp
+    (slack:<root>:<reply_ts>); None when the candidate has no reply distinct
+    from the root. WhatsApp: the chat-day's id plus the candidate's content
+    digest (whatsapp:<chat>:<date>:<digest>). A new capture of a day is a new
+    version, so the id differs from the chat-day's and is stable for that
+    version (a retry of the same version finds the same entry; a later
+    version is routed to it, see _route_to_outcome). Gmail: the thread's id
+    plus the newest message's id (gmail:<thread>:<message id>); None without
+    a message id.
+    """
+    item_id = str(item.get("id", ""))
+    if source_id.startswith("slack:"):
+        reply = _REPLY_TS_RE.search(item_id)
+        if not reply or reply.group(1) == source_id.rsplit(":", 1)[-1]:
+            return None
+        return f"{source_id}:{reply.group(1)}"
+    if source_id.startswith("whatsapp:"):
+        digest = item_id.rpartition("@")[2] if "@" in item_id else ""
+        if not _CONTENT_DIGEST_RE.fullmatch(digest):
+            return None
+        return f"{source_id}:{digest}"
+    if source_id.startswith("gmail:"):
+        # gmail:<thread id>:<message id>, on the thread's plain id or its
+        # derived `:auto` id (gmail:<thread id>:auto:<message id>). A source
+        # id that already carries a message id (the outcome entry being
+        # refreshed or followed) is rebuilt on its base with this capture's
+        # message id; the same message gives None (no further id to try).
+        # The follow-up id (`:followup-open`) is not a thread's: None.
+        parsed = _GMAIL_SOURCE_ID_RE.fullmatch(source_id)
+        message = _gmail_message_id(item)
+        if parsed is None or message is None or parsed.group("message") == message:
+            return None
+        return f"gmail:{parsed.group('base')}:{message}"
+    return None
+
+
+# gmail:<thread id>[:auto][:<message id>]
+_GMAIL_SOURCE_ID_RE = re.compile(
+    r"gmail:(?P<base>[^:@\s,|]+(?::auto)?)(?::(?P<message>[0-9a-f]{16}))?")
+
+
+def _gmail_message_id(item):
+    """The id of the message a Gmail capture is built on, or None.
+
+    Both Gmail sources put it in `frontmatter.gmail_message_id`: the newest
+    message of the thread as the source read it, or the listed message when
+    the source does not read the thread. The item id carries it after `@` for
+    the connector source.
+    """
+    value = (item.get("frontmatter") or {}).get("gmail_message_id")
+    if not isinstance(value, str):
+        value = str(item.get("id", "")).rpartition("@")[2]
+    return value if _GMAIL_MESSAGE_ID_RE.fullmatch(value) else None
+
+
+def _deterministic_refusal(out, outcome_id=None):
+    """Kind of a named store refusal that retrying can never change, or None.
+
+    Only these count: the `--follows` validation refusals (a target dated
+    after the entry, a self link, a loop, a target the store does not hold)
+    and the open-todo anchor refusal: `outcome_refused` when it names the
+    outcome id itself after the outcome re-add (`outcome_id`),
+    `open_todo_anchor` otherwise (any source: the sink got here because no
+    outcome re-add was possible or the refusal names another id). It names
+    one candidate's own todo, so two of them are never a store outage. Every
+    other failure, including other `✗` lines (drifted graph copies, a taken
+    id, an embedder, git or disk error), may pass on its own: it stays an
+    ordinary error that the runner counts toward `memory.max_error_attempts`.
+    """
+    if _FOLLOWS_NEWER_RE.search(out):
+        return "follows_newer"
+    if _FOLLOWS_SELF_RE.search(out):
+        return "follows_self"
+    if _FOLLOWS_LOOP_RE.search(out):
+        return "follows_loop"
+    if _FOLLOWS_MISSING_RE.search(out):
+        return "follows_missing"
+    anchor = _OPEN_ANCHOR_RE.search(out)
+    if anchor:
+        if outcome_id and anchor.group(1) == outcome_id:
+            return "outcome_refused"
+        return "open_todo_anchor"
+    return None
+
+
+def _outcome_entry_id(args, outcome_source_id):
+    """`--id` for a WhatsApp or Gmail outcome entry: <date>-<slug>-<digest>,
+    or None (the digest is a Gmail outcome's message id).
+
+    The store derives a new entry's id from its date and title alone, which
+    can equal the open todo's id; the digest (the outcome source id's last
+    part) makes a collision with the todo impossible. The slug follows the
+    store's (lowercase, runs of other characters to one dash, 60 characters).
+    """
+    if not str(outcome_source_id).startswith(("whatsapp:", "gmail:")):
+        return None
+    try:
+        title = args[args.index("--title") + 1]
+        date = args[args.index("--date") + 1]
+    except (ValueError, IndexError):
+        return None
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        return None
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60].strip("-")
+    digest = outcome_source_id.rsplit(":", 1)[-1]
+    return "-".join(part for part in (date, slug, digest) if part)
+
+
+# The follows chain below a settled todo is walked at most this many levels.
+MAX_CHAIN_DEPTH = 10
+
+
+def _resolved_chat_day(store, source_id, rid=None, item_date="", cache=None):
+    """The settled chain under a chat-day id, or None.
+
+    A chat-day id (or its derived `:auto` id) can anchor a todo / pending
+    decision that an entry now follows: the store counts it resolved, and an
+    add under the same id would refresh it in place (same type) or write a
+    sibling that does not follow it. Returns None when nothing like that
+    exists or the store cannot be read (the CLI stays the authority).
+
+    Otherwise a dict: `anchor`, `todo` (the newest resolved todo), `members`
+    (every entry that follows the todo, transitively, plus the todo itself:
+    (updated, date, id, own source ids) rows, own ids being the
+    `<anchor>:<suffix>` ones) and the chain's LEAF. A leaf is an entry that
+    nothing follows: the chain's current end, never an entry that is itself
+    resolved (a retyped outcome that a later capture followed). `leaf_sid` is
+    the own source id of the newest leaf that carries one (None when the
+    chain ends in an entry logged some other way); `leaf` is the newest leaf.
+    "Newest" is by `updated`, then `date`; the id only breaks a full tie.
+    A Gmail Chat follow-up entry (a source id ending `:followup-open`) is the
+    owner's own reminder: it still settles the todo it follows, but it is
+    neither a member nor a leaf, so no capture refreshes or follows it.
+
+    Cost: ONE scan finds the anchored todos (the plain and the `:auto` id
+    together), one more finds their followers, and each further level of the
+    chain costs one scan. An entry dated after `item_date` is recorded as a
+    follower (so the entry it follows is not a leaf) but not walked past, and
+    is never a leaf itself: its own followers are unknown. A chain deeper than
+    MAX_CHAIN_DEPTH fails open: no leaf (`truncated`), so the caller creates a
+    versioned entry following the deepest entry seen.
+    """
+    anchors = (source_id, auto_source_id_for(source_id))
+    item_date = str(item_date or "")[:10]
+
+    def after_item(frontmatter):
+        return bool(item_date) and str(
+            frontmatter.get("date") or "")[:10] > item_date
+
+    try:
+        todos = {anchor: {} for anchor in anchors}
+        for frontmatter, _ in _store_entries(
+                store, needles=anchors, cache=cache):
+            entry_id = frontmatter.get("id")
+            ids = frontmatter.get("source_ids") or []
+            if (frontmatter.get("type") in OPEN_ITEM_TYPES
+                    and isinstance(entry_id, str) and isinstance(ids, list)):
+                for anchor in anchors:
+                    if anchor in ids:
+                        todos[anchor][entry_id] = frontmatter
+        every_todo = {i for found in todos.values() for i in found}
+        if not every_todo:
+            return None
+        followers = [  # level 1 of every anchored todo, in one scan
+            frontmatter for frontmatter, _ in _store_entries(
+                store, needles=tuple(every_todo), cache=cache)
+            if isinstance(frontmatter.get("follows"), list)
+            and every_todo.intersection(frontmatter["follows"])]
+        followed_todos = {
+            value for frontmatter in followers
+            for value in frontmatter["follows"] if value in every_todo}
+        anchor = next((a for a in anchors if followed_todos & set(todos[a])),
+                      None)
+        if anchor is None:
+            return None
+        derived = auto_source_id_for(anchor)
+        todos = todos[anchor]
+        todo = max(followed_todos & set(todos),
+                   key=lambda value: _recency(todos[value]))
+        chain = {}
+        depth = {todo: 0}
+        frontier = [todo]
+        level = 0
+        truncated = False
+        while frontier:  # breadth first
+            if level >= MAX_CHAIN_DEPTH:
+                # One look past the cap: a chain that ends exactly here is
+                # still whole; one that goes on is cut.
+                truncated = any(
+                    isinstance(f.get("follows"), list)
+                    and set(f["follows"]).intersection(frontier)
+                    for f, _ in _store_entries(
+                        store, needles=tuple(frontier), cache=cache))
+                if truncated:
+                    log(f"routine={rid} memory: the follows chain under "
+                        f"{todo} is deeper than {MAX_CHAIN_DEPTH} levels; "
+                        "not walking further")
+                break
+            level += 1
+            candidates = followers if level == 1 else [
+                frontmatter for frontmatter, _ in _store_entries(
+                    store, needles=tuple(frontier), cache=cache)]
+            reached = []
+            for frontmatter in candidates:
+                entry_id = frontmatter.get("id")
+                follows = frontmatter.get("follows") or []
+                if (isinstance(entry_id, str) and entry_id != todo
+                        and entry_id not in chain
+                        and isinstance(follows, list)
+                        and set(follows).intersection(frontier)):
+                    chain[entry_id] = frontmatter
+                    depth[entry_id] = level
+                    if not after_item(frontmatter):
+                        reached.append(entry_id)
+            frontier = reached
+    except (OSError, UnicodeError, yaml.YAMLError, TypeError):
+        log(f"routine={rid} memory WARN: could not read the store to "
+            f"check whether {source_id} anchors a settled todo")
+        return None
+    ids_in_chain = set(chain) | {todo}
+    followed = set()
+    for frontmatter in chain.values():
+        followed.update(
+            value for value in frontmatter.get("follows") or []
+            if value in ids_in_chain)
+
+    def own_ids(frontmatter):
+        return [value for value in frontmatter.get("source_ids") or []
+                if isinstance(value, str)
+                and value.startswith(f"{anchor}:")
+                and not (value == derived
+                         or value.startswith(f"{anchor}:auto")
+                         or value == f"{anchor}:followup-open")]
+
+    def follow_up(frontmatter):
+        # The owner's own Chat follow-up reminder (`<anchor>:followup-open`):
+        # it settles the todo it follows, but an ordinary capture never
+        # becomes its leaf, refreshes it or follows it (that would close it).
+        return any(isinstance(value, str) and value.endswith(":followup-open")
+                   for value in frontmatter.get("source_ids") or [])
+
+    # (updated, date, id, depth below the todo, own source ids)
+    members = [_recency(todos[todo]) + (0, own_ids(todos[todo]))]
+    members += [_recency(f) + (depth[f["id"]], own_ids(f))
+                for f in chain.values() if not follow_up(f)]
+    leaves = [] if truncated else [
+        f for entry_id, f in chain.items()
+        if entry_id not in followed and not after_item(f)
+        and not follow_up(f)]
+    own_leaves = [f for f in leaves if own_ids(f)]
+    newest_own = max(own_leaves, key=_recency, default=None)
+    newest = max(leaves, key=_recency, default=None)
+    return {
+        "anchor": anchor, "todo": todo, "members": members,
+        "leaves": [_recency(f) for f in leaves],
+        "leaf": newest["id"] if newest else None,
+        "leaf_sid": own_ids(newest_own)[0] if newest_own else None,
+        "truncated": truncated,
+    }
+
+
+def _recency(frontmatter):
+    """(updated, date, id) of an entry, as strings: sorts oldest to newest.
+    The id comes last, so it only breaks a full tie."""
+    return (str(frontmatter.get("updated") or frontmatter.get("date") or ""),
+            str(frontmatter.get("date") or ""),
+            str(frontmatter.get("id") or ""))
+
+
+def _route_to_outcome(store, item, source_id, rid=None, cache=None):
+    """(source id, follows target or None, creates) for a settled chat-day.
+
+    Once an outcome entry follows the chat-day's open todo, the todo is
+    resolved, so the next add under the chat-day id (a later version of the
+    day, a later Slack reply, or a retry after a crash) would update that todo
+    in place. The capture is routed down the chain instead (see
+    _resolved_chat_day), to its LEAF, never to an entry that is itself
+    resolved. The chain is found in the STORE, not the ledger: a ledger row
+    can be missing (a crash between the write and the ledger, or an operator
+    deleting a row), the store cannot.
+
+    WhatsApp and Gmail: a leaf that carries `<chat-day>:<suffix>` (Gmail:
+    `gmail:<thread>:<message id>`) is refreshed in place
+    under its own source id (one entry per day, no `--follows` needed). With
+    no such leaf (the chain ends in an entry logged some other way) the
+    capture is created under the candidate's versioned id, following the
+    newest leaf dated no later than the item (`creates`).
+    Slack: each reply is its own entry. The reply is created under
+    `<root>:<reply ts>` following that leaf, or refreshed in place when an
+    entry with that id exists already (a retry). A candidate with no reply
+    distinct from the root is not routed.
+    """
+    source_id = str(source_id or "")
+    if not source_id.startswith(("whatsapp:", "slack:", "gmail:")):
+        return None
+    item_date = str(item.get("date") or "")[:10]
+    found = _resolved_chat_day(store, source_id, rid, item_date, cache)
+    if not found:
+        return None
+    versioned = _outcome_source_id(item, found["anchor"])
+    if source_id.startswith(("whatsapp:", "gmail:")):
+        if found["leaf_sid"]:
+            return found["leaf_sid"], None, False
+    elif versioned and any(versioned in own
+                           for *_, own in found["members"]):
+        return versioned, None, False  # this very reply, written already
+    if not versioned:
+        return None
+    # The store refuses a `--follows` target dated after the entry, so follow
+    # the newest leaf that is not newer than the item (else any member; with
+    # no leaf, as for a chain cut at MAX_CHAIN_DEPTH, the deepest one seen).
+
+    def usable(rows):
+        return [row for row in rows
+                if not item_date or row[1][:10] <= item_date]
+
+    leaves = {row[2] for row in found["leaves"]}
+    members = [row[:4] for row in found["members"]]
+    pool = usable([row for row in members if row[2] in leaves]) \
+        or usable(members)
+    if not pool:
+        return None
+    # The deepest entry of the chain first, then the most recent one.
+    target = max(pool, key=lambda row: (row[3], row[:3]))[2]
+    if not SOURCE_FOLLOWS_RE.fullmatch(target):
+        return None
+    return versioned, target, True
 
 
 def _open_todo_outcome_retry(args, result, item, source_id):
-    """Re-add args for a Slack reply the store refused to merge into an open todo.
+    """Re-add args for a chat candidate the store refused to merge into an open todo.
 
-    A thread root that anchors an open todo cannot be retyped in place: the
+    A source id that anchors an open todo cannot be retyped in place: the
     store asks for the outcome as a new entry that follows the todo, under
-    the reply's own id (slack:<root>:<reply_ts>). Returns (args, source_id,
-    todo_id), or None when the refusal is anything else or the candidate has
-    no reply distinct from the root.
+    the candidate's own id (see _outcome_source_id). Returns (args,
+    source_id, todo_id), or None when the refusal is anything else or the
+    candidate has no id of its own distinct from the anchor's.
     """
-    if result.returncode == 0 or not str(source_id or "").startswith("slack:"):
+    if result.returncode == 0 or not str(source_id or "").startswith(
+            ("slack:", "whatsapp:", "gmail:")):
         return None
     refusal = _OPEN_ANCHOR_RE.search((result.stdout or "") + (result.stderr or ""))
     if not refusal or refusal.group(1) != source_id:
         return None
     todo_id = refusal.group(2)
-    reply = _REPLY_TS_RE.search(str(item.get("id", "")))
-    if not SOURCE_FOLLOWS_RE.fullmatch(todo_id) or not reply \
-            or reply.group(1) == source_id.rsplit(":", 1)[-1]:
+    reply_source_id = _outcome_source_id(item, source_id)
+    if not SOURCE_FOLLOWS_RE.fullmatch(todo_id) or not reply_source_id:
         return None
-    reply_source_id = f"{source_id}:{reply.group(1)}"
+    if reply_source_id.startswith("whatsapp:") and source_id.endswith(
+            f":{reply_source_id.rsplit(':', 1)[-1]}"):
+        return None  # already the versioned id: no further id to try
     retry = list(args)
     retry[retry.index("--source-ids") + 1] = reply_source_id
+    entry_id = _outcome_entry_id(retry, reply_source_id)
+    if entry_id and "--id" not in retry:
+        retry += ["--id", entry_id]
     if "--follows" in retry:
         at = retry.index("--follows") + 1
         follows = retry[at].split(",")
@@ -2986,6 +3806,12 @@ def add_linked_note(routine, source_id, extra_ids, etype, title, date, people,
     rid = routine.get("id")
     use_auto, _hand = capture_guard(store, source_id, etype, rid)
     sid = auto_source_id_for(source_id) if use_auto else source_id
+    if _shared_with_superseded(store, sid):
+        # A backfilled MI check note (tagged `merged`) and the entry it was
+        # folded into carry the same id: the store would have two targets.
+        log(f"routine={rid} linked-note: {sid} is carried by a merged note "
+            "and another entry; not written")
+        return "duplicate_skipped", None
     extra = []
     if extra_ids:
         extra = list(linkable_extra_source_ids(

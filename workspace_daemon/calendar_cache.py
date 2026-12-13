@@ -38,6 +38,54 @@ _DOW = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _MON = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 AGENDA_MAX = 300
+LOCAL_TIMEZONE = "local"
+_LOCALTIME_PATH = "/etc/localtime"
+
+
+def _iana_zone(name):
+    """The ZoneInfo for an IANA key, or None when it is not one."""
+    try:
+        return ZoneInfo(name)
+    except (ValueError, OSError, KeyError):
+        return None
+
+
+def local_zone():
+    """The machine's current local zone as ``(tzinfo, name)``.
+
+    A real IANA zone is preferred so DST changes are followed: the ``TZ``
+    environment variable, then the ``/etc/localtime`` symlink. When neither
+    names an IANA zone, the fixed offset in force right now is used.
+    """
+    name = (os.environ.get("TZ") or "").lstrip(":")
+    zone = _iana_zone(name) if name else None
+    if zone is None:
+        # The link text, not realpath: realpath can resolve on past the
+        # zoneinfo tree (macOS ends in zoneinfo.default).
+        try:
+            target = os.readlink(_LOCALTIME_PATH)
+        except OSError:
+            target = ""
+        found = re.search(r"zoneinfo(?:\.default)?/(.+)$", target)
+        if found:
+            name = found.group(1)
+            zone = _iana_zone(name)
+    if zone is not None:
+        return zone, name
+    fixed = datetime.datetime.now().astimezone().tzinfo
+    return fixed, datetime.datetime.now(fixed).strftime("UTC%z")
+
+
+def resolve_timezone(cfg):
+    """``(tzinfo, name)`` for ``cfg["timezone"]`` (default UTC).
+
+    ``local`` resolves at each call to the machine's current zone; any other
+    value is an IANA name. Every renderer goes through this one function.
+    """
+    value = cfg.get("timezone", "UTC")
+    if value == LOCAL_TIMEZONE:
+        return local_zone()
+    return ZoneInfo(value), value
 DESCRIPTION_MAX = 2000
 TITLE_MAX = 200
 LOCATION_MAX = 150
@@ -751,7 +799,7 @@ def _when(event):
         return f"{_day(start)} all-day"
     text = f"{_day(start)} {start:%H:%M}-{end:%H:%M}"
     days = (end.date() - start.date()).days
-    return text + (f"+{days}d" if days > 0 else "")
+    return text + (f"+{days}d" if days > 0 else "") + f" {start:%Z}"
 
 
 def _rsvp_text(event):
@@ -824,9 +872,12 @@ def render_event(event, max_names=0):
     return "\n".join(lines)
 
 
-def render_text(events, cfg, now, stale=False):
-    """`stale`: `now` is the last good refresh and the header says so."""
-    tz = ZoneInfo(cfg.get("timezone", "UTC"))
+def render_text(events, cfg, now, stale=False, zone=None):
+    """`stale`: `now` is the last good refresh and the header says so.
+
+    `zone` is a `(tzinfo, name)` pair from `resolve_timezone`; callers that
+    already resolved it pass it so one run uses one zone."""
+    tz, _ = zone or resolve_timezone(cfg)
     local = now.astimezone(tz)
     hours = f"{float(cfg.get('window_hours', 48)):g}"
     if stale:
@@ -874,15 +925,16 @@ def _json_row(event, tz):
     return row
 
 
-def render_json(events, cfg, now, recent=None, recent_fetched_at=None):
+def render_json(events, cfg, now, recent=None, recent_fetched_at=None,
+                zone=None):
     """The JSON twin. `recent` (events that started before now, only when
     lookback_hours > 0) goes under its own `recent_events` key; `events` is
-    never touched by it."""
-    tz = ZoneInfo(cfg.get("timezone", "UTC"))
+    never touched by it. `zone` is a resolved `(tzinfo, name)` pair."""
+    tz, tz_name = zone or resolve_timezone(cfg)
     doc = {
         "refreshed_at": now.astimezone(tz).isoformat(),
         "window_hours": cfg.get("window_hours", 48),
-        "timezone": cfg.get("timezone", "UTC"),
+        "timezone": tz_name,
         "note": UNTRUSTED_NOTE,
         "owner_email": str(cfg.get("owner_email") or "").strip().lower(),
         "events": [_json_row(event, tz) for event in events],
@@ -1451,13 +1503,15 @@ def _event_from_row(row, tz):
     return event
 
 
-def mark_stale(cfg, text_path, json_path, now):
+def mark_stale(cfg, text_path, json_path, now, zone=None):
     """Rewrite the text file as STALE when the last good refresh is too old.
 
     The JSON twin keeps its original refreshed_at, so it stays the record of the
-    last success; only events that have not yet ended are shown.
+    last success; only events that have not yet ended are shown. `zone` is a
+    resolved `(tzinfo, name)` pair.
     """
-    tz = ZoneInfo(cfg.get("timezone", "UTC"))
+    zone = zone or resolve_timezone(cfg)
+    tz = zone[0]
     limit = config.duration_seconds(cfg.get("stale_after", DEFAULT_STALE_AFTER))
     try:
         data = json.loads(json_path.read_text())
@@ -1469,7 +1523,9 @@ def mark_stale(cfg, text_path, json_path, now):
         return False
     live = [e for e in events if _bounds(e, tz)[1] > now]
     state.write_atomic(
-        text_path, render_text(live, cfg, refreshed, stale=True), mode=0o600
+        text_path,
+        render_text(live, cfg, refreshed, stale=True, zone=zone),
+        mode=0o600,
     )
     return True
 
@@ -1811,7 +1867,8 @@ def run(cfg, base_dir, dry_run=False, now=None, routine_id="calendar-cache"):
     A failed refresh keeps the previous files until they are `stale_after` old,
     then the text file is rewritten with a STALE header.
     """
-    tz = ZoneInfo(cfg.get("timezone", "UTC"))
+    zone = resolve_timezone(cfg)  # once: every render and the stale path share it
+    tz = zone[0]
     now = now or datetime.datetime.now(datetime.timezone.utc)
     text_path, json_path = _output_paths(cfg)
     if dry_run:
@@ -1825,22 +1882,22 @@ def run(cfg, base_dir, dry_run=False, now=None, routine_id="calendar-cache"):
     try:
         listed, details, wide = fetch(cfg, base_dir, now, tz)
         events = normalize(listed, details, cfg, tz)
-        text = render_text(events, cfg, now)
+        text = render_text(events, cfg, now, zone=zone)
         recent, recent_at = None, None
         if lookback_hours(cfg) > 0:
             recent, recent_at = recent_part(cfg, base_dir, now, tz, json_path)
         try:
-            twin = render_json(events, cfg, now, recent, recent_at)
+            twin = render_json(events, cfg, now, recent, recent_at, zone=zone)
         except Exception as exc:  # noqa: BLE001 - never fail on past events
             if recent is None:
                 raise
             log(f"calendar_cache WARN past events not written "
                 f"({type(exc).__name__})")
             recent, recent_at = [], None
-            twin = render_json(events, cfg, now, recent, recent_at)
+            twin = render_json(events, cfg, now, recent, recent_at, zone=zone)
     except Exception:
         try:
-            if mark_stale(cfg, text_path, json_path, now):
+            if mark_stale(cfg, text_path, json_path, now, zone=zone):
                 log("calendar_cache: refresh failed; cache marked STALE")
         except Exception:
             log("calendar_cache: could not mark the cache stale")

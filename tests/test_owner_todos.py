@@ -843,7 +843,7 @@ class ReviewModeTest(CaptureHarness):
         self.assertEqual(len(self.rows()), 1)
 
     def test_hand_logged_review_todo_is_not_overwritten(self):
-        def guard(store, source_id, etype, rid=None):
+        def guard(store, source_id, etype, rid=None, cache=None):
             return (etype == "todo", ["hand-todo"] if etype == "todo" else [])
 
         with mock.patch.object(memory_sink, "capture_guard",

@@ -37,6 +37,13 @@ Conditions (`key` in the event's details):
   AWAKE_WINDOW_SECONDS of awake time passed since the first. A tick the budget held
   neither counts nor resets anything.
 - `interrupted:<routine>`: the safety net for outages (see `attention:`).
+- `memory-adds:<store>-<hash>`: the newest ADD_FAILURE_STREAK (5) or more
+  memory adds of the routines that write to one store (grouped by real path;
+  `<hash>` is 6 hex digits of it, so two stores with one folder name stay two
+  alerts) all failed (or were parked), with
+  no successful add between them, and the newest failure is under a day old
+  (see `status.memory_add_streaks`). `status` shows the same line and exits
+  non-zero. It is the store-wide view of what `attention:` shows per routine.
 - `connector:<server>`: an MCP connector's last error has been newer than
   its last success for more than CONNECTOR_GRACE_SECONDS (counted from the
   first error since that success).
@@ -103,12 +110,14 @@ _REVIEW_ISSUE = re.compile(r"^\d+ meeting match$")
 _MEMORY_SINK_LINE = re.compile(r"^routine=\S+ memory ERROR\b")
 _MEMORY_SINK_ISSUE = re.compile(r"^\d+ memory sink$")
 _UNCAPTURED_ISSUE = re.compile(r"^\d+ meeting not captured$")
+_PARKED_ISSUE = re.compile(r"^\d+ memory parked$")
 
 LOG_TAIL_BYTES = 256 * 1024
 LAST_ERROR_CHARS = 160
 MAX_REMEDY_CHARS = 300
 CAUSES = ("connector_auth", "connector_down", "tool_error", "memory_duplicate",
-          "meeting_match", "budget", "run_state", "unknown")
+          "memory_parked", "memory_add_streak", "meeting_match", "budget",
+          "run_state", "unknown")
 # Generic advice; `{server}` is the connector name taken from the data.
 REMEDIES = {
     "connector_auth": ("Sign in to the {server} connector again (in Claude "
@@ -121,6 +130,13 @@ REMEDIES = {
                    "(/mcp) and its access"),
     "memory_duplicate": ("The memory store skipped a near-duplicate entry; "
                          "nothing to fix"),
+    "memory_parked": ("A capture was parked after the memory store kept "
+                      "refusing it; it is not retried. Log it by hand or "
+                      "fix the cause, then run `daemon.py retry-parked`"),
+    "memory_add_streak": ("Every recent `memory add` failed and none has "
+                          "succeeded since; the store is refusing or "
+                          "unreachable. Run the store CLI by hand and read "
+                          "logs/run.log"),
     "meeting_match": ("A recording matched no calendar meeting; review it, "
                       "nothing to fix in the daemon"),
     "budget": ("Raise the daily cap in state/budget.yaml (or the routine's "
@@ -469,9 +485,16 @@ def _ledger_facts(base_dir, now):
                               status.MEMORY_ERROR_WINDOW_SECONDS):
             continue
         row = facts.setdefault(entry.get("rule_id"),
-                               {"memory_errors": [], "uncaptured": 0})
-        if entry.get("memory_error"):
+                               {"memory_errors": [], "uncaptured": 0,
+                                "parked": []})
+        # A row `retry-parked` reset carries the old error until a run tries
+        # it again: not a fresh failure.
+        if (entry.get("memory_error")
+                and not entry.get("memory_retry_requested_at")):
             row["memory_errors"].append(str(entry["memory_error"]))
+        if entry.get("memory") == "memory_error_parked":
+            row["parked"].append((str(entry.get("processed_at") or ""),
+                                  str(entry.get("memory_parked_error") or "")))
         if (entry.get("calendar_match_rejected")
                 and entry.get("calendar_match_final")):
             row["uncaptured"] += 1
@@ -524,6 +547,11 @@ def _diagnose(lines, rid, streak, issues, failing, now, failures, facts):
             # "no usable result" hides why; the usage log may know.
             if _outcome_cause(failures[server][2]) == "connector_auth":
                 cause = "connector_auth"
+    elif any(_PARKED_ISSUE.match(i) for i in issues):
+        cause = "memory_parked"
+        newest = max(facts.get("parked") or [("", "")])  # newest by stamp
+        if newest[1]:
+            details["last_error"] = clean_error(newest[1], rid)
     elif all(_UNCAPTURED_ISSUE.match(i) for i in issues):
         cause = "meeting_match"
     details["cause"] = cause
@@ -584,6 +612,13 @@ def health_conditions(base_dir, routines, entries, now):
                 else f"{rid} needs attention: {text}",
                 {"routine": rid, "issues": issues, **details},
             )
+    for streak in status.memory_add_streaks(base_dir, routines, now):
+        found[f"memory-adds:{streak['id']}"] = (
+            status.add_streak_text(streak),
+            {"routines": streak["routines"], "since": streak["since"],
+             "failures": streak["failures"], "cause": "memory_add_streak",
+             "remedy": remedy_for("memory_add_streak")},
+        )
     if isinstance(entries, claude_bridge.BridgeError):
         return found  # reported by budget_conditions as usage-unreadable
     # connector_times keeps first_error only while no ok has followed it.

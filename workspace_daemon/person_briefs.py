@@ -146,10 +146,12 @@ def validate(memory_cfg, rid, memory_types):
         problems.append(
             f"{rid}: memory.person_briefs.max_per_run must not exceed max_per_day"
         )
-    if "type" in raw and raw["type"] not in memory_types:
+    # "summary" is a digest the store files apart, never a capture (#69).
+    allowed = sorted(set(memory_types) - {"summary"})
+    if "type" in raw and raw["type"] not in allowed:
         problems.append(
             f"{rid}: memory.person_briefs.type {raw['type']!r} is not a known "
-            f"entry type ({', '.join(sorted(memory_types))})"
+            f"capture type ({', '.join(allowed)})"
         )
     if "tag" in raw and (
         not isinstance(raw["tag"], str)

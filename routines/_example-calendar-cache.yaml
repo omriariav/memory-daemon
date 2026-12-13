@@ -36,7 +36,9 @@ maintenance:
   # Diff window for state/events.jsonl (new/update/cancel calendar events).
   # The one list call covers this many days; output stays window_hours. 0 = off.
   events_window_days: 7
-  # Rendering timezone (IANA).
+  # Rendering timezone: an IANA name, or `local` for the machine's current zone
+  # (re-read every run, so it follows you when you travel). Timed event lines
+  # end their time range with the zone abbreviation, e.g. `12:00-13:00 CET`.
   timezone: UTC
   # Whose RSVP is "my RSVP"; also makes events you organize show "organizer".
   owner_email: me@example.com

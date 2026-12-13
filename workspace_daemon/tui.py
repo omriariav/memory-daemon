@@ -366,6 +366,8 @@ class Collector:
             flags = [] if row["issues"] == "-" else [row["issues"]]
             if row.get("extract_failed"):
                 flags.append(f"{row['extract_failed']} extract-failed")
+            if row.get("retry_pending"):
+                flags.append(f"{row['retry_pending']} retry pending")
             status_name = row["status"]
             if status_name not in ("disabled", "in-tick"):
                 if pause:
@@ -389,6 +391,10 @@ class Collector:
 
         problems.extend(status.skip_streak_problems(
             self.base_dir, history, now))
+        problems.extend(
+            status.add_streak_text(streak)
+            for streak in status.memory_add_streaks(
+                self.base_dir, routines, now))
         latest = history.get("latest")
         last_tick = (
             f"{status._iso_age(latest['at'], now)} ("
