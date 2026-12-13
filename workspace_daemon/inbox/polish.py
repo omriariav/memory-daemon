@@ -191,7 +191,8 @@ def fetch_tone(cfg, base_dir, call_tools=None, cache=None, now=None):
     tool = cfg["tone_tool"]
     row = next((r for r in results
                 if r.get("name") == tool and not r.get("is_error")
-                and r.get("input") == pins[tool]), None)
+                and claude_bridge.matches_pins(
+                    r.get("input"), pins[tool], tool=tool)), None)
     if row is None:
         return Tone(False, "", "tone guidance: no confirmed result for the "
                                "pinned call")

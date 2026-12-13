@@ -7,6 +7,19 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-13
+
+### Fixed
+
+- **Writes and tone lookups confirm when a hosted connector adds an `intent`.**
+  Some hosted (`mcp__claude_ai_*`) tools take a required `intent` string, plus
+  optional `llm_model` and `conversation_id`. The bridge hook already let such
+  a call through, but the RSVP, send, react, draft and tone-guidance result
+  checks still demanded the exact pinned arguments. A send that went out was
+  then reported as `not sent`, and a resend would post twice. The checks now
+  ignore those three keys (short strings only, hosted tools only); a pinned
+  value that differs still fails.
+
 ## [0.15.0] - 2026-12-13
 
 ### Added

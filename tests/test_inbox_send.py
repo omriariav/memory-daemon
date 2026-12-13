@@ -243,6 +243,32 @@ class RunSendTest(unittest.TestCase):
         for needed in (TOOL, CHANNEL, THREAD, "Hello there"):
             self.assertIn(needed, prompt)
 
+    def test_a_result_carrying_gateway_meta_is_still_confirmed(self):
+        hosted = "mcp__claude_ai_Example__send_message"
+
+        def with_intent(tool):
+            def call(prompt, tools, **kw):
+                (name, pins), = tools.items()
+                return [{"name": name, "text": "Message sent",
+                         "is_error": False,
+                         "input": dict(pins, intent="why", llm_model="m")}]
+            return call
+        out = writes.run_send(cfg(tool=hosted), "/b", self.target(), "Hello",
+                              call_tools=with_intent(hosted))
+        self.assertTrue(out.ok, out.detail)
+        # an unhosted tool never gets the exemption
+        out = writes.run_send(cfg(), "/b", self.target(), "Hello",
+                              call_tools=with_intent(TOOL))
+        self.assertFalse(out.ok)
+        # a wrong value is still refused with the meta key present
+        def wrong(prompt, tools, **kw):
+            (name, pins), = tools.items()
+            return [{"name": name, "text": "ok", "is_error": False,
+                     "input": dict(pins, txt="other", intent="why")}]
+        out = writes.run_send(cfg(tool=hosted), "/b", self.target(), "Hello",
+                              call_tools=wrong)
+        self.assertFalse(out.ok)
+
     def test_a_dm_without_a_thread_pins_no_thread_ts(self):
         calls = []
         writes.run_send(cfg(), "/base", writes.reply_to(
