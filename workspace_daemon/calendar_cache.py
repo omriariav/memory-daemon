@@ -1146,7 +1146,7 @@ def scan_far_invites(cfg, base_dir, routine_id, now, tz):
             )
             listing = next(
                 (r for r in results if r["name"] == list_tool
-                 and not r.get("is_error") and r.get("input") == args),
+                 and not r.get("is_error") and claude_bridge.matches_pins(r.get("input"), args)),
                 None,
             )
             if listing is None:
@@ -1274,7 +1274,7 @@ def fetch_recent(cfg, base_dir, now, tz):
     )
     listing = next(
         (r for r in results if r["name"] == list_tool
-         and not r.get("is_error") and r.get("input") == args),
+         and not r.get("is_error") and claude_bridge.matches_pins(r.get("input"), args)),
         None,
     )
     if listing is None:
@@ -1375,7 +1375,7 @@ def _apply_freebusy(results, fb_tool, fb_args, listed):
     """Mark busy/free on `listed`; any problem leaves events unmarked."""
     call = next(
         (r for r in results if r["name"] == fb_tool and not r.get("is_error")
-         and r.get("input") == fb_args),
+         and claude_bridge.matches_pins(r.get("input"), fb_args)),
         None,
     )
     if call is None:
@@ -1430,7 +1430,7 @@ def fetch(cfg, base_dir, now, tz):
         log("calendar_cache: bridge stopped early; rendering what was fetched")
     listing = next(
         (r for r in results if r["name"] == list_tool and not r.get("is_error")
-         and r.get("input") == args),
+         and claude_bridge.matches_pins(r.get("input"), args)),
         None,
     )
     if listing is None:

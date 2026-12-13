@@ -2491,16 +2491,6 @@ def write_prompt(calls):
     )
 
 
-def _same_json(left, right):
-    """Exact JSON equality (list order and types count): a write result is
-    used only for the exact argument set that was pinned."""
-    try:
-        return (json.dumps(left, sort_keys=True)
-                == json.dumps(right, sort_keys=True))
-    except (TypeError, ValueError):
-        return False
-
-
 class _WriteOutage(Exception):
     """The write session said nothing about the threads (no attempt counts)."""
 
@@ -2550,7 +2540,7 @@ def _write_session(cfg, calls):
         row = next((
             r for r in results
             if r.get("name") == tool and not r.get("is_error")
-            and _same_json(args, r.get("input"))
+            and claude_bridge.matches_pins(r.get("input"), args)
         ), None)
         confirmed[action] = (
             confirmed_ids(row.get("text"), args["message_ids"])

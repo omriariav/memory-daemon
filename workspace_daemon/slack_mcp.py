@@ -549,7 +549,11 @@ def _norm(value):
 
 def same_args(planned, given):
     """Tolerant scalar equality of two tool-input dicts (1 == "1", not True)."""
-    if not isinstance(given, dict) or set(planned) != set(given):
+    if not isinstance(given, dict):
+        return False
+    # Gateway meta keys (e.g. "intent") are not part of the plan.
+    given = claude_bridge.without_meta(given, keep=planned)
+    if set(planned) != set(given):
         return False
     return all(_norm(planned[k]) == _norm(given[k]) for k in planned)
 

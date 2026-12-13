@@ -1233,7 +1233,7 @@ def _connector_events(source, recording_start, recording_end):
     listing = next(
         (r for r in results
          if r["name"] == list_tool and not r.get("is_error")
-         and r.get("input") == args),
+         and claude_bridge.matches_pins(r.get("input"), args)),
         None,
     )
     if listing is None:

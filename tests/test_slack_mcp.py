@@ -894,6 +894,16 @@ class SessionTest(BridgeTestCase):
         ))
         self.assertFalse(slack_mcp.same_args(planned, dict(planned, extra=1)))
 
+    def test_gateway_meta_keys_are_ignored_when_matching(self):
+        planned = {"limit": 20, "channel": "C0EXAMPLEA"}
+        self.assertTrue(slack_mcp.same_args(
+            planned, dict(planned, intent="why", llm_model="m")))
+        self.assertFalse(slack_mcp.same_args(planned, dict(planned, intent=5)))
+        self.assertFalse(slack_mcp.same_args(
+            planned, dict(planned, intent="x" * 301)))
+        self.assertFalse(slack_mcp.same_args(
+            dict(planned, channel="C0EXAMPLEB"), dict(planned, intent="why")))
+
     def test_bridge_failure_propagates(self):
         def boom(*args, **kwargs):
             raise claude_bridge.BridgeError("tool returned an error: x")
