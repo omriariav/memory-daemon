@@ -616,6 +616,34 @@ class FailureTest(Base):
         for needle in (SECRET_A, SECRET_B, "example.com", "an item"):
             self.assertNotIn(needle, blob)
 
+    def test_a_result_with_gateway_intent_is_cached(self):
+        self.snap(e1=event())
+
+        def with_intent(prompt, tools, **kwargs):
+            rows = self._call(prompt, tools, **kwargs)
+            rows[0]["input"] = dict(rows[0]["input"], intent="why")
+            return rows
+
+        with mock.patch.object(claude_bridge, "call_tools", with_intent):
+            report = fdc.run(self.cfg, self.dir, now=NOW)
+        self.assertEqual(report["refreshed"], 1)
+        self.assertEqual(report["failed"], 0)
+
+    def test_a_result_with_intent_but_another_secret_is_not_cached(self):
+        self.snap(e1=event())
+
+        def wrong_secret(prompt, tools, **kwargs):
+            rows = self._call(prompt, tools, **kwargs)
+            rows[0]["input"] = {
+                "secret": SECRET_B,
+                "intent": "why"}
+            return rows
+
+        with mock.patch.object(claude_bridge, "call_tools", wrong_secret):
+            with self.assertRaises(RuntimeError) as ctx:
+                fdc.run(self.cfg, self.dir, now=NOW)
+        self.assertIn("1 of 1 refresh(es) failed", str(ctx.exception))
+
     def test_the_bridge_error_text_is_scrubbed_by_fetch_too(self):
         self.broken[SECRET_A] = RuntimeError(f"secret {SECRET_A} rejected")
         with self.assertRaises(RuntimeError) as ctx:
