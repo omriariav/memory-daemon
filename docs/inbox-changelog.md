@@ -7,6 +7,26 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-13
+
+### Added
+
+- **Source protocol: the optional `"outcome"` in an `act` reply.** A reply of
+  `{"ok": false, "outcome": "unknown", "message": "..."}` to a `return` is
+  read as the same result as a timeout: the source tried and cannot say
+  whether the comment reached the agent. The audit says `unknown`, nothing is
+  kept and there is no retry prompt. It wins over `conflict: true` in the same
+  reply (the safe side of a double send). The source's own message is shown (and
+  logged) only when it is exactly (after the usual one-line cleaning)
+  `pasted, NOT sent: check the pane`, `enter unsure: check the pane` or `may
+  have sent: check the pane`; the toast is then `return: <that message>`. Any other message becomes `the source is not
+  sure it was sent`, with the toast `return: no answer (the source is not sure
+  it was sent); it may have reached the agent, check the pane`. The
+  comment text is still never logged or shown. Any other `outcome` value, or
+  none, is read as before (`ok` false is a refusal, `not returned: <reason>`),
+  so 0.15.x sources keep working. Other acts ignore the field. See "Return a
+  comment to an agent" in [inbox.md](inbox.md#return-a-comment-to-an-agent-b).
+
 ## [0.15.1] - 2026-12-13
 
 ### Fixed

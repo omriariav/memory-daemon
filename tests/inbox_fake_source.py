@@ -6,9 +6,13 @@
 `<state-dir>/config.json` says how `act` answers; it is re-read on every call
 so a test can change it between calls:
 
-    {"mode": "ok" | "shadow" | "conflict" | "fail" | "badjson" | "exit",
+    {"mode": "ok" | "shadow" | "conflict" | "fail" | "badjson" | "exit"
+             | "unknown",
      "modes": {"<action>": "<mode>"},     # per action, wins over "mode"
-     "sleep": 0.0}                        # seconds to wait before answering
+     "sleep": 0.0,                        # seconds to wait before answering
+     "message": "...", "outcome": ...}    # only for mode "unknown": the reply
+                                          # is `ok` false with this message and
+                                          # this `outcome` (default "unknown")
 
 Every request is appended, as received, to `<state-dir>/requests.jsonl`.
 Like a real source it is idempotent on `op_id`: the first ok or conflict
@@ -95,6 +99,11 @@ def main(argv):
     if mode == "fail":
         print(json.dumps({"ok": False, "message": "source is down",
                           "shadow": False, "conflict": False}))
+        return 0
+    if mode == "unknown":
+        print(json.dumps({"ok": False, "shadow": False, "conflict": False,
+                          "message": config.get("message", "unsure"),
+                          "outcome": config.get("outcome", "unknown")}))
         return 0
     if mode == "badjson":
         print("this is not json")

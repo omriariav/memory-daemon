@@ -184,6 +184,18 @@ class ListOutputTest(unittest.TestCase):
                 '{"ok": true, "message": "m", "shadow": true}')["shadow"], True)
         self.assertTrue(itm.parse_act_response(
             '{"ok": false, "message": "m", "conflict": true}')["conflict"])
+        # `outcome` is kept only when it is exactly "unknown"; any other value
+        # (or none) leaves the parsed reply as it was before 0.16.0
+        self.assertEqual(itm.parse_act_response(
+            '{"ok": false, "message": "m", "outcome": "unknown"}')["outcome"],
+            "unknown")
+        for raw in ('"Unknown"', '"failed"', '""', 'null', 'true', '1',
+                    '["unknown"]', '{"a": 1}'):
+            self.assertEqual(
+                itm.parse_act_response(
+                    '{"ok": false, "message": "m", "outcome": %s}' % raw),
+                {"ok": False, "message": "m", "shadow": False,
+                 "conflict": False}, raw)
         with self.assertRaises(itm.ItemError):
             itm.parse_act_response('{"ok": "yes", "message": "x"}')
         with self.assertRaises(itm.ItemError):

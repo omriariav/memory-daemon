@@ -724,11 +724,19 @@ class LocalActions:
             # Nothing was kept, so nothing is retried. A reply that could not
             # be read (a timeout, a kill, a non-zero exit, a bad reply) is
             # UNKNOWN, the source may have acted, and only its fixed class is
-            # kept: its stderr could quote the comment. A parsed refusal is
+            # kept: its stderr could quote the comment. A parsed reply that
+            # says `ok` false with `outcome` "unknown" is UNKNOWN too (the
+            # source cannot say whether it pasted; this wins over `conflict`,
+            # the safe side of a double send), with one of a few fixed
+            # messages or a fixed class, never free text. A parsed refusal is
             # FAILED. A parsed message is cleaned of the comment (scrub).
             unparsed = resp.get("unparsed")
             if unparsed:
                 resp = dict(resp, message=unparsed)
+                status = acts_mod.UNKNOWN
+            elif acts_mod.unknown_outcome(resp):
+                resp = dict(resp, message=acts_mod.unknown_message(
+                    resp["message"]))
                 status = acts_mod.UNKNOWN
             else:
                 resp = dict(resp, message=acts_mod.scrub(

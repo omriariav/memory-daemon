@@ -361,7 +361,10 @@ def parse_act_response(text):
     """Validate the stdout of `act`: `{"ok": bool, "message": str}`, plus the
     optional `"shadow": bool` (the source only logged the op) and
     `"conflict": bool` (the item changed since it was shown; the op was not
-    applied). Both default to false."""
+    applied). Both default to false. A third optional field, `"outcome"`, is
+    kept only when it is exactly `"unknown"` (the source cannot say whether it
+    acted; the inbox reads it for `return` only, see acts.unknown_outcome);
+    any other value is dropped, so a reply without it parses as before."""
     try:
         doc = json.loads(text)
     except ValueError as exc:
@@ -377,6 +380,8 @@ def parse_act_response(text):
         if not isinstance(value, bool):
             raise ItemError(f"response {flag} must be a bool")
         out[flag] = value
+    if doc.get("outcome") == "unknown":
+        out["outcome"] = "unknown"
     return out
 
 
