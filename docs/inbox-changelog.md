@@ -7,6 +7,8 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-13
+
 ### Added
 
 - **The `return` act and the `B` key.** `acts:` accepts `return`. On a row
