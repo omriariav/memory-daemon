@@ -8,6 +8,7 @@ unexpected denies: a hook that errors open would defeat the allowlist.
 import hashlib
 import json
 import os
+import re
 import sys
 
 SELECT_PREFIX = "select:"
@@ -18,6 +19,9 @@ SELECT_PREFIX = "select:"
 # else in those slots is an ordinary unexpected argument.
 GATEWAY_META_KEYS = ("intent", "llm_model", "conversation_id")
 GATEWAY_META_MAX_CHARS = 300
+# Only hosted connector tools get the exemption: a local tool may take one of
+# these names as a real argument, which then stays pinned or denied.
+HOSTED_TOOL = re.compile(r"^mcp__claude_ai_[A-Za-z0-9_-]+__")
 
 
 def _same(left, right):
@@ -29,12 +33,16 @@ def _same(left, right):
         return False
 
 
-def without_meta(tool_input, keep=()):
+def without_meta(tool_input, keep=(), tool=None):
     """`tool_input` minus gateway meta keys holding a bounded string.
 
-    A key in `keep` (a pinned key) is never dropped; a meta key with any
-    other kind of value (non-string, too long) stays and so counts as extra.
+    Only for a hosted connector tool (`tool` names one); any other tool, or no
+    tool name, drops nothing. A key in `keep` (a pinned key) is never dropped;
+    a meta key with any other kind of value (non-string, too long) stays and
+    so counts as extra.
     """
+    if not isinstance(tool, str) or not HOSTED_TOOL.match(tool):
+        return dict(tool_input)
     return {
         key: value for key, value in tool_input.items()
         if key in keep or not (
@@ -43,19 +51,27 @@ def without_meta(tool_input, keep=()):
     }
 
 
-def matches_pins(tool_input, pinned, allow_extra=False):
+def matches_pins(tool_input, pinned, allow_extra=False, tool=None):
     """True when every pinned key is present with its exact value and, unless
-    `allow_extra`, nothing else is, gateway meta keys aside. The one place
-    this comparison lives: the hook, the stream re-check and the routines'
-    result checks all use it."""
+    `allow_extra`, nothing else is, gateway meta keys of a hosted tool `tool`
+    aside. The one place this comparison lives: the hook, the stream re-check
+    and the routines' result checks all use it (they pass the tool name)."""
+    return mismatch(tool_input, pinned, allow_extra, tool) is None
+
+
+def mismatch(tool_input, pinned, allow_extra=False, tool=None):
+    """None when the input matches its pins, else a short reason naming the
+    offending key (`matches_pins` is this, as a bool)."""
     if not isinstance(tool_input, dict) or not isinstance(pinned, dict):
-        return False
+        return "has malformed arguments"
     for key, value in pinned.items():
         if key not in tool_input or not _same(tool_input[key], value):
-            return False
+            return f"argument {key} does not match its pin"
     if allow_extra:
-        return True
-    return set(without_meta(tool_input, keep=pinned)) == set(pinned)
+        return None
+    if set(without_meta(tool_input, keep=pinned, tool=tool)) != set(pinned):
+        return "has arguments outside its pins"
+    return None
 
 
 def decide(payload, tools, exact_args=False):
@@ -90,10 +106,9 @@ def decide(payload, tools, exact_args=False):
         return False, f"tool {name} is not allowlisted"
     if not isinstance(pins, dict):
         raise ValueError("malformed allowlist")
-    if not matches_pins(tool_input, pins, allow_extra=True):
-        return False, f"tool {name} has an argument that does not match its pin"
-    if exact_args and not matches_pins(tool_input, pins):
-        return False, f"tool {name} has arguments outside its pins"
+    reason = mismatch(tool_input, pins, allow_extra=not exact_args, tool=name)
+    if reason is not None:
+        return False, f"tool {name} {reason}"
     return True, "allowlisted tool call"
 
 
