@@ -58,6 +58,7 @@ MODULES = {
     "tests.test_inbox_start_task_ui": 30.0,
     "tests.test_inbox_away": 30.0,
     "tests.test_inbox_pane": 38.0,
+    "tests.test_inbox_return": 33.0,
 }
 
 # Inbox test modules the plain `test` job already runs (they need no Textual).
