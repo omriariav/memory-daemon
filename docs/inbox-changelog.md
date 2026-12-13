@@ -7,6 +7,8 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-13
+
 A staged Tasks view, behind a setting, and the optional `meta` keys it reads.
 With no `tasks:` setting and a source that sends none of the new keys, the
 inbox behaves exactly as before.
