@@ -15,10 +15,11 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
   `{"ok": false, "outcome": "unknown", "message": "..."}` to a `return` is
   read as the same result as a timeout: the source tried and cannot say
   whether the comment reached the agent. The audit says `unknown`, nothing is
-  kept and there is no retry prompt. The source's own message is shown (and
-  logged) only when it is exactly `pasted, NOT sent: check the pane`, `enter
-  unsure: check the pane` or `may have sent: check the pane`; the toast is
-  then `return: <that message>`. Any other message becomes `the source is not
+  kept and there is no retry prompt. It wins over `conflict: true` in the same
+  reply (the safe side of a double send). The source's own message is shown (and
+  logged) only when it is exactly (after the usual one-line cleaning)
+  `pasted, NOT sent: check the pane`, `enter unsure: check the pane` or `may
+  have sent: check the pane`; the toast is then `return: <that message>`. Any other message becomes `the source is not
   sure it was sent`, with the toast `return: no answer (the source is not sure
   it was sent); it may have reached the agent, check the pane`. The
   comment text is still never logged or shown. Any other `outcome` value, or

@@ -698,13 +698,16 @@ live agent, so it is the strictest one:
   `unknown`): the source may already have acted, so send the comment again only
   after you looked. A parsed reply `{"ok": false, "outcome": "unknown", ...}`
   is the same unknown result (audit `unknown`, nothing kept, no retry prompt):
-  the source tried and cannot say whether the comment reached the agent. When
-  the source's message is exactly `pasted, NOT sent: check the pane`, `enter
+  the source tried and cannot say whether the comment reached the agent. It
+  wins over `conflict` true in the same reply (the safe side of a double send:
+  "check the pane", not "nothing was returned"). When the source's message
+  is exactly (after the usual one-line cleaning: control characters removed,
+  whitespace collapsed and trimmed) `pasted, NOT sent: check the pane`, `enter
   unsure: check the pane` or `may have sent: check the pane`, the toast is just
   `return: <that message>`; any other message is replaced by `the source is
   not sure it was sent`, with the generic `no answer` toast above. Any other
-  `outcome` value, or none, is a refusal as before. Both are gone after the
-  toast. A `conflict` (the agent changed since you looked) says so
+  `outcome` value, or none, is a refusal as before. Each of the three is gone
+  after the toast. A `conflict` alone (the agent changed since you looked) says so
   and is not retried. A `return` found in the pending file, whatever put it
   there, is removed unsent. It never counts in `N not synced`. A kill of the
   inbox during the call leaves no inbox record; only the source's own log
