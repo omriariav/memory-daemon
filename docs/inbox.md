@@ -578,6 +578,18 @@ One JSON object on stdout: `{"ok": bool, "message": str, "shadow": bool,
 "conflict": bool}`. A source in shadow mode logs the op without applying it and
 answers `ok` true with `shadow` true.
 
+A reply may also carry the optional `"outcome"` (0.16.0). Only
+`"outcome": "unknown"` together with `"ok": false` means something: the source
+tried but cannot say whether it acted. The inbox reads it for the `return` act
+only (see [Return a comment to an agent](#return-a-comment-to-an-agent-b)); for
+any other act it is ignored. Any other value, or no `outcome`, changes
+nothing: a reply is read exactly as it was before 0.16.0, so a source written
+for 0.15.x keeps working.
+
+```json
+{"v": 1, "ok": false, "outcome": "unknown", "message": "may have sent: check the pane"}
+```
+
 | Outcome | What the inbox does |
 | --- | --- |
 | `ok` true | Keeps the local mark and says `✓ synced` (or `shadow` when `shadow` is true). |
@@ -679,12 +691,19 @@ live agent, so it is the strictest one:
 - **Never retried.** The op is **not** written to the pending file, neither
   before nor after the call: a retry minutes later could act on a screen that
   has changed. Two failures are told apart. A **refusal** (a parsed reply with
-  `ok` false) is shown once as `not returned: <reason>`: nothing was sent. A
-  reply that **could not be read** (a timeout, a kill, a non-zero exit, a bad
-  reply) is shown once as `return: no answer (<class>); it may have reached the
-  agent, check the pane` (the audit says `unknown`): the source may already
-  have acted, so send the comment again only after you looked. Both are gone
-  after the toast. A `conflict` (the agent changed since you looked) says so
+  `ok` false and no unknown outcome, below) is shown once as `not returned:
+  <reason>`: nothing was sent. A reply that **could not be read** (a timeout,
+  a kill, a non-zero exit, a bad reply) is shown once as `return: no answer
+  (<class>); it may have reached the agent, check the pane` (the audit says
+  `unknown`): the source may already have acted, so send the comment again only
+  after you looked. A parsed reply `{"ok": false, "outcome": "unknown", ...}`
+  is the same unknown result (same toast and audit, nothing kept, no retry
+  prompt): the source tried and cannot say whether the comment reached the
+  agent. Of such a reply the inbox shows the source's message only when it is
+  exactly `pasted, NOT sent: check the pane`, `enter unsure: check the pane` or
+  `may have sent: check the pane`; any other message is replaced by `the source
+  is not sure it was sent`. Any other `outcome` value, or none, is a refusal as
+  before. Both are gone after the toast. A `conflict` (the agent changed since you looked) says so
   and is not retried. A `return` found in the pending file, whatever put it
   there, is removed unsent. It never counts in `N not synced`. A kill of the
   inbox during the call leaves no inbox record; only the source's own log
