@@ -12,6 +12,13 @@ import sys
 
 SELECT_PREFIX = "select:"
 
+# Meta arguments a connector gateway adds to (some) MCP tools, e.g. a required
+# "intent" ("why are you calling this tool"). They carry no payload, so a call
+# is compared to its pins ignoring them, but only as short strings: anything
+# else in those slots is an ordinary unexpected argument.
+GATEWAY_META_KEYS = ("intent", "llm_model", "conversation_id")
+GATEWAY_META_MAX_CHARS = 300
+
 
 def _same(left, right):
     """Exact JSON equality: True != 1 and 1 != 1.0 (Python == would pass both)."""
@@ -22,13 +29,43 @@ def _same(left, right):
         return False
 
 
+def without_meta(tool_input, keep=()):
+    """`tool_input` minus gateway meta keys holding a bounded string.
+
+    A key in `keep` (a pinned key) is never dropped; a meta key with any
+    other kind of value (non-string, too long) stays and so counts as extra.
+    """
+    return {
+        key: value for key, value in tool_input.items()
+        if key in keep or not (
+            key in GATEWAY_META_KEYS and isinstance(value, str)
+            and len(value) <= GATEWAY_META_MAX_CHARS)
+    }
+
+
+def matches_pins(tool_input, pinned, allow_extra=False):
+    """True when every pinned key is present with its exact value and, unless
+    `allow_extra`, nothing else is, gateway meta keys aside. The one place
+    this comparison lives: the hook, the stream re-check and the routines'
+    result checks all use it."""
+    if not isinstance(tool_input, dict) or not isinstance(pinned, dict):
+        return False
+    for key, value in pinned.items():
+        if key not in tool_input or not _same(tool_input[key], value):
+            return False
+    if allow_extra:
+        return True
+    return set(without_meta(tool_input, keep=pinned)) == set(pinned)
+
+
 def decide(payload, tools, exact_args=False):
     """Return (allowed, reason) for one tool call against {name: pins}.
 
     By default a call must carry every pinned argument with its exact value;
     extra arguments are allowed. With `exact_args` the call must carry exactly
     the pinned arguments and nothing else (for writes, where an extra argument
-    such as a notification flag would change what the call does).
+    such as a notification flag would change what the call does), except the
+    gateway meta keys (see GATEWAY_META_KEYS) as short strings.
 
     Raises ValueError on malformed input; main() turns that into a deny.
     """
@@ -53,10 +90,9 @@ def decide(payload, tools, exact_args=False):
         return False, f"tool {name} is not allowlisted"
     if not isinstance(pins, dict):
         raise ValueError("malformed allowlist")
-    for key, value in pins.items():
-        if key not in tool_input or not _same(tool_input[key], value):
-            return False, f"tool {name} argument {key} does not match its pin"
-    if exact_args and set(tool_input) != set(pins):
+    if not matches_pins(tool_input, pins, allow_extra=True):
+        return False, f"tool {name} has an argument that does not match its pin"
+    if exact_args and not matches_pins(tool_input, pins):
         return False, f"tool {name} has arguments outside its pins"
     return True, "allowlisted tool call"
 

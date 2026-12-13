@@ -38,6 +38,11 @@ import yaml
 from . import claude_bridge_hook, sleepclock, state
 from .shell import claude_bin, utc_now_iso
 
+# One implementation, shared with the stdlib-only hook (see its docstrings).
+GATEWAY_META_KEYS = claude_bridge_hook.GATEWAY_META_KEYS
+matches_pins = claude_bridge_hook.matches_pins
+without_meta = claude_bridge_hook.without_meta
+
 HOOK_PATH = Path(__file__).with_name("claude_bridge_hook.py")
 
 # Built-ins removed so only ToolSearch, Read, Glob and Grep stay visible. The
