@@ -7,6 +7,37 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+### Added
+
+- **The `return` act and the `B` key.** `acts:` accepts `return`. On a row
+  whose agent has `meta.returnable: true` and whose source lists `return` (an
+  agent row, or a task row with an agent folded into it or started from it),
+  `B` (also `Return to agent…` in the row menu and the command palette, and
+  `B return` in the footer) opens `Comment to <name>:`, a required one-line
+  prompt of plain text (at most 300 characters; `esc` cancels). It sends `return` with
+  `{"note": "<comment>"}` after the 5 s undo window, to the source of the
+  *agent row* (its `id` and `meta`), which need not be the task row's source.
+  The row says `returning…` while it waits. It is the strictest act:
+  quitting inside the undo window cancels it, it is **never written to the
+  pending file and never retried** (a refusal is shown once as `not
+  returned: <reason>`; a timeout, a kill, a non-zero exit or a bad reply as
+  `return: no answer (<class>); it may have reached the agent, check the
+  pane`), it has no inverse in the ops log, and the **comment text is never
+  logged**: the ops log keeps `{"note_chars": n}` in place of the args and no
+  `meta`, the audit rows and toasts keep a length, a reply that could not be
+  read keeps only its fixed class (never stderr), and a parsed message that
+  quotes the comment is scrubbed or replaced by a fixed reason. A pasted text
+  of several lines is joined with spaces. `r` stays refresh everywhere. See
+  "Return a comment to an agent" in
+  [inbox.md](inbox.md#return-a-comment-to-an-agent-b).
+
+### Changed
+
+- `B` is a key of the inbox now, so an `actions:` entry on `B` is refused with
+  the list of free keys (give it another letter). The free ones are
+  `F H K N O Q U W Z` and `h l p z`.
+- A row with more footer hints than fit drops `J jump` first, then `B return`.
+
 ## [0.14.0] - 2026-12-13
 
 A staged Tasks view, behind a setting, and the optional `meta` keys it reads.
@@ -70,27 +101,6 @@ inbox behaves exactly as before.
 - **`pane.enter: jump`** (default `menu`): `enter` jumps on an agent row that
   has a pane. `.` opens the row menu on any row, and the palette keeps "Row
   menu".
-- **The `return` act and the `B` key.** `acts:` accepts `return`. On a row
-  whose agent has `meta.returnable: true` and whose source lists `return` (an
-  agent row, or a task row with an agent folded into it), `B` (also `Return
-  to agent…` in the row menu and the command palette, and `B return` in the
-  footer) opens `Comment to <name>:`, a required one-line prompt of plain text
-  (at most 300 characters; `esc` cancels). It sends `return` with
-  `{"note": "<comment>"}` after the 5 s undo window, to the source of the
-  *agent row* (its `id` and `meta`), which need not be the task row's source.
-  The row says `returning…` while it waits. It is the strictest act:
-  quitting inside the undo window cancels it, it is **never written to the
-  pending file and never retried** (a refusal is shown once as `not
-  returned: <reason>`; a timeout, a kill, a non-zero exit or a bad reply as
-  `return: no answer (<class>); it may have reached the agent, check the
-  pane`), it has no inverse in the ops log, and the **comment text is never
-  logged**: the ops log keeps `{"note_chars": n}` in place of the args and no
-  `meta`, the audit rows and toasts keep a length, a reply that could not be
-  read keeps only its fixed class (never stderr), and a parsed message that
-  quotes the comment is scrubbed or replaced by a fixed reason. A pasted text
-  of several lines is joined with spaces. `r`
-  stays refresh everywhere. See "Return a comment to an agent" in
-  [inbox.md](inbox.md#return-a-comment-to-an-agent-b).
 
 ### Changed
 
@@ -108,11 +118,11 @@ inbox behaves exactly as before.
   menu leave them out.
 - In the staged layout `f` opens the workstream picker instead of cycling the
   sources. The help overlay says so.
-- `V`, `J` and `B` are keys of the inbox now, so an `actions:` entry on one of
-  them is refused with the list of free keys (give it another letter). The free
-  ones are `F H K N O Q U W Z` and `h l p z`. `B` returns a comment to an agent.
+- `V` and `J` are keys of the inbox now, so an `actions:` entry on `V` or `J`
+  is refused (give it another letter). The free ones are `B F H K N O Q U W Z`
+  and `h l p z`.
 - The footer's last two hints, `enter more` and `? help`, always stay: a row
-  with more hints than fit drops `J jump` first, then `B return`.
+  with more hints than fit drops `J jump` first.
 
 ## [0.13.7] - 2026-11-30
 

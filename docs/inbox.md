@@ -2430,7 +2430,7 @@ footer shows at most these hints (seven at most; the last two, `enter more` and
 | `# tags` | on a task row whose source lists `tag` |
 | `t task` | `task_launcher:` is set and the row can start a task (not a digest, saved, review or agent row, an invite or an alert, and not a row whose task is still running) |
 | `o open` | the row has a link, or `slack_open:` gives it one, or the task started from it has finished and has a report link |
-| `B return` | the row's agent has `meta.returnable: true` and its source lists `return` (an agent row, or a task row with an agent folded into it) |
+| `B return` | the row's agent has `meta.returnable: true` and its source lists `return` (an agent row, or a task row with an agent folded into it or started from it) |
 | `J jump` | `pane:` is set and the row has a pane (see [Peek and jump](#peek-and-jump-v-j)) |
 | `enter more` | always (with `pane.enter: jump`, on an agent row with a pane: `enter jump` and `. menu`) |
 | `? help` | always |

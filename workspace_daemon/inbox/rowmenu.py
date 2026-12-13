@@ -14,8 +14,9 @@ from . import items as itm_items
 from . import tasks as tasksmod
 from . import views
 
-# a send, d, s, #, t, B, o, enter and ?: nine hints, but no row has all of them
-# (`a` is never on a task, `#` only on a task); `enter` and `?` always stay
+# a send, d, s, #, t, o, B, J, enter and ?: ten hints, but no row has all of
+# them (`a` is never on a task, `#` only on a task); `enter` and `?` always
+# stay, so a crowded footer drops J first, then B
 FOOTER_MAX = 7
 
 # The menu's groups, in the order they are listed.
@@ -244,12 +245,12 @@ def _closable(app, it):
 
 def verb_hints(app, it):
     """The footer of a selected row: at most FOOTER_MAX hints, in this order:
-    a <label>, d done, s later, # tags, t task, o open, B return, J jump, enter
-    more, ? help (a crowded footer drops the later ones, `J` first, then `B`,
-    never the last two). A
-    task shows `d`, `s` and `#` only when its source lists the act (the keys
-    only say so otherwise; `#` is a task's only); `t` shows with a configured
-    task launcher on a row that can start one."""
+    a <label>, d done, s later, # tags, t task, o open, B return, J jump,
+    enter more, ? help (a crowded footer drops the later ones, `J` first, then
+    `B`, never the last two). A task shows `d`, `s` and `#` only when its
+    source lists the act (the keys only say so otherwise; `#` is a task's
+    only); `t` shows with a configured task launcher on a row that can start
+    one."""
     hints = []
     label = approve_label(app, it)
     if label:
@@ -267,8 +268,8 @@ def verb_hints(app, it):
         hints.append(("o", "open"))
     # `B` returns a comment to the agent. `J` jumps to the agent's pane. Both
     # come after the five verbs, so a crowded footer drops `J` first, then `B`
-    # (`J` is the first entry of the row menu). With `pane.enter: jump` Enter does it on an agent row, so the footer says
-    # so and `.` is the menu.
+    # (`J` is the first entry of the row menu). With `pane.enter: jump` Enter
+    # does it on an agent row, so the footer says so and `.` is the menu.
     tail = [("⏎", "more"), ("?", "help")]
     if return_ok(app, it):
         hints.append(("B", "return"))
