@@ -566,6 +566,20 @@ class RunRsvpTest(unittest.TestCase):
         self.assertFalse(out.ok)
         self.assertIn("pinned", out.detail)
 
+    def test_a_result_carrying_gateway_meta_is_still_confirmed(self):
+        hosted = "mcp__claude_ai_Example__respond_to_event"
+        cfg = validated({"rsvp": dict(RSVP_CFG, tool=hosted)})["rsvp"]
+
+        def call(prompt, tools, **kw):
+            (name, pins), = tools.items()
+            return [{"name": name, "text": "Event updated", "is_error": False,
+                     "input": dict(pins, intent="why")}]
+        self.assertTrue(writes.run_rsvp(
+            cfg, "/b", EVENT, CAL, "accepted", call_tools=call).ok)
+        # not a hosted tool: the extra key is off-pin, so it is not success
+        self.assertFalse(writes.run_rsvp(
+            self.cfg(), "/b", EVENT, CAL, "accepted", call_tools=call).ok)
+
     def test_error_results_and_tool_reported_failures(self):
         pins = writes.rsvp_pins(self.cfg(), EVENT, CAL, "accepted")
 

@@ -558,6 +558,37 @@ class SafetyTest(RunBase):
                     self.run_once()
         self.assertEqual(self.memory.calls, [])
 
+    def test_result_with_gateway_intent_is_accepted(self):
+        row = {"name": TOOL, "text": self.text, "is_error": False,
+               "input": {"secret": SECRET, "intent": "why",
+                         "llm_model": "m", "conversation_id": "c-1"}}
+        with mock.patch.object(fti.claude_bridge, "call_tools",
+                               return_value=[row]):
+            self.assertEqual(fti.fetch(self.cfg, self.dir), self.text)
+            self.assertEqual(
+                fti.fetch(self.cfg, self.dir, exact_args=True), self.text)
+
+    def test_result_with_intent_but_another_secret_is_rejected(self):
+        row = {"name": TOOL, "text": "x", "is_error": False,
+               "input": {"secret": "other",
+                         "intent": "why"}}
+        with mock.patch.object(fti.claude_bridge, "call_tools",
+                               return_value=[row]):
+            with self.assertRaises(claude_bridge.BridgeError):
+                fti.fetch(self.cfg, self.dir)
+
+    def test_result_with_an_unexpected_extra_key_is_rejected(self):
+        row = {"name": TOOL, "text": "x", "is_error": False,
+               "input": {"secret": SECRET, "intent": "why", "extra": "y"}}
+        with mock.patch.object(fti.claude_bridge, "call_tools",
+                               return_value=[row]):
+            with self.assertRaises(claude_bridge.BridgeError):
+                fti.fetch(self.cfg, self.dir)
+
+    def test_prompt_gives_a_fixed_intent(self):
+        fti.fetch(self.cfg, self.dir)
+        self.assertIn(f'"{fti.READ_INTENT}"', self.calls[0][0])
+
     def test_unparseable_document_never_partially_applies(self):
         self.run_once(simple_doc((1, "TODO", "A", "S")))
         n = len(self.memory.calls)

@@ -38,6 +38,18 @@ import yaml
 from . import claude_bridge_hook, sleepclock, state
 from .shell import claude_bin, utc_now_iso
 
+# One implementation, shared with the stdlib-only hook (see its docstrings).
+GATEWAY_META_KEYS = claude_bridge_hook.GATEWAY_META_KEYS
+matches_pins = claude_bridge_hook.matches_pins
+without_meta = claude_bridge_hook.without_meta
+
+
+def intent_sentence(text):
+    """Prompt sentence giving a fixed `intent` text, so the model does not
+    write its own (a hosted gateway may require the argument)."""
+    return (f'If a tool has an `intent` argument, pass "{text}" as its '
+            "value. ")
+
 HOOK_PATH = Path(__file__).with_name("claude_bridge_hook.py")
 
 # Built-ins removed so only ToolSearch, Read, Glob and Grep stay visible. The

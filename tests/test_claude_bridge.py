@@ -1398,6 +1398,72 @@ class RelativeBaseDirTest(BridgeBase):
         self.assertTrue(claude_bridge._absolute("x").is_absolute())
 
 
+class MatchesPinsTest(unittest.TestCase):
+    PINS = {"secret": "00000000-0000-0000-0000-000000000001"}
+    HOSTED = "mcp__claude_ai_Example__read_item"
+
+    def test_exposed_on_the_bridge_module(self):
+        self.assertIs(claude_bridge.matches_pins, claude_bridge_hook.matches_pins)
+        self.assertEqual(claude_bridge.GATEWAY_META_KEYS,
+                         ("intent", "llm_model", "conversation_id"))
+
+    def test_matches_with_and_without_meta_keys(self):
+        self.assertTrue(claude_bridge.matches_pins(dict(self.PINS), self.PINS, tool=self.HOSTED))
+        given = dict(self.PINS, intent="why", llm_model="m",
+                     conversation_id="c-1")
+        self.assertTrue(claude_bridge.matches_pins(given, self.PINS, tool=self.HOSTED))
+
+    def test_only_hosted_connector_tools_get_the_exemption(self):
+        given = dict(self.PINS, intent="why")
+        for tool in ("mcp__local__read_item", "mcp__claude_ai__x", "Bash",
+                     "", None):
+            self.assertFalse(
+                claude_bridge.matches_pins(given, self.PINS, tool=tool), tool)
+        self.assertFalse(claude_bridge.matches_pins(given, self.PINS))
+        self.assertTrue(claude_bridge.matches_pins(
+            given, self.PINS, tool=self.HOSTED))
+        # a non-hosted tool may still pin the key itself
+        pins = dict(self.PINS, intent="fixed")
+        self.assertTrue(claude_bridge.matches_pins(
+            dict(pins), pins, tool="mcp__local__read_item"))
+
+    def test_a_pinned_mismatch_still_fails(self):
+        given = {"secret": "00000000-0000-0000-0000-000000000002",
+                 "intent": "why"}
+        self.assertFalse(claude_bridge.matches_pins(given, self.PINS, tool=self.HOSTED))
+        self.assertFalse(claude_bridge.matches_pins({"intent": "why"}, self.PINS, tool=self.HOSTED))
+        self.assertFalse(claude_bridge.matches_pins(None, self.PINS, tool=self.HOSTED))
+
+    def test_any_other_extra_key_fails_unless_extras_are_allowed(self):
+        given = dict(self.PINS, intent="why", notify=True)
+        self.assertFalse(claude_bridge.matches_pins(given, self.PINS, tool=self.HOSTED))
+        self.assertTrue(
+            claude_bridge.matches_pins(given, self.PINS, allow_extra=True, tool=self.HOSTED))
+
+    def test_meta_values_must_be_bounded_strings(self):
+        limit = claude_bridge_hook.GATEWAY_META_MAX_CHARS
+        ok = dict(self.PINS, intent="x" * limit)
+        self.assertTrue(claude_bridge.matches_pins(ok, self.PINS, tool=self.HOSTED))
+        for bad in ("x" * (limit + 1), 5, True, None, ["why"], {"a": "b"}):
+            given = dict(self.PINS, intent=bad)
+            self.assertFalse(claude_bridge.matches_pins(given, self.PINS, tool=self.HOSTED), bad)
+
+    def test_a_pinned_meta_key_keeps_exact_matching(self):
+        pins = dict(self.PINS, intent="fixed")
+        self.assertTrue(claude_bridge.matches_pins(dict(pins), pins, tool=self.HOSTED))
+        self.assertFalse(claude_bridge.matches_pins(
+            dict(pins, intent="other"), pins, tool=self.HOSTED))
+
+    def test_pins_keep_exact_json_types(self):
+        pins = {"n": 1, "inserts": [{"content": "a"}]}
+        self.assertTrue(claude_bridge.matches_pins(
+            {"n": 1, "inserts": [{"content": "a"}], "intent": "i"}, pins, tool=self.HOSTED))
+        self.assertFalse(claude_bridge.matches_pins(
+            {"n": True, "inserts": [{"content": "a"}]}, pins, tool=self.HOSTED))
+        self.assertFalse(claude_bridge.matches_pins(
+            {"n": 1, "inserts": [{"content": "b"}]}, pins, tool=self.HOSTED))
+
+
 class HookTest(unittest.TestCase):
     TOOLS = {TOOL_A: {"calendar": "primary"}, TOOL_B: {}}
 
@@ -1417,6 +1483,58 @@ class HookTest(unittest.TestCase):
         for name in ("mcp__claude_ai_Example__delete_item", "Read", "Glob",
                      "Grep", "Bash"):
             self.assertFalse(self.decide(name, {"file_path": "x"}), name)
+
+    def test_gateway_meta_keys_pass_in_both_modes(self):
+        tools = {TOOL_A: {"calendar": "primary"}}
+        given = {"calendar": "primary", "intent": "why", "llm_model": "m",
+                 "conversation_id": "c"}
+        for exact in (False, True):
+            self.assertTrue(claude_bridge_hook.decide(
+                {"tool_name": TOOL_A, "tool_input": given}, tools, exact)[0])
+
+    def test_exact_mode_still_denies_other_extras_and_bad_meta(self):
+        tools = {TOOL_A: {"calendar": "primary"}}
+        limit = claude_bridge_hook.GATEWAY_META_MAX_CHARS
+        for extra in ({"notify": True}, {"intent": 5},
+                      {"intent": "x" * (limit + 1)},
+                      {"intent": "ok", "notify": "y"}):
+            given = dict({"calendar": "primary"}, **extra)
+            self.assertFalse(claude_bridge_hook.decide(
+                {"tool_name": TOOL_A, "tool_input": given}, tools, True)[0],
+                extra)
+
+    def test_meta_keys_never_excuse_a_pin_mismatch(self):
+        tools = {TOOL_A: {"calendar": "primary"}}
+        for exact in (False, True):
+            self.assertFalse(claude_bridge_hook.decide(
+                {"tool_name": TOOL_A, "tool_input": {
+                    "calendar": "other", "intent": "why"}}, tools, exact)[0])
+
+    def test_a_local_tool_gets_no_meta_exemption(self):
+        local = "mcp__local__list_items"
+        tools = {local: {"calendar": "primary"}}
+        given = {"calendar": "primary", "intent": "why"}
+        self.assertTrue(claude_bridge_hook.decide(
+            {"tool_name": local, "tool_input": given}, tools, False)[0])
+        allowed, reason = claude_bridge_hook.decide(
+            {"tool_name": local, "tool_input": given}, tools, True)
+        self.assertFalse(allowed)
+        self.assertIn("outside its pins", reason)
+
+    def test_the_deny_reason_names_the_mismatched_key(self):
+        tools = {TOOL_A: {"calendar": "primary", "limit": 5}}
+        allowed, reason = claude_bridge_hook.decide(
+            {"tool_name": TOOL_A, "tool_input": {
+                "calendar": "primary", "limit": 6}}, tools)
+        self.assertFalse(allowed)
+        self.assertIn("argument limit does not match its pin", reason)
+
+    def test_the_stream_recheck_accepts_meta_keys(self):
+        tools = {TOOL_A: {"calendar": "primary"}}
+        self.assertTrue(claude_bridge._call_allowed(
+            TOOL_A, {"calendar": "primary", "intent": "why"}, tools, True))
+        self.assertFalse(claude_bridge._call_allowed(
+            TOOL_A, {"calendar": "primary", "other": "x"}, tools, True))
 
     def test_pins_need_exact_json_type(self):
         tools = {TOOL_A: {"flag": True, "n": 1, "tags": ["a"]}}

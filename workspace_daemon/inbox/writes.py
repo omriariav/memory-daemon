@@ -140,7 +140,8 @@ def run_rsvp(cfg, base_dir, event_id, calendar_id, response, call_tools=None):
     answered = next(
         (r for r in results
          if r.get("name") == tool and not r.get("is_error")
-         and r.get("input") == pins[tool]), None)
+         and claude_bridge.matches_pins(
+             r.get("input"), pins[tool], tool=tool)), None)
     if answered is None:
         return Outcome(False, "no confirmed result for the pinned call")
     if _tool_failure(answered.get("text")):
@@ -418,7 +419,8 @@ def _run_pinned(cfg, base_dir, pins, tag, call_tools, what, failed,
         return Outcome(False, f"cannot run: {type(exc).__name__}")
     rows = [r for r in results
             if r.get("name") == tool and not r.get("is_error")
-            and r.get("input") == pins[tool]]
+            and claude_bridge.matches_pins(
+                r.get("input"), pins[tool], tool=tool)]
     if marker and any(_names_marker(r, marker) for r in results
                       if r.get("name") == tool):
         return Outcome(False, ATTACHED_DRAFT_MSG)

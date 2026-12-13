@@ -454,6 +454,43 @@ class ExportTest(OutboundBase):
                 self.run_once()
         self.assertEqual(self.items()["a1"]["state"], "attempted")
 
+    def test_write_result_with_gateway_intent_is_accepted(self):
+        write_entry(self.store, "a1")
+        orig = self._call
+
+        def with_intent(prompt, tools, **kw):
+            rows = orig(prompt, tools, **kw)
+            if WTOOL in tools:
+                rows[0]["input"] = dict(rows[0]["input"],
+                                        intent="why", llm_model="m")
+            return rows
+
+        with mock.patch.object(fto.claude_bridge, "call_tools", with_intent):
+            self.run_once()
+        self.assertEqual(self.items()["a1"]["state"], "exported")
+
+    def test_write_with_intent_but_another_secret_is_rejected(self):
+        write_entry(self.store, "a1")
+        orig = self._call
+
+        def tamper(prompt, tools, **kw):
+            rows = orig(prompt, tools, **kw)
+            if WTOOL in tools:
+                rows[0]["input"] = dict(
+                    rows[0]["input"], intent="why",
+                    secret="other")
+            return rows
+
+        with mock.patch.object(fto.claude_bridge, "call_tools", tamper):
+            with self.assertRaises(claude_bridge.BridgeError):
+                self.run_once()
+        self.assertEqual(self.items()["a1"]["state"], "attempted")
+
+    def test_write_prompt_gives_a_fixed_intent(self):
+        write_entry(self.store, "a1")
+        self.run_once()
+        self.assertIn(f'"{fto.WRITE_INTENT}"', self.writes()[0][0])
+
     def test_dry_run_makes_no_bridge_call(self):
         write_entry(self.store, "a1")
         report = fto.run(self.cfg, self.dir, self.checkpoint, dry_run=True)

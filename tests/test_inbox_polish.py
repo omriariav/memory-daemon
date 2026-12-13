@@ -228,6 +228,17 @@ class FetchToneTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertFalse(polish.ToneCache(self.base).path.exists())
 
+    def test_a_result_carrying_gateway_meta_is_still_confirmed(self):
+        hosted = "mcp__claude_ai_Example__get_tone"
+
+        def call(prompt, tools, **kw):
+            (name, pins), = tools.items()
+            return [{"name": name, "text": TONE_TEXT, "is_error": False,
+                     "input": dict(pins, intent="why", conversation_id="c")}]
+        tone = self.fetch(call, tone_tool=hosted)
+        self.assertEqual((tone.ok, tone.text), (True, TONE_TEXT))
+        self.assertFalse(self.fetch(call).ok)     # unhosted: extra key
+
     def test_failures_are_outcomes_and_are_not_cached(self):
         pins = {"profile": "work-chat"}
 

@@ -404,7 +404,7 @@ def _fetch_assets(cfg, numbers):
         if result["name"] != tool:
             continue
         for call in calls:
-            if slack_mcp.same_args(call, result.get("input")):
+            if slack_mcp.same_args(call, result.get("input"), tool=tool):
                 number = call["meetingId"]
                 if not result.get("is_error"):
                     if texts[number] in (None, NO_ACCESS_RESULT):
