@@ -1381,13 +1381,25 @@ Everything else is left as it is: single `*x*` and `_x_`, `***x***`, lists
 URLs keep their underscores and tildes and a bare URL does not swallow a
 closing `**` or `~~`. Hebrew and other text pass through unchanged.
 
-**Which row `o` opens.** The row highlighted in the list. A Slack row's id ends
-in its newest message, so a new message in the thread gives the row a new id on
-the next poll; the cursor follows the thread to that id. A row that a poll
-drops leaves the cursor at its place in the list (a view or filter change
-starts at the top). When a refresh moved the cursor by itself, the first `o`
-within 2 seconds opens nothing and says so; press `o` again to open the row
-now highlighted.
+**Which row a key acts on.** The row highlighted in the list, always: a key
+pressed at once after a move acts on the row moved to. A conversation row's id
+ends in its newest message (`slack:<channel>:<thread>@<message>`, also
+`gmail:` and `gchat:`), so a new message gives the row a new id on the next
+poll. The cursor follows the conversation to the new id (the same id without
+the message part, else the same `meta.source_id`, which is how a Feed row
+changes its id). It follows only when exactly one row matches. When no row
+matches (the row is gone, or two rows could be it), the cursor stays at its
+place in the list, not at the top (a view or filter change still starts at the
+top), and the toast says `<name> left the list; cursor on <name>`.
+
+When a poll moved the cursor by itself, the first key after that which acts on
+a row (`o`, `d`, `a`, `x`, `n`, `E`, `X`, `T`, `m`, and the same actions from
+the row menu or the palette) does nothing and says `The list changed: the
+cursor is on <name> now. Press again.` There is no timeout: the hold ends at the
+next press, or when you move the cursor (a modal that was open, or a terminal
+in the background, does not end it). Only a poll sets it: your own `d`, `R`, a
+mute or a filter does not. Keys that open a screen naming the row (`s`, `t`,
+`B`, `!`, `.`) are not held: you see the row's name before anything is sent.
 
 **Open Slack at the right place (`slack_open`).** `o` opens the item's own link
 unless `slack_open` is set. With it, and an item that has a valid

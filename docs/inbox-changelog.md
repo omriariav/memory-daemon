@@ -11,18 +11,27 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ### Fixed
 
-- **`o` could open another row's link.** A Slack row's id ends in its newest
-  message (`slack:<channel>:<thread>@<message>`), so a poll that found a new
-  message in the selected thread gave the row a new id. The queue could not
-  find the id it kept and silently put the cursor on the **first** row, so the
-  next `o` opened that row's thread instead of the one on screen. A row that a
-  poll dropped did the same. Now the cursor follows a Slack thread to its new
-  id, stays at its place in the list when its row is gone (it no longer jumps to
-  the top; a view or filter change still starts at the top), and `o` reads the
-  highlighted row from the list, not from the last highlight message (a key
-  pressed at once after a move). When a refresh moved the cursor by itself, the
-  first `o` within 2 seconds opens nothing and says `The list changed: the
-  cursor is on <name> now. Press o again to open it.`
+- **A key could act on another row than the one on screen (`o` opened
+  another row's link).** A conversation row's id ends in its newest message
+  (`slack:<channel>:<thread>@<message>`), so a poll that found a new message in
+  the selected thread gave the row a new id. The queue could not find the id it
+  kept and silently put the cursor on the **first** row, so the next `o`
+  opened that row's thread. A row that a poll dropped did the same, and a key
+  pressed at once after a move still acted on the row before the move (proven
+  for `d`). Now:
+  - the cursor follows a `slack:`, `gmail:` or `gchat:` conversation to its new
+    id, and a row with a `meta.source_id` (a Feed row) to the one row with that
+    `source_id`; with two candidates it does not follow;
+  - when the row is gone the cursor stays at its place in the list instead of
+    jumping to the top (a view or filter change still starts at the top), and a
+    toast says `<name> left the list; cursor on <name>`;
+  - every move (`j`, `k`, `g`, `G`, `[`, `]`) updates the selection at once, so
+    the next key acts on the row you moved to;
+  - after a move **by a poll**, the first `o`, `d`, `a`, `x`, `n`, `E`, `X`, `T`
+    or `m` does nothing and says `The list changed: the cursor is on <name>
+    now. Press again.` The hold has no timeout (it survives a modal and a
+    terminal in the background) and ends at the next press or your next move.
+    Your own actions (`d`, `R`, a mute, a filter) never set it.
 
 ## [0.16.0] - 2026-12-13
 
