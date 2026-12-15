@@ -748,6 +748,23 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
     return totals
 
 
+_LOGGED_MALFORMED_DISABLED = set()
+
+
+def _has_malformed_source(routine):
+    """True when the routine's sources cannot be read as mappings: a `source`
+    that is not a mapping, a `sources` that is not a list or tuple, or an
+    entry that is not a mapping. (`config.sources` reads such a `source` or
+    `sources` as no sources at all.)"""
+    if "source" in routine and not isinstance(routine["source"], dict):
+        return True
+    if "sources" in routine and not isinstance(
+            routine["sources"], (list, tuple)):
+        return True
+    return any(not isinstance(source, dict)
+               for source in config.sources(routine))
+
+
 def _mark_connector_sweeps(routines, valid_ids, active_ids, scan_started_at,
                            dry_run, totals, cursors, source_coverage,
                            active_source_stamps=None):
@@ -870,14 +887,18 @@ def _mark_connector_sweeps(routines, valid_ids, active_ids, scan_started_at,
         blockers = []
         for routine in routines:
             rid = routine.get("id", "?")
-            if rid not in valid_ids and any(
-                not isinstance(source, dict)
-                for source in config.sources(routine)
-            ):
-                # An invalid routine with a source that is not even a mapping:
-                # its kind cannot be read, so it may be one of this
-                # connector's. Hold the watermark back.
+            if rid not in valid_ids and _has_malformed_source(routine):
+                # An invalid routine with a source that is not even a mapping
+                # (or a `source`/`sources` of the wrong type): its kind cannot
+                # be read, so it may be one of this connector's. Hold the
+                # watermark back.
                 blockers.append(f"{rid} invalid")
+                if not routine.get("enabled", True) \
+                        and rid not in _LOGGED_MALFORMED_DISABLED:
+                    # Nothing else reports a disabled routine: say so once.
+                    _LOGGED_MALFORMED_DISABLED.add(rid)
+                    log(f"routine {rid} (disabled) has a malformed source; "
+                        f"holding the {connector} watermark")
             for source_index, source in enumerate(config.sources(routine)):
                 if not isinstance(source, dict) \
                         or source.get("kind") != connector:

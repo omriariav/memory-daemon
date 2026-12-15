@@ -559,12 +559,33 @@ class MalformedRunTest(StubbedRunnerBase):
     def test_a_non_mapping_source_holds_the_connector_watermark(self):
         calls, _ = self.mark(self.sweep_routines())
         self.assertEqual(calls, ["2026-12-15T10:00:00Z"])      # control
-        for sources in ([5], ["slack"]):
+        for odd in ({"sources": [5]}, {"sources": ["slack"]},
+                    {"source": 7}, {"source": "slack"}, {"sources": 7},
+                    {"sources": "slack"}, {"source": None}):
             calls, logged = self.mark(self.sweep_routines(
-                [{"id": "broken", "sources": sources}]))
-            self.assertEqual(calls, [], sources)               # held
+                [dict(odd, id="broken")]))
+            self.assertEqual(calls, [], odd)                   # held
             self.assertTrue(any("broken invalid" in m for m in logged),
                             logged)
+
+    def test_a_disabled_routine_with_a_malformed_source_is_logged_once(self):
+        runner._LOGGED_MALFORMED_DISABLED.discard("off")
+        self.addCleanup(runner._LOGGED_MALFORMED_DISABLED.discard, "off")
+        odd = {"id": "off", "enabled": False, "source": 7}
+        calls, logged = self.mark(self.sweep_routines([odd]))
+        self.assertEqual(calls, [])
+        self.assertEqual(
+            [m for m in logged if "(disabled)" in m],
+            ["routine off (disabled) has a malformed source; holding the "
+             "gmail watermark"])
+        calls, logged = self.mark(self.sweep_routines([odd]))
+        self.assertEqual(calls, [])                  # still held
+        self.assertEqual([m for m in logged if "(disabled)" in m], [])
+        # a well-formed disabled routine is not reported this way
+        ok = {"id": "off2", "enabled": False,
+              "source": {"kind": "gmail", "query": "x"}}
+        _, logged = self.mark(self.sweep_routines([ok]))
+        self.assertEqual([m for m in logged if "(disabled)" in m], [])
 
     def test_an_odd_invalid_routine_is_a_barrier_for_every_kind(self):
         odd = {"id": "odd", "sources": [7, {"kind": "slack",
