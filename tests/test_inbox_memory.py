@@ -385,6 +385,7 @@ class MemoryMarkUiTest(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, app)
             app.current_key = "t:4"
+            app.redraw(keep="t:4")      # the highlight goes with it
             await pilot.pause(0.1)
             await pilot.press("m")
             self.assertTrue(await wait_for(

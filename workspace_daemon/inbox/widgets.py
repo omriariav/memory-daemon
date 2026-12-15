@@ -248,6 +248,13 @@ class Queue(OptionList):
         # `reset_scroll`: another list (a view or a filter changed), so it
         # starts at the top instead of at the old offset.
         keep_y = self.scroll_y if self.options and not reset_scroll else None
+        # Where the kept row was in the old list: if it is gone (a poll
+        # dropped it, or gave it a new id), the cursor stays at that place
+        # instead of jumping to the top.
+        was_at = None
+        if keep and not reset_scroll:
+            was_at = next((n for n, r in enumerate(self.rows)
+                           if r.key == keep), None)
         self.today = today or dt.date.today()
         self.week_start = week_start      # the work week's first day, or None
         self.works = works or {}
@@ -290,7 +297,9 @@ class Queue(OptionList):
             except Exception:
                 target = None
         if target is None and self.rows:
-            target = self.get_option_index(ITEM_PREFIX + self.rows[0].key)
+            near = self.rows[min(was_at, len(self.rows) - 1)
+                             if was_at is not None else 0]
+            target = self.get_option_index(ITEM_PREFIX + near.key)
         if reset_scroll:
             self.scroll_to(y=0, animate=False, immediate=True)
         self.highlighted = target

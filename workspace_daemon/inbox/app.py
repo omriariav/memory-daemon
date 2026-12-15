@@ -484,6 +484,8 @@ class InboxApp(PaneMixin, App):
         self.next_poll_at = time.time() + self.poll_s
         self.last_committed = None
         self.current_key = None
+        self._jumped = None                # key the cursor was moved to by a poll
+        self._cursor_item = None           # the row the cursor was last on
         self._last_problems = ()
         self.context_open = False          # c: the Context pane is showing
         self.context_debounce_s = float(context_debounce_s)
@@ -984,7 +986,11 @@ class InboxApp(PaneMixin, App):
         else:
             self.set_focus(None)
 
-    def redraw(self, keep=None, ghost=None, ghost_at=None, ghost_group=None):
+    def redraw(self, keep=None, ghost=None, ghost_at=None, ghost_group=None,
+               auto=False):
+        """Draw the open view. `auto` is the poll path only: when the row
+        the cursor was on is gone and the cursor moves by itself, the next
+        key that acts on a row asks for a second press."""
         self._sync_panes()
         if self.view not in views.QUEUE_VIEWS:
             self.current_key = None
@@ -996,6 +1002,10 @@ class InboxApp(PaneMixin, App):
         groups = self.view_groups()
         vis_items = views.view_rows(groups)
         keep = keep or self.current_key
+        wanted = keep
+        keep = self._follow_key(keep, vis_items)
+        asked = keep
+        old_it = self._cursor_item
         now = time.time()
         zero = self.query_one("#zero", Static)
         empty = not vis_items and ghost is None
@@ -1009,6 +1019,8 @@ class InboxApp(PaneMixin, App):
                         self.stream_on if self.view == "tasks" else None)
             reset = list_sig != self._list_sig
             self._list_sig = list_sig
+            if reset:
+                asked = None     # another list: the old cursor means nothing
             q.build(groups, self.pal, now, keep=keep, ghost=ghost,
                     ghost_group=ghost_group, ghost_at=ghost_at,
                     visual=self.bidi, today=self._today(),
@@ -1039,8 +1051,55 @@ class InboxApp(PaneMixin, App):
             self.filter_text or self.source_filter or self.feed_routine
             or (self.view == "tasks" and self.stream_on)) else ""
         self.sync_current()
+        if (auto and asked is not None and self.current_key is not None
+                and self.current_key != asked):
+            # A poll took the row the cursor was on away and the cursor moved
+            # on its own. A key that acts on a row must not act on a row the
+            # reader never chose: it asks for a second press (`_jump_held`).
+            self._jumped = self.current_key
+            if self.main_active:
+                gone = (old_it.who if old_it is not None
+                        and old_it.key == wanted else "The row")
+                now_on = self.current.who if self.current is not None else "?"
+                self.notify(f"{gone} left the list; cursor on {now_on}",
+                            timeout=4, markup=False)
         self.tick_header()
         self.update_hints()
+
+    STEM_PREFIXES = ("slack:", "gmail:", "gchat:")
+
+    @classmethod
+    def _thread_stem(cls, key):
+        """A conversation row's id without its newest-message part
+        (`slack:<channel>:<thread>@<message>`, `gmail:<thread>@<message>`): a
+        new message gives the row a new id but the same stem. None for any
+        other id."""
+        if isinstance(key, str) and key.startswith(cls.STEM_PREFIXES):
+            return key.rsplit("@", 1)[0]
+        return None
+
+    def _follow_key(self, keep, vis_items):
+        """`keep`, or, when no listed row has that id, the id of the ONE row
+        that is the same conversation (the same id stem, else the same
+        `meta.source_id`: a Feed row keeps only its source's newest event), so
+        the cursor stays on what the reader chose. Two candidates: no
+        following, a guess could put the cursor on the wrong row."""
+        if not keep or any(i.key == keep for i in vis_items):
+            return keep
+        stem = self._thread_stem(keep)
+        if stem is not None:
+            same = [i.key for i in vis_items if self._thread_stem(i.key) == stem]
+            if same:
+                return same[0] if len(same) == 1 else keep
+        old = self._cursor_item
+        meta = old.meta if old is not None and old.key == keep else None
+        sid = meta.get("source_id") if isinstance(meta, dict) else None
+        if isinstance(sid, str) and sid:
+            same = [i.key for i in vis_items
+                    if isinstance(i.meta, dict) and i.meta.get("source_id") == sid]
+            if len(same) == 1:
+                return same[0]
+        return keep
 
     def zero_text(self):
         p = self.pal
@@ -1105,6 +1164,11 @@ class InboxApp(PaneMixin, App):
             opt = q.get_option_at_index(q.highlighted)
             if opt.id and opt.id.startswith(ITEM_PREFIX):
                 key = opt.id[len(ITEM_PREFIX):]
+        if self._jumped is not None and key != self._jumped:
+            self._jumped = None        # the reader moved: his own choice
+        cur = self._rows.get(key) if key else None
+        if cur is not None:
+            self._cursor_item = cur
         if key != self.current_key or key is None:
             self.current_key = key
             if self.remind_key != key:
@@ -1381,6 +1445,7 @@ class InboxApp(PaneMixin, App):
         f = self.focused
         if f is not None and f.id == "queue":
             self.query_one("#queue", Queue).action_cursor_down() if d > 0 else self.query_one("#queue", Queue).action_cursor_up()
+            self.sync_current()     # a key right after this must see the new row
         elif f is not None and f.id in ("thread", "draft-pane", "context", "peek", "health"):
             f.scroll_down() if d > 0 else f.scroll_up()
 
@@ -1390,6 +1455,7 @@ class InboxApp(PaneMixin, App):
         if f is not None and f.id == "queue" and q.rows:
             q.highlighted = q.get_option_index(ITEM_PREFIX + q.rows[-1 if end else 0].key)
             q.scroll_to_highlight()    # also when the cursor was already there
+            self.sync_current()
         elif f is not None and f.id in ("thread", "context", "peek", "health"):
             f.scroll_end(animate=False) if end else f.scroll_home(animate=False)
 
@@ -1436,6 +1502,7 @@ class InboxApp(PaneMixin, App):
         q = self.query_one("#queue", Queue)
         q.focus()
         q.highlighted = q.get_option_index(ITEM_PREFIX + target.items[0].key)
+        self.sync_current()
 
     def _panes(self):
         if self.view == "health":
@@ -2232,6 +2299,8 @@ class InboxApp(PaneMixin, App):
         self.notify(f"Restored {it.who}", timeout=2, title="Undone", markup=False)
 
     def action_approve(self):
+        if self._jump_held():
+            return
         it = self.current
         if it is None:
             return
@@ -2253,6 +2322,8 @@ class InboxApp(PaneMixin, App):
         self._confirm_send("send", it, "Send email reply" if it.source == "email" else "Send reply")
 
     def action_nudge(self):
+        if self._jump_held():
+            return
         it = self.current
         if it is None:
             return
@@ -2481,6 +2552,8 @@ class InboxApp(PaneMixin, App):
     def action_react(self):
         """E: pick an emoji, confirm, wait out the undo window, then add the
         reaction to the item's message through the configured tool."""
+        if self._jump_held():
+            return
         it = self.current
         if it is None:
             return
@@ -2739,6 +2812,8 @@ class InboxApp(PaneMixin, App):
     def _rsvp(self, key, it=None):
         """a / X / T on a pending invite: confirm, wait out the undo window,
         then answer through the bridge."""
+        if it is None and self._jump_held():
+            return
         it = it or self.current
         if it is None:
             return
@@ -2826,6 +2901,8 @@ class InboxApp(PaneMixin, App):
 
     def action_save_memory(self):
         """m: save the item to memory through the configured command."""
+        if self._jump_held():
+            return
         it = self.current
         if it is None:
             return
@@ -3065,6 +3142,8 @@ class InboxApp(PaneMixin, App):
                 self.record("outcome-draft", it, out.detail, "failed")
 
     def action_done(self):
+        if self._jump_held():
+            return
         it = self.current
         if it is None:
             return
@@ -3104,13 +3183,55 @@ class InboxApp(PaneMixin, App):
     def action_open(self):
         """o: the item's link, or, when the task started from this row has
         finished, that task's report (the card's link)."""
-        it = self.current
+        it = self._open_row()
+        if it is None:
+            return
         report = rowmenu.report_item(it)
         self._open_item(report if report is not None else it)
 
     def action_open_source(self):
         """The row's own link, when `o` opens the finished task's report."""
-        self._open_item(self.current)
+        it = self._open_row()
+        if it is not None:
+            self._open_item(it)
+
+    def _highlighted_key(self):
+        """The id of the row the queue highlights now (what the reader sees),
+        or None."""
+        try:
+            q = self.query_one("#queue", Queue)
+            if q.display and q.highlighted is not None:
+                opt = q.get_option_at_index(q.highlighted)
+                if opt.id and opt.id.startswith(ITEM_PREFIX):
+                    return opt.id[len(ITEM_PREFIX):]
+        except NoMatches:
+            pass
+        return None
+
+    def _jump_held(self):
+        """True (with a toast) when a poll moved the cursor by itself and the
+        reader has not moved it or acted since: the key that asked does
+        nothing, so it cannot act on a row he never chose; the next press
+        goes through. It holds for as long as it takes (a modal, a terminal in
+        the background), not for a set time. The selection is first read from
+        the list: its highlight message can still be on its way."""
+        if self.view in views.QUEUE_VIEWS:
+            shown = self._highlighted_key()
+            if shown is not None and shown != self.current_key:
+                self.sync_current()
+        held, self._jumped = self._jumped, None
+        it = self.current
+        if held is None or it is None or it.key != held:
+            return False
+        self.notify(f"The list changed: the cursor is on {it.who} now. "
+                    "Press again.", timeout=4, severity="warning",
+                    markup=False)
+        return True
+
+    def _open_row(self):
+        """The row `o` opens: the one highlighted now, or None when the key
+        was held (`_jump_held`)."""
+        return None if self._jump_held() else self.current
 
     def _open_item(self, it):
         """Open `it`'s URL (the Slack template URL or its link) and audit it
@@ -3609,6 +3730,8 @@ class InboxApp(PaneMixin, App):
         """x on a Feed row: pick what to mute (this kind from this routine,
         this routine, titles like this), then for how long. The rule is saved
         in the inbox state, never in inbox.yaml."""
+        if self._jump_held():
+            return
         cur = self.current
         if cur is not None and tasksmod.is_task(cur):
             return self._task_drop(cur)
@@ -4653,7 +4776,7 @@ class InboxApp(PaneMixin, App):
         first = not self.polled_once
         self.polled_once = True
         self.refilter(redraw=False)
-        self.redraw()
+        self.redraw(auto=True)
         problems = tuple(self.source_problems())
         if problems and problems != self._last_problems:
             self.notify("\n".join(problems[:3]), title="Source problem", severity="warning",
