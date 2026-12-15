@@ -7,6 +7,23 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-15
+
+### Fixed
+
+- **`o` could open another row's link.** A Slack row's id ends in its newest
+  message (`slack:<channel>:<thread>@<message>`), so a poll that found a new
+  message in the selected thread gave the row a new id. The queue could not
+  find the id it kept and silently put the cursor on the **first** row, so the
+  next `o` opened that row's thread instead of the one on screen. A row that a
+  poll dropped did the same. Now the cursor follows a Slack thread to its new
+  id, stays at its place in the list when its row is gone (it no longer jumps to
+  the top; a view or filter change still starts at the top), and `o` reads the
+  highlighted row from the list, not from the last highlight message (a key
+  pressed at once after a move). When a refresh moved the cursor by itself, the
+  first `o` within 2 seconds opens nothing and says `The list changed: the
+  cursor is on <name> now. Press o again to open it.`
+
 ## [0.16.0] - 2026-12-13
 
 ### Added

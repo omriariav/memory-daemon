@@ -484,6 +484,7 @@ class InboxApp(PaneMixin, App):
         self.next_poll_at = time.time() + self.poll_s
         self.last_committed = None
         self.current_key = None
+        self._jumped = None                # (when, key): the cursor moved by itself
         self._last_problems = ()
         self.context_open = False          # c: the Context pane is showing
         self.context_debounce_s = float(context_debounce_s)
@@ -996,6 +997,8 @@ class InboxApp(PaneMixin, App):
         groups = self.view_groups()
         vis_items = views.view_rows(groups)
         keep = keep or self.current_key
+        keep = self._follow_key(keep, vis_items)
+        asked = keep
         now = time.time()
         zero = self.query_one("#zero", Static)
         empty = not vis_items and ghost is None
@@ -1009,6 +1012,8 @@ class InboxApp(PaneMixin, App):
                         self.stream_on if self.view == "tasks" else None)
             reset = list_sig != self._list_sig
             self._list_sig = list_sig
+            if reset:
+                asked = None     # another list: the old cursor means nothing
             q.build(groups, self.pal, now, keep=keep, ghost=ghost,
                     ghost_group=ghost_group, ghost_at=ghost_at,
                     visual=self.bidi, today=self._today(),
@@ -1039,8 +1044,35 @@ class InboxApp(PaneMixin, App):
             self.filter_text or self.source_filter or self.feed_routine
             or (self.view == "tasks" and self.stream_on)) else ""
         self.sync_current()
+        if (asked is not None and self.current_key != asked
+                and self.current_key is not None):
+            # The row the cursor was on left the list (a poll gave it a new
+            # id, or dropped it) and the cursor moved on its own. `o` must not
+            # act on a row the reader never chose, for a moment.
+            self._jumped = (time.monotonic(), self.current_key)
         self.tick_header()
         self.update_hints()
+
+    @staticmethod
+    def _thread_stem(key):
+        """A Slack row's id without its newest-message part
+        (`slack:<channel>:<thread>@<message>`): a new message in the thread
+        gives the row a new id but the same stem. None for any other id."""
+        if isinstance(key, str) and key.startswith("slack:") and "@" in key:
+            return key.rsplit("@", 1)[0]
+        return None
+
+    def _follow_key(self, keep, vis_items):
+        """`keep`, or, when no listed row has that id, the id of the one row
+        of the same thread (a thread that got a new message has a new id), so
+        the cursor stays on the thread the reader chose."""
+        if not keep or any(i.key == keep for i in vis_items):
+            return keep
+        stem = self._thread_stem(keep)
+        if stem is None:
+            return keep
+        same = [i.key for i in vis_items if self._thread_stem(i.key) == stem]
+        return same[0] if len(same) == 1 else keep
 
     def zero_text(self):
         p = self.pal
@@ -3104,13 +3136,52 @@ class InboxApp(PaneMixin, App):
     def action_open(self):
         """o: the item's link, or, when the task started from this row has
         finished, that task's report (the card's link)."""
-        it = self.current
+        it = self._open_row()
+        if it is None:
+            return
         report = rowmenu.report_item(it)
         self._open_item(report if report is not None else it)
 
     def action_open_source(self):
         """The row's own link, when `o` opens the finished task's report."""
-        self._open_item(self.current)
+        it = self._open_row()
+        if it is not None:
+            self._open_item(it)
+
+    JUMP_GUARD_S = 2.0
+
+    def _highlighted_key(self):
+        """The id of the row the queue highlights now (what the reader sees),
+        or None."""
+        try:
+            q = self.query_one("#queue", Queue)
+            if q.display and q.highlighted is not None:
+                opt = q.get_option_at_index(q.highlighted)
+                if opt.id and opt.id.startswith(ITEM_PREFIX):
+                    return opt.id[len(ITEM_PREFIX):]
+        except NoMatches:
+            pass
+        return None
+
+    def _open_row(self):
+        """The row `o` opens: the one highlighted now. The highlight message
+        can still be on its way (a key pressed at once after a move), so the
+        selection is read from the list, not trusted from the last message.
+        None, with a toast, when the cursor moved by itself a moment ago (a
+        refresh took the row away): the reader has not seen the new row."""
+        if self.view in views.QUEUE_VIEWS:
+            shown = self._highlighted_key()
+            if shown is not None and shown != self.current_key:
+                self.sync_current()
+        jumped, self._jumped = self._jumped, None
+        it = self.current
+        if (jumped is not None and it is not None and jumped[1] == it.key
+                and time.monotonic() - jumped[0] < self.JUMP_GUARD_S):
+            self.notify(f"The list changed: the cursor is on {it.who} now. "
+                        "Press o again to open it.", timeout=4,
+                        severity="warning", markup=False)
+            return None
+        return it
 
     def _open_item(self, it):
         """Open `it`'s URL (the Slack template URL or its link) and audit it

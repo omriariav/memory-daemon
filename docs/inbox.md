@@ -1381,6 +1381,14 @@ Everything else is left as it is: single `*x*` and `_x_`, `***x***`, lists
 URLs keep their underscores and tildes and a bare URL does not swallow a
 closing `**` or `~~`. Hebrew and other text pass through unchanged.
 
+**Which row `o` opens.** The row highlighted in the list. A Slack row's id ends
+in its newest message, so a new message in the thread gives the row a new id on
+the next poll; the cursor follows the thread to that id. A row that a poll
+drops leaves the cursor at its place in the list (a view or filter change
+starts at the top). When a refresh moved the cursor by itself, the first `o`
+within 2 seconds opens nothing and says so; press `o` again to open the row
+now highlighted.
+
 **Open Slack at the right place (`slack_open`).** `o` opens the item's own link
 unless `slack_open` is set. With it, and an item that has a valid
 `meta.reply_to`, `o` opens the template URL; `{thread_ts}` is the thread's
