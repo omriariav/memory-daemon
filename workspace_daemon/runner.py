@@ -1612,39 +1612,53 @@ def _source_limit(source):
     )
 
 
+def _scope_list(source, key):
+    """The string items of `source[key]` when it is a list or tuple (a missing
+    key is the empty list); None when the value is anything else (a string
+    would read as one scope per character, a number is not iterable), which
+    callers read as "any scope"."""
+    value = source.get(key, [])
+    if not isinstance(value, (list, tuple)):
+        return None
+    return [item for item in value if isinstance(item, str)]
+
+
 def _source_scopes(source):
-    """Conservative static scopes used for overlap and failure isolation."""
+    """Conservative static scopes used for overlap and failure isolation.
+
+    A scope list that is not a list or tuple (a malformed config) is the
+    wildcard, never read item by item."""
     kind = source.get("kind")
     if kind in {"gmail", "drive_docs"}:
         # Query intersection cannot be proven statically.
         return {(kind, "*")}
     if kind == "gchat":
-        values = {
-            (kind, space)
-            for space in source.get("spaces", [])
-            if isinstance(space, str)
-        }
-        return values or {(kind, "*")}
+        spaces = _scope_list(source, "spaces")
+        if spaces is None:
+            return {(kind, "*")}
+        return {(kind, space) for space in spaces} or {(kind, "*")}
     if kind == "slack_mcp":
         if (
             source.get("include_mentions") or source.get("people")
             or source.get("save_reactions")
         ):
             return {(kind, "*")}
-        return {(kind, c) for c in source.get("channels", [])
-                if isinstance(c, str)} or {(kind, "*")}
+        channels = _scope_list(source, "channels")
+        if channels is None:
+            return {(kind, "*")}
+        return {(kind, c) for c in channels} or {(kind, "*")}
     if kind == "slack":
         if source.get("include_mentions"):
             # A workspace-wide mention can originate in any channel.
             return {(kind, "*")}
-        values = {
-            (kind, channel)
-            for key in (
-                "channels", "ada_channels", "direct_channels", "private_channels"
-            )
-            for channel in source.get(key, [])
-            if isinstance(channel, str)
-        }
+        values = set()
+        for key in (
+            "channels", "ada_channels", "direct_channels", "private_channels"
+        ):
+            found = _scope_list(source, key)
+            if found is None:
+                return {(kind, "*")}
+            values.update((kind, channel) for channel in found)
         return values or {(kind, "*")}
     return {(kind, "*")} if kind else {
         (known, "*") for known in config.VALID_SOURCE_KINDS
@@ -1686,14 +1700,16 @@ def _safe_routing_rank(routine):
     return (1 if fallback else 0, priority)
 
 
-def _failure(routine, source=None, known_ids=None, ownership_class="ordinary"):
+def _failure(routine, source=None, known_ids=None, ownership_class="ordinary",
+             scopes=None):
     return {
         "routine_id": str(routine.get("id", "?")),
         "rank": _safe_routing_rank(routine),
         "ownership_class": ownership_class,
-        "scopes": _source_scopes(source) if isinstance(source, dict) else {
-            (kind, "*") for kind in config.VALID_SOURCE_KINDS
-        },
+        "scopes": scopes if scopes is not None else (
+            _source_scopes(source) if isinstance(source, dict) else {
+                (kind, "*") for kind in config.VALID_SOURCE_KINDS
+            }),
         # An expanded ownership scan may fail after the routine's normal,
         # capped scan succeeded. Those normal ids are still proven claims.
         "known_ids": set(known_ids or ()),
@@ -1701,14 +1717,28 @@ def _failure(routine, source=None, known_ids=None, ownership_class="ordinary"):
 
 
 def _routine_failures(routine):
-    """Turn an invalid routine into conservative ownership barriers."""
+    """Turn an invalid routine into conservative ownership barriers.
+
+    A routine that failed validation is never trusted to say what it owns:
+    each declared source kind becomes the wildcard for that kind (a
+    malformed `spaces`/`channels` cannot narrow it), and anything odd about
+    the routine makes it a barrier for every kind. This runs outside any
+    other guard and on the scheduler's own path, so it never raises.
+    """
+    try:
+        return _routine_failures_checked(routine)
+    except Exception:  # noqa: BLE001 - a barrier must always be built
+        return [_failure(routine)]
+
+
+def _routine_failures_checked(routine):
     source_values = []
     unknown = False
     if "source" in routine:
         source_values.append(routine.get("source"))
     if "sources" in routine:
         values = routine.get("sources")
-        if isinstance(values, list):
+        if isinstance(values, (list, tuple)):
             source_values.extend(values)
         else:
             unknown = True
@@ -1717,14 +1747,17 @@ def _routine_failures(routine):
     for source in source_values:
         if not (
             isinstance(source, dict)
+            and isinstance(source.get("kind"), str)
             and source.get("kind") in config.VALID_SOURCE_KINDS
         ):
             continue
-        failures.append(_failure(routine, source))
+        scopes = {(source["kind"], "*")}
+        failures.append(_failure(routine, source, scopes=scopes))
         if source.get("self_forwarded_chat_followups") is True:
             failures.append(
                 _failure(
                     routine, source, ownership_class="gmail_followup",
+                    scopes=scopes,
                 )
             )
     if (
@@ -1732,8 +1765,9 @@ def _routine_failures(routine):
         or not failures
         or any(not isinstance(source, dict) for source in source_values)
         or any(
-            isinstance(source, dict)
-            and source.get("kind") not in config.VALID_SOURCE_KINDS
+            not (isinstance(source, dict)
+                 and isinstance(source.get("kind"), str)
+                 and source.get("kind") in config.VALID_SOURCE_KINDS)
             for source in source_values
         )
     ):
@@ -1870,24 +1904,30 @@ def _collect_claims(routines, totals, source_kinds=None, routing_context=None,
                 for s in config.sources(routine))
         for routine in routing_context
     )
+    # The context holds routines that failed validation too (their barriers
+    # are in `failures`): a malformed source must not end the run, so only
+    # well-formed lists are read here, and what cannot be read adds nothing.
     context_sources = [
         source
         for routine in routing_context
         for source in config.sources(routine)
-        if source_kinds is None or source.get("kind") in source_kinds
+        if isinstance(source, dict)
+        and (source_kinds is None or source.get("kind") in source_kinds)
     ]
-    claimed_slack_channels = {
-        channel
-        for source in context_sources
-        if source.get("kind") == "slack"
-        for channel in slack_source.configured_channels(source)
-    }
+    claimed_slack_channels = set()
+    for source in context_sources:
+        if source.get("kind") != "slack":
+            continue
+        try:
+            claimed_slack_channels.update(
+                slack_source.configured_channels(source))
+        except Exception:  # noqa: BLE001 - a barrier covers this routine
+            continue
     claimed_gchat_spaces = {
         space
         for source in context_sources
         if source.get("kind") == "gchat"
-        for space in source.get("spaces", [])
-        if isinstance(space, str)
+        for space in (_scope_list(source, "spaces") or [])
     }
     gmail_sources = {
         routine["id"]: [

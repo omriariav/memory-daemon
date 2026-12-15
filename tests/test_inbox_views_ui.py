@@ -969,6 +969,22 @@ class HealthUiTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("mi ✗", str(app.query_one("#strip").render()))
             self.assertNotIn("nothing needs you", body)
 
+    async def test_a_global_config_error_needs_you(self):
+        snap = snapshot(global_error=(
+            "global config error, no routine can run: noid.yaml: id must be "
+            "a non-empty string"))
+        app, _ = make_app([item(1)], health=lambda: snap)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, app)
+            await until(pilot, lambda: app.health_snap is not None)
+            self.assertEqual([n["key"] for n in app.needs_you()],
+                             ["config:global"])
+            await pilot.press("5")
+            self.assertTrue(await until(
+                pilot, lambda: "NEEDS YOU 1" in str(app.query_one("#health-body").render())))
+            body = str(app.query_one("#health-body").render())
+            self.assertIn("no routine can run: noid.yaml", body)
+
     async def test_a_skipped_routine_and_its_alert_make_one_row(self):
         snap = self.invalid_snapshot(with_alert=True)
         rows = [alert_item(1, "invalid:mi-check", "mi-check",

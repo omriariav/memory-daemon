@@ -10,7 +10,9 @@ routine that became valid again drops out on the next tick.
                            "since": "2026-12-14T17:35:00Z"}}}
 
 `since` is when the routine was first seen invalid in this run of ticks, and
-is kept while it stays invalid. A dry run writes nothing.
+is kept while it stays invalid. A global config error (nothing can be
+loaded: the tick fails) is kept as a top-level `"global"` text until a tick
+loads the routines again. A dry run writes nothing.
 """
 import json
 import re
@@ -26,14 +28,18 @@ def path(base_dir):
     return Path(base_dir) / "state" / FILE
 
 
-def read(base_dir):
-    """`{routine id: {"problems": [...], "hint": str, "since": str}}`; {} when
-    there is no file or it cannot be read (a read never raises)."""
+def _load(base_dir):
     try:
         data = json.loads(path(base_dir).read_text())
     except (OSError, ValueError):
         return {}
-    routines = data.get("routines") if isinstance(data, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def read(base_dir):
+    """`{routine id: {"problems": [...], "hint": str, "since": str}}`; {} when
+    there is no file or it cannot be read (a read never raises)."""
+    routines = _load(base_dir).get("routines")
     if not isinstance(routines, dict):
         return {}
     out = {}
@@ -54,29 +60,69 @@ def read(base_dir):
     return out
 
 
-def record(base_dir, found, hints=None, now_iso=None):
-    """Replace the file's content with `found` (`{id: [problem, ...]}`),
-    keeping `since` of the routines that were already there. Writes only when
-    something changed, and creates nothing when there is nothing to record.
-    Returns True when it wrote. Raises OSError on a failed write: the caller
-    decides (the tick logs it and goes on)."""
+def read_global(base_dir):
+    """The global config error the last failed tick recorded, or ''."""
+    text = _load(base_dir).get("global")
+    return text if isinstance(text, str) else ""
+
+
+def skipped(base_dir, routines):
+    """The recorded entries that still apply to `routines`: the routine is
+    there and enabled (a deleted or disabled routine's record is stale)."""
+    by_id = {r.get("id"): r for r in routines if isinstance(r, dict)}
+    return {rid: entry for rid, entry in read(base_dir).items()
+            if rid in by_id and by_id[rid].get("enabled", True)}
+
+
+def lines(skipped_entries):
+    """`<id> is not running: <reason>` for each entry, in id order."""
+    return [f"{rid} is not running: {reason(rid, entry['problems'])}"
+            for rid, entry in sorted(skipped_entries.items())]
+
+
+def entries(base_dir, found, hints=None, now_iso=None):
+    """The entries for `found` (`{id: [problem, ...]}`): `since` is kept for
+    a routine already recorded, else now. Pure: nothing is written."""
     hints = hints or {}
     before = read(base_dir)
     stamp = now_iso or utc_now_iso()
-    after = {}
-    for rid, problems in found.items():
-        since = (before.get(rid) or {}).get("since") or stamp
-        after[rid] = {"problems": list(problems),
-                      "hint": hints.get(rid, ""), "since": since}
-    if after == before:
-        return False
+    return {rid: {"problems": list(problems), "hint": hints.get(rid, ""),
+                  "since": (before.get(rid) or {}).get("since") or stamp}
+            for rid, problems in found.items()}
+
+
+def _write(base_dir, routines, global_error):
     target = path(base_dir)
-    if not after and not target.exists():
+    if not routines and not global_error and not target.exists():
         return False
+    data = {"routines": routines}
+    if global_error:
+        data["global"] = global_error
     state.ensure_private_dir(target.parent)
-    state.write_atomic(
-        target, json.dumps({"routines": after}, sort_keys=True), mode=0o600)
+    state.write_atomic(target, json.dumps(data, sort_keys=True), mode=0o600)
     return True
+
+
+def record(base_dir, found, hints=None, now_iso=None, new_entries=None):
+    """Replace the file's routines with `found` (see `entries`, or pass its
+    result as `new_entries`) and clear any global error, which a tick that
+    got this far proves gone. Writes only when something changed and creates
+    nothing when there is nothing to record. Returns True when it wrote.
+    Raises OSError on a failed write: the caller decides."""
+    after = new_entries if new_entries is not None else entries(
+        base_dir, found, hints, now_iso)
+    if after == read(base_dir) and not read_global(base_dir):
+        return False
+    return _write(base_dir, after, "")
+
+
+def set_global(base_dir, text):
+    """Record a global config error (nothing can run: see `daemon._tick_routines`),
+    keeping the recorded routines. A later good tick clears it."""
+    text = re.sub(r"\s+", " ", str(text)).strip()[:500]
+    if text == read_global(base_dir):
+        return False
+    return _write(base_dir, read(base_dir), text)
 
 
 def reason(rid, problems):

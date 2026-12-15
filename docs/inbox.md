@@ -2444,8 +2444,14 @@ Two things a routine's last tick result cannot show are read from elsewhere
   `global config error`.
 - **Stale routines.** A routine whose last good run is older than 3 times its
   interval (`schedule.every`) shows `⚠ attention`, noted `stale: last ok 16h
-  ago`, even when that run was ok. A routine that never ran, or whose last
-  result was not a good run, is not judged by age.
+  ago`, even when that run was ok. The age is awake time (gaps between ticks
+  of at most 30 minutes, as the alert streaks count it), so sleep is not
+  staleness; a scheduler that stopped ticking is shown by the title's last
+  tick instead. A routine that never ran, or whose last result was not a good
+  run, is not judged by age.
+- **Global config error.** When the last tick could not load the routines at
+  all, NEEDS YOU shows `global config error, no routine can run: <why>` until
+  a tick loads them again.
 
 The Health view shows: `NEEDS YOU` (each active alert that is not only a benign
 run state: its routine, the `cause`, how long ago it began, the `last_error` and

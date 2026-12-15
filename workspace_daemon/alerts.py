@@ -573,20 +573,47 @@ def _diagnose(lines, rid, streak, issues, failing, now, failures, facts):
     return issues, details
 
 
-def invalid_conditions(base_dir):
+# What an alert may say about a routine's invalid config: no file path and no
+# `(<path>, server <name>)` suffix (those stay on the local Health screen).
+_LOCAL_PAREN = re.compile(r"\s*\([^()]*(?:/|\bserver\b)[^()]*\)")
+_PATH = re.compile(r"(?<![\w.])~?/[^\s,;)\]]+")
+_FILE_MODE_REMEDY = "chmod 600 the routine's MCP config file; see Health"
+
+
+def _public_reason(text):
+    return clean_error(_PATH.sub("<path>", _LOCAL_PAREN.sub("", text)))
+
+
+def invalid_conditions(base_dir, entries=None):
     """One `invalid:<routine>` condition per routine the scheduler skipped
-    for an invalid config (see `invalid_routines`)."""
+    for an invalid config. `entries` is the tick's own result
+    (`invalid_routines.entries`); without it the record is read. The alert
+    carries no file path: the full reason and the exact `chmod 600 <path>`
+    are on the local Health screen."""
     found = {}
-    for rid, entry in invalid_routines.read(base_dir).items():
-        why = invalid_routines.reason(rid, entry["problems"])
+    if entries is None:
+        entries = invalid_routines.read(base_dir)
+    for rid, entry in entries.items():
+        why = _public_reason(invalid_routines.reason(rid, entry["problems"]))
+        remedy = (clean_error(_FILE_MODE_REMEDY)
+                  if entry["hint"].startswith("chmod 600")
+                  else remedy_for("invalid_config"))
         details = {"routine": rid, "cause": "invalid_config",
-                   "last_error": clean_error(why),
-                   "remedy": entry["hint"] or remedy_for("invalid_config")}
+                   "last_error": why, "remedy": remedy}
         if entry["since"]:
             details["since"] = entry["since"]
-        found[f"invalid:{rid}"] = (
-            f"{rid} is not running: {clean_error(why)}", details)
+        found[f"invalid:{rid}"] = (f"{rid} is not running: {why}", details)
     return found
+
+
+def _key_routine(key):
+    """The routine an `attention:`, `interrupted:` or `hold:` key names."""
+    kind, _, rest = key.partition(":")
+    if kind in ("attention", "interrupted"):
+        return rest
+    if kind == "hold":
+        return rest.rsplit(":", 1)[0]
+    return None
 
 
 def health_conditions(base_dir, routines, entries, now):
@@ -688,8 +715,15 @@ def _load(path):
     }
 
 
-def check(base_dir, routines, now=None):
+def check(base_dir, routines, now=None, invalid=None):
     """Alert on newly active conditions; forget cleared ones.
+
+    `invalid` is the tick's own `{routine id: entry}` of the routines it
+    skipped for an invalid config (`invalid_routines.entries`); they are not
+    in `routines`. Their `invalid:` alert comes from it, and their other
+    alerts (`attention:`, `interrupted:`, `hold:`) are kept as they are, not
+    forgotten as if the routine had recovered. Without it the record file is
+    read.
 
     Returns the keys sent this tick (new ones and retried pending ones).
 
@@ -706,7 +740,8 @@ def check(base_dir, routines, now=None):
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return []  # another tick is checking right now
-        return _check_locked(base_dir, routines, now, state_dir / ALERT_FILE)
+        return _check_locked(
+            base_dir, routines, now, state_dir / ALERT_FILE, invalid)
     except Exception as exc:  # noqa: BLE001 - see docstring
         log(f"alerts WARN check failed: {type(exc).__name__}: {exc}")
         return []
@@ -722,12 +757,14 @@ def _read(loader):
         return exc
 
 
-def _check_locked(base_dir, routines, now, path):
+def _check_locked(base_dir, routines, now, path, invalid=None):
     entries = _read(lambda: claude_bridge.recent_usage(base_dir, now=now))
     budget = _read(lambda: claude_bridge.load_budget(base_dir))
     active, quiet = budget_conditions(routines, entries, budget, now)
     active.update(health_conditions(base_dir, routines, entries, now))
-    active.update(invalid_conditions(base_dir))
+    if invalid is None:
+        invalid = invalid_routines.read(base_dir)
+    active.update(invalid_conditions(base_dir, invalid))
     remedies = load_remedies(base_dir)
     for key, (_message, details) in active.items():
         override_remedy(key, details, remedies)
@@ -751,6 +788,13 @@ def _check_locked(base_dir, routines, now, path):
     remembered.update({
         key: seen.get(key) or {"pending": stamp}
         for key in active if key in seen or key not in quiet
+    })
+    # A skipped routine is not evaluated: its earlier alerts are neither
+    # active nor cleared, so they stay as they were.
+    skipped = set(invalid)
+    remembered.update({
+        key: value for key, value in seen.items()
+        if key not in remembered and _key_routine(key) in skipped
     })
     if due or remembered != seen:
         # Saved on every tick with something to send: if saving fails, nothing

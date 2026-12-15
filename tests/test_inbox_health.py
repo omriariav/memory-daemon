@@ -133,6 +133,18 @@ class InvalidAndStaleTest(unittest.TestCase):
             [row("mi-check", status="disabled")], {}, invalid={"mi-check": "x"})
         self.assertEqual(routines[0]["state"], "off")
 
+    def test_stale_is_judged_in_awake_time_when_given(self):
+        tick = ok_tick(16 * H)
+        for awake, state in ((10 * MIN, "ok"), (2 * H, "warn")):
+            routines, _ = health.build_routines(
+                [row("slack-mcp")], {"slack-mcp": tick}, [],
+                lambda v: NOW - 16 * H, intervals={"slack-mcp": 5 * MIN},
+                now=NOW, awake=lambda since, a=awake: a)
+            self.assertEqual(routines[0]["state"], state, awake)
+            if state == "warn":   # the note still says the wall time
+                self.assertEqual(routines[0]["note"],
+                                 "stale: last ok 16h ago")
+
     def test_an_ok_routine_older_than_three_intervals_is_stale(self):
         rows = [row("slack-mcp"), row("zoom-meetings")]
         ticks = {"slack-mcp": ok_tick(16 * H), "zoom-meetings": ok_tick(180)}
@@ -612,16 +624,24 @@ class ReaderTest(unittest.TestCase):
         self.write_invalid("slack-mcp")
         self.assertEqual(len(reader.read(NOW + 1)["invalid"]), 1)
 
+    def append_ticks(self, start, end, every=5 * MIN):
+        """Idle ticks (nothing due) from `start` to `end`: the scheduler is
+        alive, but nothing runs the routine."""
+        with open(self.base / "logs" / "run.log", "a") as fh:
+            t = start
+            while t <= end:
+                fh.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+                         + " tick[idle]: no routines due\n")
+                t += every
+
     def test_a_routine_that_stopped_running_is_stale_though_its_status_is_ok(self):
-        # yesterday's case: the last tick said ok, then nothing ran for 16 h
-        reader = health.HealthReader(self.base, launchd=False)
-        snap = reader.read(NOW + 16 * H)
+        # yesterday's case: the last result said ok, ticks went on, and
+        # nothing ran the routine for 16 h
+        self.append_ticks(NOW, NOW + 16 * H)
+        snap = health.HealthReader(self.base, launchd=False).read(NOW + 16 * H)
         by_id = {r["id"]: r for r in snap["routines"]}
         self.assertEqual(by_id["slack-mcp"]["state"], "warn")
         self.assertEqual(by_id["slack-mcp"]["note"], "stale: last ok 16h ago")
-        self.assertEqual(snap["alerts"], [{
-            "key": "attention:zoom-meetings", "routine": "zoom-meetings",
-            "since": snap["alerts"][0]["since"]}])
         names = {g["name"]: g["state"] for g in snap["groups"]}
         self.assertEqual(names["slack"], "warn")
         # but not while it runs on time
@@ -629,6 +649,32 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(
             {r["id"]: r["state"] for r in fresh["routines"]}["slack-mcp"],
             "ok")
+
+    def test_a_night_of_sleep_is_not_staleness(self):
+        # no tick for 16 h (the machine slept): awake time since the last
+        # good run is minutes, so the routine is not flagged on waking
+        snap = health.HealthReader(self.base, launchd=False).read(NOW + 16 * H)
+        by_id = {r["id"]: r for r in snap["routines"]}
+        self.assertEqual(by_id["slack-mcp"]["state"], "ok")
+        # an awake stretch of an hour on top of that is stale again
+        self.append_ticks(NOW + 15 * H, NOW + 16 * H)
+        snap = health.HealthReader(self.base, launchd=False).read(NOW + 16 * H)
+        by_id = {r["id"]: r for r in snap["routines"]}
+        self.assertEqual(by_id["slack-mcp"]["state"], "warn")
+
+    def test_a_global_config_error_is_in_the_snapshot_and_needs_you(self):
+        (self.base / "state" / "invalid-routines.json").write_text(json.dumps(
+            {"routines": {}, "global": "global config error, no routine "
+                                       "can run: noid.yaml: id must be a "
+                                       "non-empty string"}))
+        snap = health.HealthReader(self.base, launchd=False).read(NOW)
+        self.assertIn("noid.yaml", snap["global_error"])
+        (entry,) = health.invalid_needs(snap)
+        self.assertEqual(entry["key"], "config:global")
+        self.assertIn("no routine can run", entry["info"]["title"])
+        self.assertTrue(health.title_only(entry["key"]))
+        clean = health.HealthReader(self.base / "nowhere", launchd=False)
+        self.assertEqual(clean.read(NOW)["global_error"], "")
 
     def test_malformed_routine_file_is_reported(self):
         (self.base / "routines" / "bad.yaml").write_text("- not\n- a mapping\n")

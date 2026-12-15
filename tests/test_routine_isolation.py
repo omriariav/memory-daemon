@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,10 +19,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import daemon as daemon_cli  # noqa: E402
 import preflight_off  # noqa: E402
+import test_status  # noqa: E402  (its launchd probe stub, not its tests)
 from test_guards import EMPTY_TOTALS, StubbedRunnerBase, routine  # noqa: E402
 from test_mi_source import example_routine  # noqa: E402
 from workspace_daemon import (  # noqa: E402
-    alerts, config, invalid_routines, runner, state,
+    alerts, config, invalid_routines, runner, state, status, tui,
 )
 
 BAD = "mi-check"
@@ -230,7 +232,11 @@ class GlobalErrorTest(IsolationBase):
         logged = " ".join(c.args[0] for c in log.call_args_list)
         self.assertIn("global config error, no routine can run", logged)
         self.assertIn(message, logged)
-        self.assertFalse(invalid_routines.path(self.base).exists())
+        # recorded for the inbox, with no per-routine entry
+        self.assertIn("global config error", invalid_routines.read_global(
+            self.base))
+        self.assertIn(message, invalid_routines.read_global(self.base))
+        self.assertEqual(invalid_routines.read(self.base), {})
 
     def test_a_file_that_is_not_yaml_fails_the_tick(self):
         (self.base / "routines" / "broken.yaml").write_text("a: [unclosed\n")
@@ -273,12 +279,23 @@ class AlertTest(IsolationBase):
                 if e.get("details", {}).get("key") == f"invalid:{BAD}"]
         self.assertEqual(len(sent), 1)
         details = sent[0]["details"]
-        self.assertTrue(sent[0]["title"].startswith(
-            f"{BAD} is not running: source.mcp_server_from"))
+        self.assertEqual(
+            sent[0]["title"],
+            f"{BAD} is not running: source.mcp_server_from: the "
+            "mcp_server_from file is accessible to others; chmod 600 it")
         self.assertEqual(details["routine"], BAD)
         self.assertEqual(details["cause"], "invalid_config")
-        self.assertEqual(details["remedy"], f"chmod 600 {self.claude}")
+        self.assertEqual(
+            details["remedy"],
+            "chmod 600 the routine's MCP config file; see Health")
+        self.assertLessEqual(len(details["remedy"]), alerts.MAX_REMEDY_CHARS)
         self.assertIn("chmod 600 it", details["last_error"])
+        # no file path anywhere in the event (the path stays on Health)
+        raw = json.dumps(sent[0])
+        self.assertNotIn(str(self.claude), raw)
+        self.assertNotIn(self.base.name, raw)
+        self.assertNotIn("claude.json", raw)
+        self.assertNotIn("server example-mi", raw)
         # the next tick does not send it again
         self.tick(run)
         sent = [e for e in self.events()
@@ -298,6 +315,14 @@ class AlertTest(IsolationBase):
         message, details = found[f"invalid:{BAD}"]
         self.assertEqual(message, f"{BAD} is not running: source.x: broken")
         self.assertIn("daemon.py validate", details["remedy"])
+        # a path inside a reason is masked too
+        found = alerts.invalid_conditions(self.base, {BAD: {
+            "problems": [f"{BAD}: file /opt/example/x.json is bad "
+                         "(/opt/example/x.json, server s)"],
+            "hint": "", "since": ""}})
+        text = found[f"invalid:{BAD}"][0]
+        self.assertNotIn("/opt/example", text)
+        self.assertIn("<path>", text)
         self.assertEqual(details["since"], "2026-01-01T00:00:00Z")
 
 
@@ -365,6 +390,368 @@ class RunnerBarrierTest(StubbedRunnerBase):
             [broken, routine(self.vault, rid="fine")],
             active_ids={"broken", "fine"}, invalid={"broken"})
         self.assertEqual(totals["errors"], 0)
+
+
+class MalformedScopeTest(unittest.TestCase):
+    """A malformed channel or space list must never end a run or narrow a
+    barrier (yesterday's failure mode: one bad routine stopping all)."""
+
+    def test_only_lists_and_tuples_are_read_item_by_item(self):
+        for source, kind in (
+            ({"kind": "gchat", "spaces": 7}, "gchat"),
+            ({"kind": "gchat", "spaces": "spaces/OWNED"}, "gchat"),
+            ({"kind": "gchat", "spaces": None}, "gchat"),
+            ({"kind": "slack_mcp", "channels": 5}, "slack_mcp"),
+            ({"kind": "slack_mcp", "channels": "chan-owned"}, "slack_mcp"),
+            ({"kind": "slack", "channels": 5}, "slack"),
+            ({"kind": "slack", "channels": "chan-owned"}, "slack"),
+            ({"kind": "slack", "channels": ["CA"], "ada_channels": 9},
+             "slack"),
+            ({"kind": "slack", "channels": ["CA"], "direct_channels": "D1"},
+             "slack"),
+        ):
+            self.assertEqual(runner._source_scopes(source), {(kind, "*")},
+                             source)
+
+    def test_well_formed_lists_still_narrow_the_scope(self):
+        self.assertEqual(
+            runner._source_scopes({"kind": "gchat", "spaces": ["spaces/A"]}),
+            {("gchat", "spaces/A")})
+        self.assertEqual(
+            runner._source_scopes({"kind": "slack_mcp",
+                                   "channels": ("CA", "CB")}),
+            {("slack_mcp", "CA"), ("slack_mcp", "CB")})
+        self.assertEqual(
+            runner._source_scopes({"kind": "slack", "channels": ["CA"],
+                                   "private_channels": ["CB"]}),
+            {("slack", "CA"), ("slack", "CB")})
+
+    def test_a_barrier_is_the_wildcard_of_each_declared_kind(self):
+        routine = {"id": "x", "sources": [
+            {"kind": "gchat", "spaces": ["spaces/A"]},
+            {"kind": "slack", "channels": ["CA"]}]}
+        scopes = [f["scopes"] for f in runner._routine_failures(routine)]
+        self.assertEqual(scopes, [{("gchat", "*")}, {("slack", "*")}])
+
+    def test_a_barrier_is_built_whatever_is_odd(self):
+        everything = {(kind, "*") for kind in config.VALID_SOURCE_KINDS}
+        for odd in (
+            {"id": "x", "sources": 7},
+            {"id": "x", "sources": [7, None]},
+            {"id": "x", "source": {"kind": ["unhashable"]}},
+            {"id": "x", "source": {"kind": "slack", "channels": 5}},
+            {"id": ["bad"], "source": "text", "routing": 3},
+            {"id": "x"},
+        ):
+            failures = runner._routine_failures(odd)
+            self.assertTrue(failures, odd)
+            union = set().union(*(f["scopes"] for f in failures))
+            self.assertTrue(union, odd)
+        failures = runner._routine_failures({"id": "x", "sources": 7})
+        self.assertEqual(failures[-1]["scopes"], everything)
+        failures = runner._routine_failures(
+            {"id": "x", "source": {"kind": "slack", "channels": 5}})
+        self.assertEqual(failures[0]["scopes"], {("slack", "*")})
+
+
+class MalformedRunTest(StubbedRunnerBase):
+    def test_malformed_invalid_routines_do_not_end_the_run(self):
+        broken = [
+            {"id": "chat-int", "source": {"kind": "gchat", "spaces": 7}},
+            {"id": "slack-int", "source": {"kind": "slack", "channels": 5}},
+            {"id": "slack-str", "source": {"kind": "slack_mcp",
+                                           "channels": "chan-owned"}},
+        ]
+        fine = routine(self.vault, rid="fine")
+        with mock.patch.object(runner, "log") as log:
+            totals = runner.run(
+                self.base, [*broken, fine], active_ids={"fine", *[
+                    b["id"] for b in broken]},
+                invalid={b["id"] for b in broken})
+        self.assertEqual(totals["errors"], 0)
+        self.assertEqual(totals["processed"], 1)     # the gmail routine ran
+        self.assertEqual(self.scopes, [("analyze", "fine")])
+        logged = " ".join(c.args[0] for c in log.call_args_list)
+        self.assertNotIn("FATAL", logged)
+
+    def test_an_odd_invalid_routine_is_a_barrier_for_every_kind(self):
+        odd = {"id": "odd", "sources": [7, {"kind": "slack",
+                                            "channels": None}]}
+        fine = routine(self.vault, rid="fine")
+        with mock.patch.object(runner, "log"):
+            totals = runner.run(self.base, [odd, fine],
+                                active_ids={"fine", "odd"}, invalid={"odd"})
+        self.assertEqual(totals["errors"], 0)      # no crash, no error
+        self.assertEqual(totals["processed"], 0)   # nothing may be claimed
+
+    def test_a_routine_that_fails_validation_in_the_runner_is_isolated_too(self):
+        # not reported by a caller: the runner's own validation path
+        broken = {"id": "chat-int",
+                  "source": {"kind": "gchat", "spaces": 7}}
+        fine = routine(self.vault, rid="fine")
+        with mock.patch.object(runner, "log"):
+            totals = runner.run(self.base, [broken, fine],
+                                active_ids={"fine", "chat-int"})
+        self.assertEqual(totals["errors"], 1)        # counted, as before
+        self.assertEqual(totals["processed"], 1)
+
+
+class FallbackBarrierTest(IsolationBase):
+    """An invalid owner plus a due fallback: the fallback takes nothing in the
+    owner's scope, even when the owner's space list is malformed."""
+
+    def setUp(self):
+        super().setUp()
+        for rid in (BAD, GOOD):
+            (self.base / "routines" / f"{rid}.yaml").unlink()
+        saved = runner.SOURCES["gchat"]
+        self.addCleanup(runner.SOURCES.__setitem__, "gchat", saved)
+
+        def candidate(space):
+            short = space.split("/")[-1]
+            return {"id": f"gchat:{short}:thread@1", "title": short,
+                    "raw": {"source_id": f"gchat:{short}:thread",
+                            "space": space}}
+
+        def candidates(source):
+            if source.get("all_spaces"):
+                return [candidate("spaces/OWNED"), candidate("spaces/OTHER")]
+            return [candidate("spaces/OWNED")]
+
+        def fetch(routine, source, cand):
+            return {"id": cand["id"], "source_kind": "gchat",
+                    "source_id": cand["raw"]["source_id"],
+                    "title": cand["title"], "date": "2026-07-27",
+                    "body": "A durable decision.", "frontmatter": {}}
+
+        runner.SOURCES["gchat"] = (candidates, fetch)
+
+    def chat_routine(self, rid, **source):
+        r = routine(self.vault, rid=rid)
+        r["source"] = dict({"kind": "gchat"}, **source)
+        if source.get("all_spaces"):
+            r["routing"] = {"fallback": True}
+        return r
+
+    def write(self, *routines):
+        for r in routines:
+            self.write_routine(r["id"], r)
+
+    def tick_real(self):
+        code, logged = self.tick()
+        return code, logged
+
+    def test_control_with_a_valid_owner_each_routine_takes_its_space(self):
+        self.write(self.chat_routine("domain", spaces=["spaces/OWNED"]),
+                   self.chat_routine("sweep", all_spaces=True))
+        code, logged = self.tick_real()
+        self.assertEqual(invalid_routines.read(self.base), {}, logged)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(s[1] for s in self.scopes if s[0] == "analyze"),
+                         ["domain", "sweep"])
+
+    def test_an_invalid_owner_blocks_the_fallback_in_its_scope(self):
+        # a string where a list belongs: per character, it would read as the
+        # scopes "s", "p", "a", ... and leave the owner's space to the sweep
+        for spaces in ("spaces/OWNED", 7):
+            self.setUp_clean()
+            self.write(self.chat_routine("domain", spaces=spaces),
+                       self.chat_routine("sweep", all_spaces=True))
+            code, logged = self.tick_real()
+            self.assertEqual(list(invalid_routines.read(self.base)),
+                             ["domain"], (spaces, logged))
+            self.assertEqual(code, 0)
+            # the fallback ran (listed) but took nothing in the owner's kind
+            taken = [s for s in self.scopes if s[0] == "analyze"]
+            self.assertEqual(taken, [], spaces)
+            self.assertEqual(self.ledger(), {}, spaces)
+
+    def setUp_clean(self):
+        """Forget what an earlier pass of the test left behind."""
+        self.scopes.clear()
+        for name in ("processed.json", "schedule.json", "invalid-routines.json",
+                     "alerts.json"):
+            path = self.base / "state" / name
+            if path.exists():
+                path.unlink()
+
+
+class RunTargetTest(IsolationBase):
+    """`run --routine X` answers for X only."""
+
+    def args(self, **kw):
+        values = dict(dry_run=False, refresh_labels=False, routine=GOOD,
+                      include_disabled=False, ignore_pause=False)
+        values.update(kw)
+        return SimpleNamespace(**values)
+
+    def run_cmd(self, **kw):
+        run = mock.Mock(return_value=dict(EMPTY_TOTALS))
+        with mock.patch.object(daemon_cli, "log") as log, \
+                mock.patch.object(daemon_cli.runner, "run", run):
+            code = daemon_cli.cmd_run(self.args(**kw))
+        return code, run, [c.args[0] for c in log.call_args_list]
+
+    def test_another_routines_invalid_config_does_not_stop_the_target(self):
+        self.loosen()
+        code, run, logged = self.run_cmd()
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_args.kwargs["active_ids"], {GOOD})
+        self.assertEqual(run.call_args.kwargs["invalid"], {BAD})
+        self.assertTrue(any(
+            f"invalid routine (not part of this run): {BAD}:" in m
+            for m in logged))
+
+    def test_the_targets_own_problem_still_refuses_it(self):
+        self.loosen()
+        code, run, logged = self.run_cmd(routine=BAD)
+        self.assertEqual(code, 1)
+        run.assert_not_called()
+        self.assertTrue(any(f"invalid routine: {BAD}:" in m for m in logged))
+
+    def test_a_bare_run_is_still_refused_for_any_invalid_routine(self):
+        self.loosen()
+        code, run, _ = self.run_cmd(routine=None)
+        self.assertEqual(code, 1)
+        run.assert_not_called()
+
+    def test_all_valid_passes_no_invalid_set(self):
+        code, run, _ = self.run_cmd()
+        self.assertEqual(code, 0)
+        self.assertNotIn("invalid", run.call_args.kwargs)
+
+
+class AlertKeepTest(IsolationBase):
+    def test_check_uses_the_ticks_entries_not_the_file(self):
+        entries = invalid_routines.entries(
+            self.base, {BAD: [f"{BAD}: source.x: broken"]},
+            hints={BAD: ""}, now_iso="2026-01-01T00:00:00Z")
+        self.assertFalse(invalid_routines.path(self.base).exists())
+        sent = alerts.check(self.base, [], invalid=entries)
+        self.assertEqual(sent, [f"invalid:{BAD}"])
+
+    def test_alerts_of_a_skipped_routine_are_kept_not_read_as_recovered(self):
+        path = self.base / "state" / "alerts.json"
+        path.write_text(json.dumps({
+            f"attention:{BAD}": "2026-01-01T00:00:00Z",
+            f"interrupted:{BAD}": "2026-01-01T00:00:00Z",
+            f"hold:{BAD}:2026-01-01": "2026-01-01T00:00:00Z",
+            f"attention:{GOOD}": "2026-01-01T00:00:00Z"}))
+        entries = invalid_routines.entries(
+            self.base, {BAD: [f"{BAD}: bad"]}, hints={BAD: ""})
+        alerts.check(self.base, [], invalid=entries)
+        kept = json.loads(path.read_text())
+        self.assertIn(f"attention:{BAD}", kept)
+        self.assertIn(f"interrupted:{BAD}", kept)
+        self.assertIn(f"hold:{BAD}:2026-01-01", kept)
+        self.assertIn(f"invalid:{BAD}", kept)
+        self.assertNotIn(f"attention:{GOOD}", kept)   # a valid one clears
+
+
+class ReportingTest(IsolationBase):
+    """`daemon.py status` and the TUI say so, and status exits non-zero."""
+
+    LAUNCHD = {"loaded": True, "label": "com.memory-daemon",
+               "state": "not running", "pid": None, "runs": 4,
+               "last_exit": 0, "interval_seconds": 900}
+
+    def render(self, routines):
+        now = 2_000_000_000.0
+        log = self.base / "logs"
+        log.mkdir(exist_ok=True)
+        stamp = "2033-05-18T03:32:20Z"
+        (log / "run.log").write_text(
+            f"{stamp} tick[a](capture): no routines due\n"
+            f"{stamp} tick[b](maintenance): no routines due\n")
+        probe = test_status.RenderStatusTest.probe(self.LAUNCHD)
+        with mock.patch.object(status, "probe_launchd", side_effect=probe):
+            return status.render(self.base, routines, now=now)
+
+    def test_status_is_healthy_when_every_routine_is_valid(self):
+        text, healthy = self.render(config.discover(self.base))
+        self.assertNotIn("is not running", text)
+        self.assertTrue(healthy, text)
+
+    def test_status_names_a_skipped_routine_and_is_unhealthy(self):
+        self.loosen()
+        self.tick(mock.Mock(return_value=dict(EMPTY_TOTALS)))
+        text, healthy = self.render(config.discover(self.base))
+        self.assertFalse(healthy)
+        self.assertRegex(
+            text, rf"ATTENTION: {BAD} is not running: "
+                  r"source\.mcp_server_from: ")
+        row = next(l for l in text.splitlines() if l.startswith(BAD))
+        self.assertIn("invalid", row)
+        self.assertIn("not running", row)
+        self.assertIn(GOOD, text)
+
+    def test_a_skipped_routine_with_a_broken_schedule_does_not_end_status(self):
+        data = yaml.safe_load((self.base / "routines" / f"{BAD}.yaml")
+                              .read_text())
+        data["schedule"] = {"every": "banana"}
+        self.write_routine(BAD, data)
+        self.tick(mock.Mock(return_value=dict(EMPTY_TOTALS)))
+        self.assertEqual(list(invalid_routines.read(self.base)), [BAD])
+        text, healthy = self.render(config.discover(self.base))
+        self.assertFalse(healthy)
+        self.assertIn(f"ATTENTION: {BAD} is not running", text)
+
+    def test_the_stale_record_of_a_disabled_routine_is_ignored(self):
+        self.loosen()
+        self.tick(mock.Mock(return_value=dict(EMPTY_TOTALS)))
+        routines = config.discover(self.base)
+        for r in routines:
+            if r["id"] == BAD:
+                r["enabled"] = False
+        text, healthy = self.render(routines)
+        self.assertNotIn("is not running", text)
+
+    def test_the_tui_flags_it(self):
+        self.loosen()
+        self.tick(mock.Mock(return_value=dict(EMPTY_TOTALS)))
+        with mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
+            snap = tui.Collector(self.base).snapshot(2_000_000_000.0)
+        self.assertFalse(snap["healthy"])
+        self.assertTrue(any(
+            p.startswith(f"{BAD} is not running: source.mcp_server_from")
+            for p in snap["problems"]), snap["problems"])
+        rows = {r["id"]: r for r in snap["rows"]}
+        self.assertEqual(rows[BAD]["status"], "invalid")
+        self.assertEqual(rows[BAD]["flags"], ["not running"])
+        self.assertEqual(rows[GOOD]["flags"], [])
+
+    def test_the_tui_is_healthy_with_valid_routines(self):
+        with mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
+            snap = tui.Collector(self.base).snapshot(2_000_000_000.0)
+        self.assertFalse(any("is not running" in p for p in snap["problems"]))
+
+
+class AwakeSecondsTest(unittest.TestCase):
+    def test_only_short_gaps_count(self):
+        cap = status.AWAKE_GAP_CAP_SECONDS
+        ticks = [100, 400, 700, 700 + cap + 1, 700 + cap + 301]
+        # 100->400->700 awake, a long gap (sleep), then 300 s awake
+        self.assertEqual(status.awake_seconds(100, 700 + cap + 301, ticks),
+                         600 + 300)
+        # now itself closes the last gap
+        self.assertEqual(status.awake_seconds(700 + cap + 1, 700 + cap + 301,
+                                              ticks), 300)
+
+    def test_a_long_trailing_gap_is_not_awake(self):
+        self.assertEqual(status.awake_seconds(100, 100 + 16 * 3600, [100]), 0)
+
+    def test_history_lists_the_tick_times(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "run.log"
+            log.write_text(
+                "2026-12-14T10:00:00Z tick[a]: due=x\n"
+                "2026-12-14T10:00:05Z tick[a] done: 0 processed, "
+                "0 already-seen, 0 error(s)\n"
+                "2026-12-14T10:05:00Z tick[b]: no routines due\n")
+            history = status.read_tick_history(log)
+        self.assertEqual(len(history["tick_epochs"]), 3)
+        self.assertEqual(history["tick_epochs"],
+                         sorted(history["tick_epochs"]))
 
 
 if __name__ == "__main__":

@@ -21,7 +21,8 @@ import time
 import unicodedata
 from pathlib import Path
 
-from workspace_daemon import claude_bridge, config, state, status
+from workspace_daemon import (
+    claude_bridge, config, invalid_routines, state, status)
 
 try:  # pragma: no cover - curses is absent on some platforms
     import curses
@@ -333,10 +334,16 @@ class Collector:
             if job.get("loaded") and job.get("state") == "running":
                 running_groups |= _groups_for_label(job["label"])
         history = self._load_history()
-        rows = status.routine_rows(
-            self.base_dir, routines, history, now=now,
-            scheduler_running_groups=running_groups,
-        )
+        skipped = invalid_routines.skipped(self.base_dir, routines)
+        order = {r["id"]: n for n, r in enumerate(routines)}
+        rows = sorted(
+            status.routine_rows(
+                self.base_dir,
+                [r for r in routines if r["id"] not in skipped], history,
+                now=now, scheduler_running_groups=running_groups,
+            ) + status.invalid_rows(self.base_dir, skipped, now),
+            key=lambda row: order.get(row["routine"], 0))
+        problems.extend(invalid_routines.lines(skipped))
         pause = state.paused(self.base_dir)
 
         try:
@@ -354,7 +361,8 @@ class Collector:
         except claude_bridge.BridgeError as exc:
             problems.append(str(exc))
 
-        by_id = {r["id"]: r for r in routines}
+        # A skipped routine's config is not read for a cap or a group.
+        by_id = {r["id"]: r for r in routines if r["id"] not in skipped}
         results = history.get("routines", {})
         out_rows = []
         for row in rows:
@@ -369,7 +377,7 @@ class Collector:
             if row.get("retry_pending"):
                 flags.append(f"{row['retry_pending']} retry pending")
             status_name = row["status"]
-            if status_name not in ("disabled", "in-tick"):
+            if status_name not in ("disabled", "in-tick", "invalid"):
                 if pause:
                     status_name = "paused"
                 elif routine_cap is not None and today >= routine_cap:
@@ -377,7 +385,8 @@ class Collector:
             out_rows.append({
                 "id": rid,
                 "role": row["role"],
-                "group": routine_group(routine),
+                "group": routine_group(routine) if rid not in skipped
+                else "capture",
                 "enabled": row["armed"] == "yes",
                 "every": row["every"],
                 "status": status_name,
