@@ -870,8 +870,17 @@ def _mark_connector_sweeps(routines, valid_ids, active_ids, scan_started_at,
         blockers = []
         for routine in routines:
             rid = routine.get("id", "?")
+            if rid not in valid_ids and any(
+                not isinstance(source, dict)
+                for source in config.sources(routine)
+            ):
+                # An invalid routine with a source that is not even a mapping:
+                # its kind cannot be read, so it may be one of this
+                # connector's. Hold the watermark back.
+                blockers.append(f"{rid} invalid")
             for source_index, source in enumerate(config.sources(routine)):
-                if source.get("kind") != connector:
+                if not isinstance(source, dict) \
+                        or source.get("kind") != connector:
                     continue
                 cursor_id = _coverage_cursor_id(source_index, source)
                 if not routine.get("enabled", True):
@@ -922,7 +931,8 @@ def _mark_connector_sweeps(routines, valid_ids, active_ids, scan_started_at,
                 if routine.get("id") not in active_ids:
                     continue
                 for source_index, source in enumerate(config.sources(routine)):
-                    if source.get("kind") == connector:
+                    if isinstance(source, dict) \
+                            and source.get("kind") == connector:
                         source_coverage[(routine["id"], source_index)] = (
                             f"connector mark-pulled failed: {exc}"
                         )
@@ -937,6 +947,7 @@ def _mark_connector_sweeps(routines, valid_ids, active_ids, scan_started_at,
             and source_coverage.get((point[0], source_index))
             for routine in routines
             for source_index, source in enumerate(config.sources(routine))
+            if isinstance(source, dict)
         )
     ]
 
@@ -1729,6 +1740,16 @@ def _routine_failures(routine):
         return _routine_failures_checked(routine)
     except Exception:  # noqa: BLE001 - a barrier must always be built
         return [_failure(routine)]
+
+
+def holds_all_kinds(routine):
+    """True when an invalid routine is a barrier for every source kind (its
+    sources cannot be read), so no routine may capture until it is fixed."""
+    everything = {(kind, "*") for kind in config.VALID_SOURCE_KINDS}
+    covered = set()
+    for failure in _routine_failures(routine):
+        covered |= failure["scopes"]
+    return everything <= covered
 
 
 def _routine_failures_checked(routine):

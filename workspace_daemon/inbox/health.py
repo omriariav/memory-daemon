@@ -455,7 +455,7 @@ class HealthReader:
         core["global_error"] = invalid_routines.read_global(base)
         core["invalid"] = [
             {"routine": rid, "hint": e["hint"],
-             "reason": invalid_routines.reason(rid, e["problems"]),
+             "reason": invalid_routines.full_reason(rid, e),
              "since": status._iso_epoch(e["since"]) if e["since"] else None}
             for rid, e in sorted(skipped.items())]
         intervals = {}

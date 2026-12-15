@@ -56,7 +56,8 @@ def read(base_dir):
         since = entry.get("since")
         out[rid] = {"problems": problems,
                     "hint": hint if isinstance(hint, str) else "",
-                    "since": since if isinstance(since, str) else ""}
+                    "since": since if isinstance(since, str) else "",
+                    "holds_all": entry.get("holds_all") is True}
     return out
 
 
@@ -76,18 +77,20 @@ def skipped(base_dir, routines):
 
 def lines(skipped_entries):
     """`<id> is not running: <reason>` for each entry, in id order."""
-    return [f"{rid} is not running: {reason(rid, entry['problems'])}"
+    return [f"{rid} is not running: {full_reason(rid, entry)}"
             for rid, entry in sorted(skipped_entries.items())]
 
 
-def entries(base_dir, found, hints=None, now_iso=None):
+def entries(base_dir, found, hints=None, now_iso=None, holds_all=()):
     """The entries for `found` (`{id: [problem, ...]}`): `since` is kept for
-    a routine already recorded, else now. Pure: nothing is written."""
+    a routine already recorded, else now. `holds_all` names the routines whose
+    barrier covers every source kind. Pure: nothing is written."""
     hints = hints or {}
     before = read(base_dir)
     stamp = now_iso or utc_now_iso()
     return {rid: {"problems": list(problems), "hint": hints.get(rid, ""),
-                  "since": (before.get(rid) or {}).get("since") or stamp}
+                  "since": (before.get(rid) or {}).get("since") or stamp,
+                  "holds_all": rid in holds_all}
             for rid, problems in found.items()}
 
 
@@ -123,6 +126,18 @@ def set_global(base_dir, text):
     if text == read_global(base_dir):
         return False
     return _write(base_dir, read(base_dir), text)
+
+
+HOLDS_ALL_TEXT = "holds back capture of every source until fixed"
+
+
+def full_reason(rid, entry):
+    """The reason, plus a note when this routine's barrier covers every
+    source kind (so it holds back all capture, not just its own)."""
+    text = reason(rid, entry["problems"])
+    if entry.get("holds_all"):
+        text += f" ({HOLDS_ALL_TEXT})"
+    return text
 
 
 def reason(rid, problems):

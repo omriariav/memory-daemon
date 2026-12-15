@@ -521,6 +521,51 @@ class MalformedRunTest(StubbedRunnerBase):
             totals = runner.run(self.base, [fine], active_ids={"fine"})
         self.assertEqual(totals["processed"], 1)
 
+    def test_a_non_mapping_source_does_not_end_the_run(self):
+        for sources in ([5], ["slack"], [None, {"kind": "gmail"}]):
+            broken = {"id": "broken", "sources": sources}
+            fine = routine(self.vault, rid="fine")
+            with mock.patch.object(runner, "log") as log:
+                totals = runner.run(
+                    self.base, [broken, fine],
+                    active_ids={"fine", "broken"}, invalid={"broken"})
+            self.assertEqual(totals["errors"], 0, sources)
+            logged = " ".join(c.args[0] for c in log.call_args_list)
+            self.assertNotIn("FATAL", logged)
+
+    def sweep_routines(self, extra=()):
+        sweep = routine(self.vault, rid="sweep")
+        sweep["analyze"] = dict(sweep["analyze"], connector_sweep=True,
+                                instruction_from_connector="gmail")
+        return [sweep, *extra]
+
+    def mark(self, routines):
+        """`_mark_connector_sweeps` with the sweep routine valid and
+        covered; returns (mark-pulled calls, log lines)."""
+        calls = []
+        with mock.patch.object(runner.memory_sink, "memory_cfg",
+                               return_value={"store": "example-store"}), \
+                mock.patch.object(
+                    runner.memory_sink, "mark_connector_pulled",
+                    side_effect=lambda r, w, dry_run=False: calls.append(w)), \
+                mock.patch.object(runner, "log") as log:
+            runner._mark_connector_sweeps(
+                routines, {"sweep"}, {"sweep"}, "2026-12-15T10:00:00Z",
+                False, {"errors": 0},
+                state.CursorStore(self.base, dry_run=True),
+                {("sweep", 0): None}, {})
+        return calls, [c.args[0] for c in log.call_args_list]
+
+    def test_a_non_mapping_source_holds_the_connector_watermark(self):
+        calls, _ = self.mark(self.sweep_routines())
+        self.assertEqual(calls, ["2026-12-15T10:00:00Z"])      # control
+        for sources in ([5], ["slack"]):
+            calls, logged = self.mark(self.sweep_routines(
+                [{"id": "broken", "sources": sources}]))
+            self.assertEqual(calls, [], sources)               # held
+            self.assertTrue(any("broken invalid" in m for m in logged),
+                            logged)
+
     def test_an_odd_invalid_routine_is_a_barrier_for_every_kind(self):
         odd = {"id": "odd", "sources": [7, {"kind": "slack",
                                             "channels": None}]}
@@ -694,6 +739,42 @@ class RunTargetTest(IsolationBase):
         code, run, _ = self.run_cmd()
         self.assertEqual(code, 0)
         self.assertNotIn("invalid", run.call_args.kwargs)
+
+
+class HoldsAllTest(IsolationBase):
+    """An invalid routine whose barrier covers every kind says so."""
+
+    def test_the_reason_says_it_holds_back_every_source(self):
+        odd = {"id": "odd", "sources": [5]}
+        well = {"id": "well", "source": {"kind": "gchat",
+                                         "spaces": ["spaces/OWNED"]}}
+        self.assertTrue(runner.holds_all_kinds(odd))
+        self.assertFalse(runner.holds_all_kinds(well))
+        entries = invalid_routines.entries(
+            self.base, {"odd": ["odd: sources: bad"], "well": ["well: bad"]},
+            holds_all={"odd"})
+        self.assertTrue(entries["odd"]["holds_all"])
+        self.assertFalse(entries["well"]["holds_all"])
+        suffix = "(holds back capture of every source until fixed)"
+        text = invalid_routines.lines(entries)
+        self.assertEqual(text, [
+            f"odd is not running: sources: bad {suffix}",
+            "well is not running: bad"])
+        found = alerts.invalid_conditions(self.base, entries)
+        self.assertTrue(found["invalid:odd"][0].endswith(suffix))
+        self.assertNotIn("holds back", found["invalid:well"][0])
+
+    def test_a_tick_records_it_and_health_shows_it(self):
+        from workspace_daemon.inbox import health
+        self.write_routine("odd", {"id": "odd", "sources": [5]})
+        self.tick(mock.Mock(return_value=dict(EMPTY_TOTALS)))
+        record = invalid_routines.read(self.base)
+        self.assertTrue(record["odd"]["holds_all"])
+        snap = health.HealthReader(self.base, launchd=False).read(
+            2_000_000_000.0)
+        (item,) = [i for i in snap["invalid"] if i["routine"] == "odd"]
+        self.assertIn("holds back capture of every source until fixed",
+                      item["reason"])
 
 
 class AlertKeepTest(IsolationBase):

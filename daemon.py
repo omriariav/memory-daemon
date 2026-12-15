@@ -832,7 +832,9 @@ def _tick_routines(tick_name, dry_run):
     entries = invalid_routines.entries(
         BASE_DIR, found,
         hints={rid: config.fix_hint(by_id[rid], problems)
-               for rid, problems in found.items()})
+               for rid, problems in found.items()},
+        holds_all={rid for rid in found
+                   if runner.holds_all_kinds(by_id[rid])})
     if not dry_run:
         try:
             invalid_routines.record(BASE_DIR, found, new_entries=entries)

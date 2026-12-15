@@ -597,7 +597,10 @@ def invalid_conditions(base_dir, entries=None):
     if entries is None:
         entries = invalid_routines.read(base_dir)
     for rid, entry in entries.items():
-        why = _public_reason(invalid_routines.reason(rid, entry["problems"]))
+        why = _public_reason(
+            invalid_routines.reason(rid, entry["problems"]))
+        if entry.get("holds_all"):
+            why += f" ({invalid_routines.HOLDS_ALL_TEXT})"
         if entry["hint"].startswith("chmod 600"):
             mcp = any(k in p for p in entry["problems"]
                       for k in ("mcp_config", "mcp_server_from"))
