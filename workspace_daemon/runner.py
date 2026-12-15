@@ -225,7 +225,8 @@ def _needs_label_catalog(routines):
 
 
 def run(base_dir, routines, dry_run=False, refresh_labels=False, active_ids=None,
-        lock_name="run", count_only=False, ignore_pause=False, wait_lock=0):
+        lock_name="run", count_only=False, ignore_pause=False, wait_lock=0,
+        invalid=None):
     """Process every enabled routine. Returns a summary dict.
 
     In dry-run no source or data state is mutated: no yoetz call, Gmail write,
@@ -238,6 +239,12 @@ def run(base_dir, routines, dry_run=False, refresh_labels=False, active_ids=None
 
     Backstop for the state/PAUSED kill switch: the CLI checks it first, but a
     direct caller is refused here unless it passes ignore_pause.
+
+    `invalid` is a set of routine ids the caller found invalid and already
+    reported (the scheduler's per-routine validation). They never run, are not
+    counted as errors of this run, and still act as ownership barriers like
+    any routine that fails validation here (see `_routine_failures`), so a
+    fallback cannot pick up the items they own.
     """
     reason = None if ignore_pause else state.paused(base_dir)
     if reason:
@@ -256,6 +263,7 @@ def run(base_dir, routines, dry_run=False, refresh_labels=False, active_ids=None
         return _run_locked(
             base_dir, routines, dry_run, lock, refresh_labels,
             active_ids=active_ids, count_only=count_only,
+            invalid=set(invalid or ()),
         )
 
 
@@ -289,11 +297,14 @@ def _log_hold_once(base_dir, rid, message, dry_run):
 
 
 def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
-                active_ids=None, count_only=False):
+                active_ids=None, count_only=False, invalid=frozenset()):
     scan_started_at = utc_now_iso()
     active_ids = set(active_ids) if active_ids is not None else {
         r["id"] for r in routines if r.get("enabled", True)
     }
+    # Reported by the caller: never run, never read for their config (a bad
+    # routine may be what is wrong), only kept as ownership barriers below.
+    active_ids -= invalid
     # A routine over its cap becomes an inactive owner for this run: its
     # sources are still listed so fallbacks cannot take its items, but it
     # processes nothing and its catch-up cursor does not move.
@@ -358,6 +369,11 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
             )
             note = f" ({parked} item(s) with triage still parked)" if parked else ""
             log(f"routine={routine['id']} disabled, skipping{note}")
+            continue
+        if routine["id"] in invalid:
+            log(f"routine={routine['id']} skipped: invalid config "
+                "(reported by the scheduler)")
+            routing_failures.extend(_routine_failures(routine))
             continue
         try:
             problems = config.validate(routine) + cross.get(routine["id"], [])
@@ -732,6 +748,23 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
     return totals
 
 
+_LOGGED_MALFORMED_DISABLED = set()
+
+
+def _has_malformed_source(routine):
+    """True when the routine's sources cannot be read as mappings: a `source`
+    that is not a mapping, a `sources` that is not a list or tuple, or an
+    entry that is not a mapping. (`config.sources` reads such a `source` or
+    `sources` as no sources at all.)"""
+    if "source" in routine and not isinstance(routine["source"], dict):
+        return True
+    if "sources" in routine and not isinstance(
+            routine["sources"], (list, tuple)):
+        return True
+    return any(not isinstance(source, dict)
+               for source in config.sources(routine))
+
+
 def _mark_connector_sweeps(routines, valid_ids, active_ids, scan_started_at,
                            dry_run, totals, cursors, source_coverage,
                            active_source_stamps=None):
@@ -854,8 +887,21 @@ def _mark_connector_sweeps(routines, valid_ids, active_ids, scan_started_at,
         blockers = []
         for routine in routines:
             rid = routine.get("id", "?")
+            if rid not in valid_ids and _has_malformed_source(routine):
+                # An invalid routine with a source that is not even a mapping
+                # (or a `source`/`sources` of the wrong type): its kind cannot
+                # be read, so it may be one of this connector's. Hold the
+                # watermark back.
+                blockers.append(f"{rid} invalid")
+                if not routine.get("enabled", True) \
+                        and rid not in _LOGGED_MALFORMED_DISABLED:
+                    # Nothing else reports a disabled routine: say so once.
+                    _LOGGED_MALFORMED_DISABLED.add(rid)
+                    log(f"routine {rid} (disabled) has a malformed source; "
+                        f"holding the {connector} watermark")
             for source_index, source in enumerate(config.sources(routine)):
-                if source.get("kind") != connector:
+                if not isinstance(source, dict) \
+                        or source.get("kind") != connector:
                     continue
                 cursor_id = _coverage_cursor_id(source_index, source)
                 if not routine.get("enabled", True):
@@ -906,7 +952,8 @@ def _mark_connector_sweeps(routines, valid_ids, active_ids, scan_started_at,
                 if routine.get("id") not in active_ids:
                     continue
                 for source_index, source in enumerate(config.sources(routine)):
-                    if source.get("kind") == connector:
+                    if isinstance(source, dict) \
+                            and source.get("kind") == connector:
                         source_coverage[(routine["id"], source_index)] = (
                             f"connector mark-pulled failed: {exc}"
                         )
@@ -921,6 +968,7 @@ def _mark_connector_sweeps(routines, valid_ids, active_ids, scan_started_at,
             and source_coverage.get((point[0], source_index))
             for routine in routines
             for source_index, source in enumerate(config.sources(routine))
+            if isinstance(source, dict)
         )
     ]
 
@@ -1596,39 +1644,53 @@ def _source_limit(source):
     )
 
 
+def _scope_list(source, key):
+    """The string items of `source[key]` when it is a list or tuple (a missing
+    key is the empty list); None when the value is anything else (a string
+    would read as one scope per character, a number is not iterable), which
+    callers read as "any scope"."""
+    value = source.get(key, [])
+    if not isinstance(value, (list, tuple)):
+        return None
+    return [item for item in value if isinstance(item, str)]
+
+
 def _source_scopes(source):
-    """Conservative static scopes used for overlap and failure isolation."""
+    """Conservative static scopes used for overlap and failure isolation.
+
+    A scope list that is not a list or tuple (a malformed config) is the
+    wildcard, never read item by item."""
     kind = source.get("kind")
     if kind in {"gmail", "drive_docs"}:
         # Query intersection cannot be proven statically.
         return {(kind, "*")}
     if kind == "gchat":
-        values = {
-            (kind, space)
-            for space in source.get("spaces", [])
-            if isinstance(space, str)
-        }
-        return values or {(kind, "*")}
+        spaces = _scope_list(source, "spaces")
+        if spaces is None:
+            return {(kind, "*")}
+        return {(kind, space) for space in spaces} or {(kind, "*")}
     if kind == "slack_mcp":
         if (
             source.get("include_mentions") or source.get("people")
             or source.get("save_reactions")
         ):
             return {(kind, "*")}
-        return {(kind, c) for c in source.get("channels", [])
-                if isinstance(c, str)} or {(kind, "*")}
+        channels = _scope_list(source, "channels")
+        if channels is None:
+            return {(kind, "*")}
+        return {(kind, c) for c in channels} or {(kind, "*")}
     if kind == "slack":
         if source.get("include_mentions"):
             # A workspace-wide mention can originate in any channel.
             return {(kind, "*")}
-        values = {
-            (kind, channel)
-            for key in (
-                "channels", "ada_channels", "direct_channels", "private_channels"
-            )
-            for channel in source.get(key, [])
-            if isinstance(channel, str)
-        }
+        values = set()
+        for key in (
+            "channels", "ada_channels", "direct_channels", "private_channels"
+        ):
+            found = _scope_list(source, key)
+            if found is None:
+                return {(kind, "*")}
+            values.update((kind, channel) for channel in found)
         return values or {(kind, "*")}
     return {(kind, "*")} if kind else {
         (known, "*") for known in config.VALID_SOURCE_KINDS
@@ -1670,14 +1732,16 @@ def _safe_routing_rank(routine):
     return (1 if fallback else 0, priority)
 
 
-def _failure(routine, source=None, known_ids=None, ownership_class="ordinary"):
+def _failure(routine, source=None, known_ids=None, ownership_class="ordinary",
+             scopes=None):
     return {
         "routine_id": str(routine.get("id", "?")),
         "rank": _safe_routing_rank(routine),
         "ownership_class": ownership_class,
-        "scopes": _source_scopes(source) if isinstance(source, dict) else {
-            (kind, "*") for kind in config.VALID_SOURCE_KINDS
-        },
+        "scopes": scopes if scopes is not None else (
+            _source_scopes(source) if isinstance(source, dict) else {
+                (kind, "*") for kind in config.VALID_SOURCE_KINDS
+            }),
         # An expanded ownership scan may fail after the routine's normal,
         # capped scan succeeded. Those normal ids are still proven claims.
         "known_ids": set(known_ids or ()),
@@ -1685,14 +1749,38 @@ def _failure(routine, source=None, known_ids=None, ownership_class="ordinary"):
 
 
 def _routine_failures(routine):
-    """Turn an invalid routine into conservative ownership barriers."""
+    """Turn an invalid routine into conservative ownership barriers.
+
+    A routine that failed validation is never trusted to say what it owns:
+    each declared source keeps its own scopes (a malformed `spaces` or
+    `channels` is the wildcard of its kind, never read item by item), and
+    anything odd about the routine makes it a barrier for every kind. This runs outside any
+    other guard and on the scheduler's own path, so it never raises.
+    """
+    try:
+        return _routine_failures_checked(routine)
+    except Exception:  # noqa: BLE001 - a barrier must always be built
+        return [_failure(routine)]
+
+
+def holds_all_kinds(routine):
+    """True when an invalid routine is a barrier for every source kind (its
+    sources cannot be read), so no routine may capture until it is fixed."""
+    everything = {(kind, "*") for kind in config.VALID_SOURCE_KINDS}
+    covered = set()
+    for failure in _routine_failures(routine):
+        covered |= failure["scopes"]
+    return everything <= covered
+
+
+def _routine_failures_checked(routine):
     source_values = []
     unknown = False
     if "source" in routine:
         source_values.append(routine.get("source"))
     if "sources" in routine:
         values = routine.get("sources")
-        if isinstance(values, list):
+        if isinstance(values, (list, tuple)):
             source_values.extend(values)
         else:
             unknown = True
@@ -1701,14 +1789,20 @@ def _routine_failures(routine):
     for source in source_values:
         if not (
             isinstance(source, dict)
+            and isinstance(source.get("kind"), str)
             and source.get("kind") in config.VALID_SOURCE_KINDS
         ):
             continue
-        failures.append(_failure(routine, source))
+        # The source's own scopes: a well-formed owner of one space must not
+        # block a valid peer on another. A malformed container is already the
+        # wildcard in `_source_scopes`.
+        scopes = _source_scopes(source)
+        failures.append(_failure(routine, source, scopes=scopes))
         if source.get("self_forwarded_chat_followups") is True:
             failures.append(
                 _failure(
                     routine, source, ownership_class="gmail_followup",
+                    scopes=scopes,
                 )
             )
     if (
@@ -1716,8 +1810,9 @@ def _routine_failures(routine):
         or not failures
         or any(not isinstance(source, dict) for source in source_values)
         or any(
-            isinstance(source, dict)
-            and source.get("kind") not in config.VALID_SOURCE_KINDS
+            not (isinstance(source, dict)
+                 and isinstance(source.get("kind"), str)
+                 and source.get("kind") in config.VALID_SOURCE_KINDS)
             for source in source_values
         )
     ):
@@ -1854,24 +1949,32 @@ def _collect_claims(routines, totals, source_kinds=None, routing_context=None,
                 for s in config.sources(routine))
         for routine in routing_context
     )
+    # The context holds routines that failed validation too (their barriers
+    # are in `failures`): a malformed source must not end the run, so only
+    # well-formed lists are read here, and what cannot be read adds nothing.
     context_sources = [
         source
         for routine in routing_context
         for source in config.sources(routine)
-        if source_kinds is None or source.get("kind") in source_kinds
+        if isinstance(source, dict)
+        and (source_kinds is None
+             or (isinstance(source.get("kind"), str)
+                 and source.get("kind") in source_kinds))
     ]
-    claimed_slack_channels = {
-        channel
-        for source in context_sources
-        if source.get("kind") == "slack"
-        for channel in slack_source.configured_channels(source)
-    }
+    claimed_slack_channels = set()
+    for source in context_sources:
+        if source.get("kind") != "slack":
+            continue
+        try:
+            claimed_slack_channels.update(
+                slack_source.configured_channels(source))
+        except Exception:  # noqa: BLE001 - a barrier covers this routine
+            continue
     claimed_gchat_spaces = {
         space
         for source in context_sources
         if source.get("kind") == "gchat"
-        for space in source.get("spaces", [])
-        if isinstance(space, str)
+        for space in (_scope_list(source, "spaces") or [])
     }
     gmail_sources = {
         routine["id"]: [

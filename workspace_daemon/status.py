@@ -7,7 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import claude_bridge, config, sleepclock, state
+from . import claude_bridge, config, invalid_routines, sleepclock, state
 
 
 DEFAULT_LAUNCHD_LABEL = "com.memory-daemon"
@@ -55,7 +55,8 @@ _ROUTINE_ERROR = re.compile(
 
 def _empty_history():
     return {"latest": None, "latest_by_group": {}, "routines": {},
-            "skipping_since": {}, "streaks": {}, "interrupted": {}}
+            "skipping_since": {}, "streaks": {}, "interrupted": {},
+            "tick_epochs": []}
 _LEGACY_TICK_KEY = "<legacy>"
 
 
@@ -170,12 +171,14 @@ def read_tick_history(path, max_bytes=32 * 1024 * 1024):
     # tick (see alerts: a safety net for a routine that never gets to run).
     outage_runs = {}
     last_tick = [None]
+    tick_epochs = []
 
     def note_tick(at):
         """Add the gap since the previous tick to every open streak."""
         epoch = _iso_epoch(at)
         if epoch is None:
             return
+        tick_epochs.append(epoch)
         gap = epoch - last_tick[0] if last_tick[0] is not None else 0
         # An out-of-order stamp must not make the next gap look longer.
         last_tick[0] = max(epoch, last_tick[0] or epoch)
@@ -421,7 +424,25 @@ def read_tick_history(path, max_bytes=32 * 1024 * 1024):
         "skipping_since": skipping_since,
         "streaks": streaks,
         "interrupted": outage_runs,
+        "tick_epochs": tick_epochs,
     }
+
+
+def awake_seconds(since, now, tick_epochs):
+    """Awake time between `since` and `now` (epoch seconds), judged as the
+    alert streaks judge it: the gaps between consecutive ticks (and the last
+    tick and `now`) of at most AWAKE_GAP_CAP_SECONDS count, a longer gap is
+    sleep (or a scheduler that is not ticking) and adds nothing."""
+    import bisect
+    points = sorted(tick_epochs)
+    start = bisect.bisect_right(points, since)
+    total, previous = 0.0, since
+    for epoch in [*(e for e in points[start:] if e < now), now]:
+        gap = epoch - previous
+        if 0 < gap <= AWAKE_GAP_CAP_SECONDS:
+            total += gap
+        previous = max(previous, epoch)
+    return total
 
 
 def routine_rows(
@@ -623,8 +644,36 @@ def routine_rows(
     return rows
 
 
+def invalid_rows(base_dir, skipped, now):
+    """Status rows (the `routine_rows` keys) for the routines the scheduler
+    skipped for an invalid config. Their config is not trusted, not even to
+    be turned into a row, so only the schedule record is read."""
+    try:
+        attempts = state.ScheduleStore(base_dir, dry_run=True).entries
+    except state.StateError:
+        attempts = {}
+    rows = []
+    for rid in sorted(skipped):
+        epoch = (attempts.get(rid) or {}).get("last_attempted_epoch")
+        rows.append({
+            "routine": rid, "role": "-", "sources": "-", "armed": "yes",
+            "status": "invalid", "every": "-",
+            "last_attempt": _age(
+                epoch if isinstance(epoch, (int, float)) else None, now),
+            "next": "-", "last_capture": "-", "skipped_not_worthy": "-",
+            "issues": "not running", "extract_failed": 0,
+            "near_duplicates": 0, "retry_pending": 0,
+        })
+    return rows
+
+
 def render(base_dir, routines, label=DEFAULT_LAUNCHD_LABEL, now=None):
-    """Return ``(text, healthy)`` for the complete local daemon."""
+    """Return ``(text, healthy)`` for the complete local daemon.
+
+    A routine the scheduler skipped for an invalid config (see
+    `invalid_routines`) is a row with the issue `not running`, an
+    `ATTENTION: <id> is not running: <reason>` line, and makes the result
+    unhealthy, so the exit code of `daemon.py status` shows it."""
     now = time.time() if now is None else float(now)
     launchd = probe_launchd(label)
     maintenance = (
@@ -649,17 +698,21 @@ def render(base_dir, routines, label=DEFAULT_LAUNCHD_LABEL, now=None):
         scheduler_running_groups.add("maintenance")
     if calendar and calendar.get("state") == "running":
         scheduler_running_groups.add("calendar")
+    skipped = invalid_routines.skipped(base_dir, routines)
     rows = routine_rows(
         base_dir,
-        routines,
+        [r for r in routines if r.get("id") not in skipped],
         history,
         now=now,
         scheduler_running_groups=scheduler_running_groups,
     )
+    order = {r.get("id"): n for n, r in enumerate(routines)}
+    rows = sorted(rows + invalid_rows(base_dir, skipped, now),
+                  key=lambda row: order.get(row["routine"], 0))
     pause = state.paused(base_dir)
     by_id = {routine.get("id"): routine for routine in routines}
     for row in rows:
-        if row["status"] in ("disabled", "in-tick"):
+        if row["status"] in ("disabled", "in-tick", "invalid"):
             continue
         routine = by_id.get(row["routine"]) or {}
         if pause:
@@ -803,6 +856,8 @@ def render(base_dir, routines, label=DEFAULT_LAUNCHD_LABEL, now=None):
         for streak in memory_add_streaks(base_dir, routines, now)
     ]
     lines.extend(f"ATTENTION: {problem}" for problem in add_problems)
+    invalid_problems = invalid_routines.lines(skipped)
+    lines.extend(f"ATTENTION: {problem}" for problem in invalid_problems)
     lines.extend([
         "",
         "Logs: logs/run.log (rotated, owner-only)",
@@ -838,6 +893,7 @@ def render(base_dir, routines, label=DEFAULT_LAUNCHD_LABEL, now=None):
     return "\n".join(lines), (
         scheduler_healthy and routines_healthy and latest_healthy
         and not bridge_problems and not skip_problems and not add_problems
+        and not invalid_problems
     )
 
 

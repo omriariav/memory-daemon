@@ -1,7 +1,8 @@
 """Operational alerts: budget pressure, budget holds and unhealthy routines.
 
-Every scheduler tick that passes the pause and preflight checks and finds
-every routine valid calls `check` (dry runs do not). It evaluates a fixed set of conditions,
+Every scheduler tick that passes the pause and preflight checks and loads the
+routine files (a global config error stops the tick first) calls `check` (dry
+runs do not). It evaluates a fixed set of conditions,
 and each condition that becomes true is announced once: a line in the run log
 and an event in `state/events.jsonl` with source "daemon" and kind "alert",
 which the notifier (capture-events.py + notify.json) delivers. A condition
@@ -19,6 +20,13 @@ Conditions (`key` in the event's details):
 - `hold:<routine>:<day>`: a routine reached its own budget.daily_usd. Holds
   caused by the global cap are listed on `budget-hit` instead, so a cap hit
   sends one alert, not one per routine.
+- `invalid:<routine>`: the scheduler skipped the routine because its config is
+  invalid (`config.routine_problems`: its own validation, the cross-checks and
+  the 0600 check on the private files it names). The other routines still
+  run. It reads `state/invalid-routines.json`, which the tick rewrites, and
+  clears itself on the first tick that finds the routine valid. The details
+  carry the reason in `last_error` and, for a file-mode error, the `chmod 600`
+  command as the `remedy`.
 - `attention:<routine>`: `status` would show the routine as "attention".
   Tick states that a running tick produces on its own (incomplete, overlap)
   are ignored, and so is "interrupted": a failure whose log line names a
@@ -51,7 +59,7 @@ Conditions (`key` in the event's details):
 Every alert's details may also say why (all optional; see `cause_of`):
 
 - `cause`: connector_auth, connector_down, tool_error, memory_duplicate,
-  meeting_match, budget, run_state or unknown.
+  meeting_match, budget, invalid_config, run_state or unknown.
 - `last_error`: the newest ERROR/FATAL line of the routine in logs/run.log
   since its streak began (only the last LOG_TAIL_BYTES are read), cut to
   LAST_ERROR_CHARS with ids and addresses removed.
@@ -82,7 +90,8 @@ from pathlib import Path
 
 import yaml
 
-from . import claude_bridge, config, events, sleepclock, state, status
+from . import (claude_bridge, config, events, invalid_routines, sleepclock,
+               state, status)
 from .shell import log
 
 ALERT_FILE = "alerts.json"
@@ -117,7 +126,7 @@ LAST_ERROR_CHARS = 160
 MAX_REMEDY_CHARS = 300
 CAUSES = ("connector_auth", "connector_down", "tool_error", "memory_duplicate",
           "memory_parked", "memory_add_streak", "meeting_match", "budget",
-          "run_state", "unknown")
+          "invalid_config", "run_state", "unknown")
 # Generic advice; `{server}` is the connector name taken from the data.
 REMEDIES = {
     "connector_auth": ("Sign in to the {server} connector again (in Claude "
@@ -143,6 +152,8 @@ REMEDIES = {
                "budget.daily_usd), or wait for the day to roll over"),
     "run_state": ("The machine was asleep or offline; the routine retries on "
                   "its next awake run"),
+    "invalid_config": ("Fix the routine's config (`daemon.py validate` names "
+                       "the problem); it runs again on the next tick"),
     "unknown": "Run `daemon.py status` and read logs/run.log for the routine",
 }
 _UNNAMED_SERVER = "affected"
@@ -308,6 +319,7 @@ _CAUSE_TEXT = {
     "connector_down": "connector not answering",
     "tool_error": "connector tool error",
     "budget": "budget cap reached",
+    "invalid_config": "not running: invalid config",
 }
 
 
@@ -561,6 +573,59 @@ def _diagnose(lines, rid, streak, issues, failing, now, failures, facts):
     return issues, details
 
 
+# What an alert may say about a routine's invalid config: no file path and no
+# `(<path>, server <name>)` suffix (those stay on the local Health screen).
+_LOCAL_PAREN = re.compile(r"\s*\([^()]*(?:/|\bserver\b)[^()]*\)")
+# An absolute path runs to the closing `)` or the end of the line, spaces
+# included (a path may contain them).
+_PATH = re.compile(r"(?<![\w.])~?/[^)\r\n]*")
+_FILE_MODE_REMEDY = "chmod 600 the routine's config file; see Health"
+_MCP_FILE_MODE_REMEDY = "chmod 600 the routine's MCP config file; see Health"
+
+
+def _public_reason(text):
+    return clean_error(_PATH.sub("<path>", _LOCAL_PAREN.sub("", text)))
+
+
+def invalid_conditions(base_dir, entries=None):
+    """One `invalid:<routine>` condition per routine the scheduler skipped
+    for an invalid config. `entries` is the tick's own result
+    (`invalid_routines.entries`); without it the record is read. The alert
+    carries no file path: the full reason and the exact `chmod 600 <path>`
+    are on the local Health screen."""
+    found = {}
+    if entries is None:
+        entries = invalid_routines.read(base_dir)
+    for rid, entry in entries.items():
+        why = _public_reason(
+            invalid_routines.reason(rid, entry["problems"]))
+        if entry.get("holds_all"):
+            why += f" ({invalid_routines.HOLDS_ALL_TEXT})"
+        if entry["hint"].startswith("chmod 600"):
+            mcp = any(k in p for p in entry["problems"]
+                      for k in ("mcp_config", "mcp_server_from"))
+            remedy = clean_error(
+                _MCP_FILE_MODE_REMEDY if mcp else _FILE_MODE_REMEDY)
+        else:
+            remedy = remedy_for("invalid_config")
+        details = {"routine": rid, "cause": "invalid_config",
+                   "last_error": why, "remedy": remedy}
+        if entry["since"]:
+            details["since"] = entry["since"]
+        found[f"invalid:{rid}"] = (f"{rid} is not running: {why}", details)
+    return found
+
+
+def _key_routine(key):
+    """The routine an `attention:`, `interrupted:` or `hold:` key names."""
+    kind, _, rest = key.partition(":")
+    if kind in ("attention", "interrupted"):
+        return rest
+    if kind == "hold":
+        return rest.rsplit(":", 1)[0]
+    return None
+
+
 def health_conditions(base_dir, routines, entries, now):
     """Routines `status` flags for attention, and connectors failing too long."""
     found = {}
@@ -660,8 +725,15 @@ def _load(path):
     }
 
 
-def check(base_dir, routines, now=None):
+def check(base_dir, routines, now=None, invalid=None):
     """Alert on newly active conditions; forget cleared ones.
+
+    `invalid` is the tick's own `{routine id: entry}` of the routines it
+    skipped for an invalid config (`invalid_routines.entries`); they are not
+    in `routines`. Their `invalid:` alert comes from it, and their other
+    alerts (`attention:`, `interrupted:`, `hold:`) are kept as they are, not
+    forgotten as if the routine had recovered. Without it the record file is
+    read.
 
     Returns the keys sent this tick (new ones and retried pending ones).
 
@@ -678,7 +750,8 @@ def check(base_dir, routines, now=None):
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return []  # another tick is checking right now
-        return _check_locked(base_dir, routines, now, state_dir / ALERT_FILE)
+        return _check_locked(
+            base_dir, routines, now, state_dir / ALERT_FILE, invalid)
     except Exception as exc:  # noqa: BLE001 - see docstring
         log(f"alerts WARN check failed: {type(exc).__name__}: {exc}")
         return []
@@ -694,11 +767,14 @@ def _read(loader):
         return exc
 
 
-def _check_locked(base_dir, routines, now, path):
+def _check_locked(base_dir, routines, now, path, invalid=None):
     entries = _read(lambda: claude_bridge.recent_usage(base_dir, now=now))
     budget = _read(lambda: claude_bridge.load_budget(base_dir))
     active, quiet = budget_conditions(routines, entries, budget, now)
     active.update(health_conditions(base_dir, routines, entries, now))
+    if invalid is None:
+        invalid = invalid_routines.read(base_dir)
+    active.update(invalid_conditions(base_dir, invalid))
     remedies = load_remedies(base_dir)
     for key, (_message, details) in active.items():
         override_remedy(key, details, remedies)
@@ -722,6 +798,13 @@ def _check_locked(base_dir, routines, now, path):
     remembered.update({
         key: seen.get(key) or {"pending": stamp}
         for key in active if key in seen or key not in quiet
+    })
+    # A skipped routine is not evaluated: its earlier alerts are neither
+    # active nor cleared, so they stay as they were.
+    skipped = set(invalid)
+    remembered.update({
+        key: value for key, value in seen.items()
+        if key not in remembered and _key_routine(key) in skipped
     })
     if due or remembered != seen:
         # Saved on every tick with something to send: if saving fails, nothing

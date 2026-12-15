@@ -2,6 +2,7 @@
 import datetime
 import os
 import re
+import shlex
 import unicodedata
 from pathlib import Path
 from string import Formatter
@@ -765,6 +766,69 @@ def cross_problems(routines):
                 "must equal the fibery_tasks_outbound routine's checkpoint"
             )
     return found
+
+
+def routine_problems(routines):
+    """Validate each enabled routine on its own: `{routine id: [problem, ...]}`
+    for those that fail (empty: all valid).
+
+    This is the per-routine half of config validation. A routine in the result
+    must not run, and it must not stop the others: the scheduler skips it for
+    that tick and records why (`invalid_routines`). Disabled routines are not
+    checked (they do not run). A validator that crashes on a routine counts as
+    a problem of that routine (fail closed), never of the tick.
+
+    The global half cannot be isolated and still raises from `discover`
+    (a file that is not YAML or not a mapping, a duplicate id, an unsecurable
+    routines folder) or from `cross_problems`; the caller fails the whole
+    tick on those. Every routine must have a string `id` (checked by the
+    caller), or there is nothing to attribute a problem to.
+    """
+    cross = cross_problems(routines)
+    found = {}
+    for routine in routines:
+        if not routine.get("enabled", True):
+            continue
+        rid = routine["id"]
+        try:
+            problems = validate(routine) + cross.get(rid, [])
+        except Exception as exc:  # noqa: BLE001 - one routine, not the tick
+            problems = [f"{rid}: validation crashed: "
+                        f"{type(exc).__name__}: {exc}"]
+        if problems:
+            found[rid] = problems
+    return found
+
+
+_PERMISSION_FILE = re.compile(
+    r"(?:\bsources\[(?P<index>\d+)\]|\bsource)\."
+    r"(?P<key>mcp_server_from|mcp_config)\b")
+
+
+def fix_hint(routine, problems):
+    """A short fix for a problem we know how to fix, else ''.
+
+    A private-file mode error (`... chmod 600 it`) says to chmod the file; for
+    the MI source's `mcp_config` and `mcp_server_from` the file is named. The
+    text is for the owner's own screen only.
+    """
+    for problem in problems:
+        if "chmod 600" not in problem:
+            continue
+        match = _PERMISSION_FILE.search(problem)
+        blocks = sources(routine)
+        if match:
+            index = int(match.group("index") or 0)
+            block = blocks[index] if index < len(blocks) else None
+            value = block.get(match.group("key")) \
+                if isinstance(block, dict) else None
+            path = value.get("file") if isinstance(value, dict) else value
+            if isinstance(path, str) and path.strip() and "\0" not in path \
+                    and not any(c in path for c in "\r\n"):
+                return "chmod 600 " + shlex.quote(
+                    os.path.expanduser(path.strip()))
+        return "chmod 600 the file the error names"
+    return ""
 
 
 def validate(routine):

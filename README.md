@@ -1024,6 +1024,19 @@ days and half-open `start`–`end` window, the base cadence applies. Entering a
 work window can make a routine immediately due; leaving it restores the base
 interval. A failed dependency is retried on that routine's current cadence, not
 on every coordinator wake-up. A dry-run tick never updates schedule state.
+Each tick validates every enabled routine on its own. A routine whose config
+is invalid (for example the 0600 check on the Claude config file it names) is
+skipped for that tick, logged, recorded in `state/invalid-routines.json` and
+shown by `daemon.py status` (`ATTENTION: <routine> is not running: <reason>`,
+exit 1), the TUI, the inbox Health view and an `invalid:<routine>` alert; the
+other routines still run, and the skipped one runs again on the first tick
+that finds it valid. The runner keeps it as an ownership barrier, so a
+fallback sweep cannot take its items. The tick exits 0 for a skip alone. A
+*global* config error still fails the whole tick (`global config error, no
+routine can run: ...`): a file that is not YAML or not a mapping, a duplicate
+id, a routine without a text `id`, an unsecurable routines folder. A
+targeted `daemon.py run --routine X` is refused only for X's own problems;
+a bare `run` is still refused for any invalid routine.
 Routines without `schedule.every` retain the legacy hourly cadence; the template
 sets `4h` explicitly for new routines.
 
@@ -2860,8 +2873,8 @@ file or a failed usage-log write makes it report unhealthy.
 
 ### Alerts
 
-Every scheduler tick that passes the pause and preflight checks and finds
-every routine valid (except a dry run) checks a few conditions and announces
+Every scheduler tick that passes the pause and preflight checks and loads
+the routine files (except a dry run) checks a few conditions and announces
 each one once when it starts: an `alert <key>: ...` line in the run log and an
 event in `state/events.jsonl` with source `daemon` and kind `alert` (see
 "Capture events"). A condition stays quiet while it holds and can alert again
@@ -2874,6 +2887,7 @@ only after it clears.
 | `budget-invalid` | `state/budget.yaml` is malformed and routines are held because of it |
 | `usage-unreadable` | `state/claude-usage.jsonl` cannot be read; lists routines held because spend is unknown, and alerts even when none are, since spend and connector health are then unknown |
 | `hold:<routine>:<day>` | a routine reached its own `budget.daily_usd` |
+| `invalid:<routine>` | the scheduler skipped the routine because its config is invalid (see `daemon.py tick`); the other routines still run. The alert names the reason without any file path (the exact `chmod 600 <path>` fix is on the local Health screen) and clears on the first tick that finds the routine valid. While a routine is skipped its other alerts are kept, not read as recovered |
 | `attention:<routine>` | `status` shows the routine as attention, ignoring `meeting match` (a recording still being matched to a calendar meeting: a review task; `status` counts only the last 24 hours), a `memory sink` issue whose every memory error of the last 24 hours is a near-duplicate (one real error beside them still alerts), `incomplete` and `overlap` (a tick running in another group) and `interrupted` (every failure line of the tick names a measured sleep or a dead network such as an unresolvable host; timeouts, refused connections, rate-limit, quota and auth failures stay errors, and one real error makes the tick an error). Last-run errors alert only on a streak: the last 3 ticks in a row failed (interrupted ticks neither count nor break the streak, a clean tick resets it), or the routine has had no clean tick for 2 hours of awake time since the streak's first error. Awake time adds up the gaps between consecutive daemon ticks of any group; a gap over 30 minutes is sleep and adds nothing. Other issue kinds alert at once |
 | `interrupted:<routine>` | safety net for outages: at least 3 ticks in a row were interrupted (no clean or error tick between) and 2 hours of awake time passed since the first. A routine that is merely off schedule does not trigger it. It has its own key, so a change from outages to errors alerts again |
 | `memory-adds:<store>-<hash>` | the newest 5 or more `memory add`s of the routines writing to one store (grouped by real path) all failed or were parked, with no successful add between them, and the newest failure is under a day old. Rows that never reached an add (not worthy, skipped, a benign near-duplicate) neither extend nor end the streak. `status` prints the same `ATTENTION: memory sink: N consecutive add failures since <time>` line and exits non-zero. The key carries the store folder's name plus 6 hex digits of a hash of its real path (two stores with one folder name stay two alerts); the path itself is never shown |
@@ -2883,7 +2897,7 @@ Every alert's `details` may also say why. All of these fields are optional:
 
 | field | meaning |
 |---|---|
-| `cause` | `connector_auth` (sign-in expired, or an auth error), `connector_down`, `tool_error`, `memory_duplicate`, `memory_parked` (a capture was parked after repeated or deterministic memory refusals, `status` shows `N memory parked`; see `memory.max_error_attempts`), `memory_add_streak` (see `memory-adds:<store>-<hash>`), `meeting_match`, `budget`, `run_state` (sleep or offline) or `unknown` |
+| `cause` | `connector_auth` (sign-in expired, or an auth error), `connector_down`, `tool_error`, `memory_duplicate`, `memory_parked` (a capture was parked after repeated or deterministic memory refusals, `status` shows `N memory parked`; see `memory.max_error_attempts`), `memory_add_streak` (see `memory-adds:<store>-<hash>`), `meeting_match`, `budget`, `invalid_config` (see `invalid:<routine>`), `run_state` (sleep or offline) or `unknown` |
 | `last_error` | the newest ERROR/FATAL `logs/run.log` line of the routine since its streak began, at most 160 characters, with digit runs, long id-like tokens, addresses and URLs replaced (only the last 256 KB of the log are read). A connector alert carries the newest failed call's outcome instead |
 | `since` | when the streak began (UTC); for a connector, its first failure since the last success |
 | `remedy` | one short generic sentence, such as `Sign in to the <server> connector again (in Claude Code: /mcp), then the routine retries on its next run` |

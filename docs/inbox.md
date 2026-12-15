@@ -2417,8 +2417,8 @@ entry and drops it the next time it writes the state file.
 The strip under the tab bar and the Health view read the same snapshot:
 the state of the daemon, read-only, from the code behind `daemon.py status`
 (the tick log `logs/run.log`, the routine files, `state/schedule.json`, the
-usage log `state/claude-usage.jsonl`, `state/budget.yaml` and
-`state/alerts.json`). It is read in a worker thread every 30 s and on `r`, and
+usage log `state/claude-usage.jsonl`, `state/budget.yaml`,
+`state/alerts.json` and `state/invalid-routines.json`). It is read in a worker thread every 30 s and on `r`, and
 cached by the mtimes of the log, the alert file and the usage log (and the
 schedule and routine files), with a full re-read at most every 5 minutes so the
 scheduler state still moves; the UI thread does no file I/O for it. Nothing is
@@ -2431,9 +2431,33 @@ the cause of its alert when it names one) and `◌` busy (grey: running now, or
 the previous run still going), then the day's spend as `$spent/$cap`, then the
 heartbeats. A cell that does not fit is cut with `…`.
 
+Two things a routine's last tick result cannot show are read from elsewhere
+(a routine that stops being run leaves that result as it was):
+
+- **Skipped routines.** The scheduler validates every enabled routine on its
+  own each tick. One that fails (for example the 0600 check on the Claude
+  config file it names) is skipped for that tick and the others still run; its
+  reason is recorded in `state/invalid-routines.json`. Health shows it as
+  `failing`, noted `not running: <reason>`, whatever its last tick said. A
+  config file that cannot be read at all (not YAML, not a mapping, a duplicate
+  id) is not per routine: it still fails the whole tick, and the log says
+  `global config error`.
+- **Stale routines.** A routine whose last good run is older than 3 times its
+  interval (`schedule.every`) shows `⚠ attention`, noted `stale: last ok 16h
+  ago`, even when that run was ok. The age is awake time (gaps between ticks
+  of at most 30 minutes, as the alert streaks count it), so sleep is not
+  staleness; a scheduler that stopped ticking is shown by the title's last
+  tick instead. A routine that never ran, or whose last result was not a good
+  run, is not judged by age.
+- **Global config error.** When the last tick could not load the routines at
+  all, NEEDS YOU shows `global config error, no routine can run: <why>` until
+  a tick loads them again.
+
 The Health view shows: `NEEDS YOU` (each active alert that is not only a benign
 run state: its routine, the `cause`, how long ago it began, the `last_error` and
-the `remedy` when the alert carries them, otherwise the alert's title), the
+the `remedy` when the alert carries them, otherwise the alert's title; and one
+row per skipped routine, `<routine> is not running: <reason>`, with the
+`chmod 600 <path>` fix when the reason is a file-mode error), the
 routine table (state, schedule, last run, last capture, note), `CONNECTORS`
 (from the usage log: failing since a call failed, else ok), the spend and the
 heartbeats. Its title shows whether the scheduler is armed, the last tick and

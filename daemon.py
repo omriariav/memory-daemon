@@ -36,7 +36,7 @@ from time import time as current_epoch
 
 import yaml
 
-from workspace_daemon import alerts, claude_bridge, config, gmail_mcp, identity, llm, memory_sink, mila_source, preflight, retry_parked, runner, slack_watch, state, status, tui, watch_joins
+from workspace_daemon import alerts, claude_bridge, config, gmail_mcp, identity, invalid_routines, llm, memory_sink, mila_source, preflight, retry_parked, runner, slack_watch, state, status, tui, watch_joins
 from workspace_daemon.actions import VALID_ACTIONS
 from workspace_daemon.shell import MissingBinary, log, set_log_file
 
@@ -519,7 +519,7 @@ def _merge_totals(totals, additions):
             totals[key] = totals.get(key, 0) + value
 
 
-def _count_only(routines, active_ids, ignore_pause=False):
+def _count_only(routines, active_ids, ignore_pause=False, invalid=()):
     """List-only pass over capture routines: no lock, ledger, cursor or store write."""
     capture = {
         r["id"] for r in routines
@@ -528,6 +528,7 @@ def _count_only(routines, active_ids, ignore_pause=False):
     totals = runner.run(
         BASE_DIR, routines, dry_run=True, active_ids=capture, count_only=True,
         ignore_pause=ignore_pause,
+        **({"invalid": set(invalid)} if invalid else {}),
     )
     return 1 if totals["errors"] else 0
 
@@ -675,9 +676,22 @@ def cmd_run(args):
             if routine["id"] == args.routine else routine
             for routine in routines
         ]
-    cross = config.cross_problems(routines)
-    problems = [p for r in routines
-                for p in config.validate(r) + cross.get(r["id"], [])]
+    other_invalid = set()
+    if args.routine:
+        # A targeted run (the Mila job) answers for its own routine only: its
+        # problems, and the cross-checks that name it, refuse it. Another
+        # routine's invalid config must not stop it; the runner still gets
+        # those as ownership barriers, as in a tick.
+        found = config.routine_problems(routines)
+        problems = found.get(args.routine, [])
+        other_invalid = set(found) - {args.routine}
+        for rid in sorted(other_invalid):
+            for p in found[rid]:
+                log(f"invalid routine (not part of this run): {p}")
+    else:
+        cross = config.cross_problems(routines)
+        problems = [p for r in routines
+                    for p in config.validate(r) + cross.get(r["id"], [])]
     if problems:
         for p in problems:
             log(f"invalid routine: {p}")
@@ -701,7 +715,8 @@ def cmd_run(args):
     )
     if count_only:
         return _count_only(
-            routines, active_ids, getattr(args, "ignore_pause", False)
+            routines, active_ids, getattr(args, "ignore_pause", False),
+            other_invalid,
         )
     if getattr(args, "if_pending", False) and not args.dry_run:
         if not _has_pending_work(routines, active_ids):
@@ -723,6 +738,7 @@ def cmd_run(args):
                 lock_name=lock_name,
                 ignore_pause=getattr(args, "ignore_pause", False),
                 wait_lock=getattr(args, "wait_lock", 0) or 0,
+                **({"invalid": other_invalid} if other_invalid else {}),
             )
         except state.AlreadyRunning as exc:
             # Manual and scheduled census runs share slack-census.lock; other
@@ -764,8 +780,75 @@ def cmd_run(args):
     return 1 if totals["errors"] else 0
 
 
+def _tick_routines(tick_name, dry_run):
+    """Load and validate the routines for a tick: `(routines, invalid, entries)`.
+
+    Errors are of two kinds. A GLOBAL error cannot be pinned on one routine:
+    a file that is not YAML or not a mapping, a duplicate id, an unsecurable
+    routines folder, a routine with no usable `id`, a cross-check that
+    crashes. It raises `config.RoutineError` ("global config error ...") and
+    the tick fails, as it always did: nothing can be trusted to run. It is
+    recorded (`invalid_routines.set_global`) so the inbox can say so.
+
+    A PER-ROUTINE error (`config.routine_problems`: the routine's own
+    validation and its cross-checks, including the 0600 check on the files it
+    names) only takes that routine out. `invalid` is the set of ids of the
+    enabled routines that failed, and `entries` their record (problems, fix
+    hint, since). Each is logged, recorded for the inbox and kept out of the
+    due list; the runner still gets it as an ownership barrier, so a fallback
+    cannot take its items. The others run as usual. A dry run records
+    nothing.
+    """
+    try:
+        if not dry_run:
+            config.secure_routine_files(BASE_DIR)
+        routines = config.discover(BASE_DIR)
+        unnamed = [r for r in routines
+                   if not isinstance(r.get("id"), str) or not r["id"]]
+        if unnamed:
+            raise config.RoutineError(
+                f"{Path(unnamed[0].get('_source_file', '?')).name}: id must "
+                "be a non-empty string")
+        found = config.routine_problems(routines)
+    except Exception as exc:  # noqa: BLE001 - every kind of load failure
+        why = (str(exc) if isinstance(exc, config.RoutineError)
+               else f"{type(exc).__name__}: {exc}")
+        message = f"global config error, no routine can run: {why}"
+        if not dry_run:
+            try:
+                invalid_routines.set_global(BASE_DIR, message)
+            except (OSError, state.StateError) as write_exc:
+                log(f"{tick_name}: could not record the config error: "
+                    f"{write_exc}")
+        raise config.RoutineError(message) from exc
+    mode = " (dry-run)" if dry_run else ""
+    by_id = {r["id"]: r for r in routines}
+    for rid in sorted(found):
+        for problem in found[rid]:
+            log(f"invalid routine: {problem}")
+    if found:
+        log(f"{tick_name}: skipping invalid routine(s) "
+            f"{', '.join(sorted(found))}; the others run{mode}")
+    entries = invalid_routines.entries(
+        BASE_DIR, found,
+        hints={rid: config.fix_hint(by_id[rid], problems)
+               for rid, problems in found.items()},
+        holds_all={rid for rid in found
+                   if runner.holds_all_kinds(by_id[rid])})
+    if not dry_run:
+        try:
+            invalid_routines.record(BASE_DIR, found, new_entries=entries)
+        except (OSError, state.StateError) as exc:
+            log(f"{tick_name}: could not record the invalid routine(s): "
+                f"{exc}")
+    return routines, set(found), entries
+
+
 def cmd_tick(args):
-    """Run enabled routines whose individual cadence has elapsed."""
+    """Run enabled routines whose individual cadence has elapsed.
+
+    A routine with an invalid config is skipped (see `_tick_routines`); the
+    tick fails only on a global config error."""
     set_log_file(LOG_FILE)
     tick_id = uuid.uuid4().hex[:12]
     group = getattr(args, "group", "all")
@@ -782,26 +865,22 @@ def cmd_tick(args):
         if reason:
             log(f"{tick_name} skipped: {reason}")
             return 0
-        config.secure_routine_files(BASE_DIR)
-    routines = config.discover(BASE_DIR)
-    cross = config.cross_problems(routines)
-    problems = [p for r in routines
-                for p in config.validate(r) + cross.get(r["id"], [])]
-    if problems:
-        for p in problems:
-            log(f"invalid routine: {p}")
-        return 1
+    routines, invalid, entries = _tick_routines(tick_name, args.dry_run)
 
     if not args.dry_run:
         # Before the due check: a cap hit leaves routines held, and the tick
-        # that would notice must not depend on anything being due.
-        alerts.check(BASE_DIR, routines)
+        # that would notice must not depend on anything being due. An invalid
+        # routine is left out: its config is not trusted, even to be read.
+        alerts.check(
+            BASE_DIR, [r for r in routines if r["id"] not in invalid],
+            invalid=entries)
 
     schedule = state.ScheduleStore(BASE_DIR, dry_run=args.dry_run)
     selected = [
         r for r in routines
         if (
             r.get("enabled", True)
+            and r["id"] not in invalid
             and _in_tick_group(r, group)
         )
     ]
@@ -836,6 +915,7 @@ def cmd_tick(args):
                 refresh_labels=args.refresh_labels, active_ids=group_ids,
                 lock_name=lock_name,
                 ignore_pause=getattr(args, "ignore_pause", False),
+                invalid=invalid,
             )
         except state.AlreadyRunning as exc:
             skipped_ids = ", ".join(sorted(group_ids))

@@ -875,9 +875,15 @@ class InboxApp(PaneMixin, App):
         benign = {i.meta.get("key") for i in self.all_rows
                   if i.source == "alert" and i.meta.get("benign")}
         by_key = {v["key"]: v for v in infos.values() if v.get("key")}
-        return [{"key": a["key"], "routine": a["routine"],
+        # A skipped (invalid) routine is read from the daemon's own record,
+        # not from its alert, which only exists once a tick has sent it: one
+        # row per routine, however many alerts name it.
+        rows = [{"key": a["key"], "routine": a["routine"],
                  "since": a["since"], "info": by_key.get(a["key"], {})}
-                for a in snap.get("alerts") or [] if a["key"] not in benign]
+                for a in snap.get("alerts") or []
+                if a["key"] not in benign
+                and not a["key"].startswith(healthmod.INVALID_PREFIX)]
+        return rows + healthmod.invalid_needs(snap)
 
     def health_badge(self):
         """The number on the Health tab: the alerts that need you, plus the

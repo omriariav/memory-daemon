@@ -9,6 +9,8 @@ the tab bar) and the Health view both draw:
                    "paused": text | None},
      "routines": [{"id", "group", "state", "status", "every", "last_run",
                    "last_capture", "note", "good_at"}],
+     "invalid": [{"routine", "reason", "hint", "since"}],
+     "global_error": text (the last tick could not load the routines) | "",
      "groups": [{"name", "state", "good_at", "note", "count"}],
      "alerts": [{"key", "routine", "since"}],
      "connectors": [{"name", "state", "at"}],
@@ -20,6 +22,19 @@ routine's state comes from its last tick result and the issues
 `status.routine_rows` finds; a routine group is the worst of its routines
 (`slack-direct` and `slack-mcp` are the group `slack`: the text before the
 first `-`, `_` or `.` of the id).
+
+Two checks do not depend on the last tick's result, because a routine that
+stops being run leaves that result unchanged (yesterday's 16 hours of `ok`):
+
+- A routine the scheduler skipped for an invalid config (the daemon's
+  `state/invalid-routines.json`) is `fail`, with the reason as its note, and
+  is listed under `invalid` for NEEDS YOU.
+- A routine whose last good run is older than `STALE_INTERVALS` times its
+  interval (`schedule.every`, the slowest cadence) is `warn`, noted `stale`,
+  even when that run was `ok`. The age is awake time (the gaps between ticks,
+  as the alert streaks count it), so a night of sleep is not staleness.
+- When the last tick could not load the routines at all (a global config
+  error), NEEDS YOU says so: no routine can run.
 
 Everything is read, nothing is written. The read is meant to run in a worker
 thread: it is cached by the mtimes of `logs/run.log`, `state/alerts.json`,
@@ -35,6 +50,8 @@ from datetime import datetime
 OK, WARN, FAIL, BUSY, OFF = "ok", "warn", "fail", "busy", "off"
 GLYPHS = {OK: "✓", WARN: "⚠", FAIL: "✗", BUSY: "◌", OFF: "·"}
 _RANK = {FAIL: 4, WARN: 3, BUSY: 2, OK: 1, OFF: 0}
+# A last good run older than this many intervals is stale (see the docstring).
+STALE_INTERVALS = 3
 REFRESH_S = 30.0
 MAX_AGE_S = 300.0
 MAX_HEARTBEATS = 10
@@ -176,18 +193,41 @@ def classify_routine(row, tick, alert_keys):
 
 def _routine_of_key(key):
     kind, _, rest = key.partition(":")
-    if kind in ("attention", "interrupted"):
+    if kind in ("attention", "interrupted", "invalid"):
         return rest
     if kind == "hold":
         return rest.rsplit(":", 1)[0]
     return ""
 
 
-def build_routines(rows, tick_results, alerts, tick_epoch=None):
+def stale_note(good_at, interval, now, awake=None):
+    """`stale: last ok 16h ago` when the last good run (epoch) is older than
+    STALE_INTERVALS intervals (seconds), else ''. Nothing is known without
+    all three. With `awake` (a function from the run's epoch to the awake
+    seconds since, `status.awake_seconds`) the age is judged in awake time, so
+    a night of sleep is not staleness; the note still says the wall time."""
+    if not good_at or not interval or interval <= 0 or now is None:
+        return ""
+    age = now - good_at
+    judged = awake(good_at) if awake is not None else age
+    if judged <= STALE_INTERVALS * interval:
+        return ""
+    return f"stale: last ok {short_age(age)} ago"
+
+
+def build_routines(rows, tick_results, alerts, tick_epoch=None, invalid=None,
+                   intervals=None, now=None, awake=None):
     """The `routines` and `groups` lists from status rows (see
     `status.routine_rows`), the per-routine tick results
     (`read_tick_history()["routines"]`), the active alerts and a function
-    from an ISO time to epoch seconds."""
+    from an ISO time to epoch seconds.
+
+    `invalid` is `{routine id: reason}` for the routines the scheduler skipped
+    (they are `fail`, whatever their last tick said), and `intervals` is
+    `{routine id: seconds}` with `now` (and `awake`, see `stale_note`) for
+    the stale check."""
+    invalid = invalid or {}
+    intervals = intervals or {}
     by_routine = {}
     for a in alerts:
         by_routine.setdefault(a.get("routine") or "", []).append(a["key"])
@@ -199,6 +239,12 @@ def build_routines(rows, tick_results, alerts, tick_epoch=None):
         good = None
         if tick.get("state") == "ok" and tick_epoch is not None:
             good = tick_epoch(tick.get("at"))
+        if rid in invalid and state != OFF:
+            state, note = FAIL, f"not running: {invalid[rid]}"
+        elif state == OK:
+            note = stale_note(good, intervals.get(rid), now, awake)
+            if note:
+                state = WARN
         out.append({
             "id": rid, "group": routine_group(rid), "state": state,
             "status": row.get("status") or "", "every": row.get("every") or "-",
@@ -230,6 +276,39 @@ def group_routines(routines):
         if r["state"] == OK and r["good_at"]:
             g["good_at"] = max(g["good_at"] or 0.0, r["good_at"])
     return sorted(groups.values(), key=lambda g: g["name"])
+
+
+INVALID_PREFIX = "invalid:"
+GLOBAL_KEY = "config:global"
+
+
+def title_only(key):
+    """A NEEDS YOU key whose title is the whole sentence (it names the
+    routine itself), so no routine column is drawn."""
+    return key.startswith(INVALID_PREFIX) or key == GLOBAL_KEY
+
+
+def invalid_needs(snap):
+    """The NEEDS YOU entries (`{key, routine, since, info}`) of the routines
+    the scheduler skipped: `<routine> is not running: <reason>`, with the
+    daemon's fix hint (`chmod 600 <path>` for a file-mode error) as `remedy`."""
+    out = []
+    if (snap or {}).get("global_error"):
+        out.append({"key": GLOBAL_KEY, "routine": "", "since": None,
+                    "info": {"title": snap["global_error"],
+                             "remedy": "fix the routine file the error "
+                                       "names; the next tick loads again"}})
+    for item in (snap or {}).get("invalid") or []:
+        rid = item["routine"]
+        info = {"title": f"{rid} is not running: {item['reason']}",
+                "cause": "invalid_config"}
+        if item.get("hint"):
+            info["remedy"] = item["hint"]
+        if item.get("since"):
+            info["since"] = float(item["since"])
+        out.append({"key": INVALID_PREFIX + rid, "routine": rid,
+                    "since": item.get("since"), "info": info})
+    return out
 
 
 def needs_you(alerts, benign_keys=()):
@@ -265,6 +344,7 @@ class HealthReader:
         return tuple(_mtime(os.path.join(b, *p)) for p in (
             ("logs", "run.log"), ("state", "alerts.json"),
             ("state", "claude-usage.jsonl"), ("state", "schedule.json"),
+            ("state", "invalid-routines.json"),
             ("state", "PAUSED"), ("state", "budget.yaml"), ("routines",)))
 
     def read(self, now=None):
@@ -280,7 +360,7 @@ class HealthReader:
         return snap
 
     def _collect(self, now):
-        core = {"error": None,
+        core = {"error": None, "invalid": [], "global_error": "",
                 "scheduler": {"armed": None, "last_tick": None,
                               "paused": None},
                 "routines": [], "groups": [], "alerts": [],
@@ -325,22 +405,39 @@ class HealthReader:
                     else status.probe_launchd(label)
                 if probe.get("loaded") and probe.get("state") == "running":
                     running.add(group)
+        from .. import invalid_routines
+        by_id = {r["id"]: r for r in routines}
+        skipped = invalid_routines.skipped(base, routines)
+        # A skipped routine's config is not trusted, not even to be turned
+        # into a row (a bad schedule would end the whole read): it gets a
+        # plain row from the schedule record instead.
+        trusted = [r for r in routines if r["id"] not in skipped]
         schedule = state.schedule_file(base)
         if schedule.exists():
             rows = status.routine_rows(
-                base, routines, history, now=now,
+                base, trusted, history, now=now,
                 scheduler_running_groups=running)
+            attempts = state.ScheduleStore(base, dry_run=True).entries
         else:  # no schedule yet: do not create anything just to look
             rows = [{"routine": r["id"],
                      "status": "waiting" if r.get("enabled", True)
                      else "disabled", "every": config.schedule_label(r),
                      "last_attempt": "never", "last_capture": "never",
-                     "issues": "-"} for r in routines]
-        by_id = {r["id"]: r for r in routines}
+                     "issues": "-"} for r in trusted]
+            attempts = {}
+        for rid in skipped:
+            epoch = (attempts.get(rid) or {}).get("last_attempted_epoch")
+            rows.append({
+                "routine": rid, "status": "invalid", "every": "-",
+                "last_attempt": status._age(epoch, now)
+                if isinstance(epoch, (int, float)) else "never",
+                "last_capture": "-", "issues": "-"})
+        order = {r["id"]: n for n, r in enumerate(routines)}
+        rows.sort(key=lambda row: order.get(row["routine"], 0))
         pause = core["scheduler"]["paused"]
         from .. import claude_bridge
         for row in rows:
-            if row["status"] in ("disabled", "in-tick"):
+            if row["status"] in ("disabled", "in-tick", "invalid"):
                 continue
             routine = by_id.get(row["routine"]) or {}
             if pause:
@@ -355,15 +452,34 @@ class HealthReader:
                     held = False
                 if held:
                     row["status"] = "budget held"
+        core["global_error"] = invalid_routines.read_global(base)
+        core["invalid"] = [
+            {"routine": rid, "hint": e["hint"],
+             "reason": invalid_routines.full_reason(rid, e),
+             "since": status._iso_epoch(e["since"]) if e["since"] else None}
+            for rid, e in sorted(skipped.items())]
+        intervals = {}
+        for routine in trusted:
+            try:
+                intervals[routine["id"]] = config.schedule_seconds(routine)
+            except Exception:  # noqa: BLE001 - no interval, no stale check
+                pass
+        core["_extra"] = {
+            "invalid": {i["routine"]: i["reason"] for i in core["invalid"]},
+            "intervals": intervals, "now": now,
+            "awake": lambda since: status.awake_seconds(
+                since, now, history.get("tick_epochs") or [])}
         core["routines"], core["groups"] = build_routines(
-            rows, history.get("routines") or {}, [], status._iso_epoch)
+            rows, history.get("routines") or {}, [], status._iso_epoch,
+            **core["_extra"])
         core["_rows"] = rows
         core["_ticks"] = history.get("routines") or {}
 
     def _apply_alerts(self, core):
         from .. import status
         core["routines"], core["groups"] = build_routines(
-            core["_rows"], core["_ticks"], core["alerts"], status._iso_epoch)
+            core["_rows"], core["_ticks"], core["alerts"], status._iso_epoch,
+            **core.get("_extra", {}))
 
     def _alerts(self, core, now):
         from .alertstate import Recovery
