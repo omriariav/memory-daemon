@@ -1256,11 +1256,17 @@ def render_health(snap, needs, pal, now, width, visual=False):
         since = info.get("since") if isinstance(info.get("since"), float) else entry["since"]
         when = f" (since {_age_since(now, since)} ago)" if since else ""
         out.append("✗ ", Style(color=pal["urgent"], bold=True))
-        out.append(f"{fit(vis(name, visual), 22):<22}", Style(bold=True))
-        out.append(vis(text, visual) + when + "\n")
+        if entry["key"].startswith(healthmod.INVALID_PREFIX):
+            # The sentence names the routine: `<routine> is not running: ...`.
+            text = info.get("title") or text
+            out.append(vis(text, visual) + when + "\n")
+        else:
+            out.append(f"{fit(vis(name, visual), 22):<22}", Style(bold=True))
+            out.append(vis(text, visual) + when + "\n")
+        indent = 4 if entry["key"].startswith(healthmod.INVALID_PREFIX) else 24
         for label, field in (("last error", "last_error"), ("→", "remedy")):
             if info.get(field):
-                lead = " " * 24 + (f"{label}: " if label != "→" else "→ ")
+                lead = " " * indent + (f"{label}: " if label != "→" else "→ ")
                 out.append(lead, muted)
                 out.append(fit(vis(info[field], visual), max(20, width - len(lead) - 4)) + "\n")
     out.append("\n")

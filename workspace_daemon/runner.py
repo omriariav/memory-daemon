@@ -225,7 +225,8 @@ def _needs_label_catalog(routines):
 
 
 def run(base_dir, routines, dry_run=False, refresh_labels=False, active_ids=None,
-        lock_name="run", count_only=False, ignore_pause=False, wait_lock=0):
+        lock_name="run", count_only=False, ignore_pause=False, wait_lock=0,
+        invalid=None):
     """Process every enabled routine. Returns a summary dict.
 
     In dry-run no source or data state is mutated: no yoetz call, Gmail write,
@@ -238,6 +239,12 @@ def run(base_dir, routines, dry_run=False, refresh_labels=False, active_ids=None
 
     Backstop for the state/PAUSED kill switch: the CLI checks it first, but a
     direct caller is refused here unless it passes ignore_pause.
+
+    `invalid` is a set of routine ids the caller found invalid and already
+    reported (the scheduler's per-routine validation). They never run, are not
+    counted as errors of this run, and still act as ownership barriers like
+    any routine that fails validation here (see `_routine_failures`), so a
+    fallback cannot pick up the items they own.
     """
     reason = None if ignore_pause else state.paused(base_dir)
     if reason:
@@ -256,6 +263,7 @@ def run(base_dir, routines, dry_run=False, refresh_labels=False, active_ids=None
         return _run_locked(
             base_dir, routines, dry_run, lock, refresh_labels,
             active_ids=active_ids, count_only=count_only,
+            invalid=set(invalid or ()),
         )
 
 
@@ -289,11 +297,14 @@ def _log_hold_once(base_dir, rid, message, dry_run):
 
 
 def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
-                active_ids=None, count_only=False):
+                active_ids=None, count_only=False, invalid=frozenset()):
     scan_started_at = utc_now_iso()
     active_ids = set(active_ids) if active_ids is not None else {
         r["id"] for r in routines if r.get("enabled", True)
     }
+    # Reported by the caller: never run, never read for their config (a bad
+    # routine may be what is wrong), only kept as ownership barriers below.
+    active_ids -= invalid
     # A routine over its cap becomes an inactive owner for this run: its
     # sources are still listed so fallbacks cannot take its items, but it
     # processes nothing and its catch-up cursor does not move.
@@ -358,6 +369,11 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
             )
             note = f" ({parked} item(s) with triage still parked)" if parked else ""
             log(f"routine={routine['id']} disabled, skipping{note}")
+            continue
+        if routine["id"] in invalid:
+            log(f"routine={routine['id']} skipped: invalid config "
+                "(reported by the scheduler)")
+            routing_failures.extend(_routine_failures(routine))
             continue
         try:
             problems = config.validate(routine) + cross.get(routine["id"], [])

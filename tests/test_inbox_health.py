@@ -104,6 +104,106 @@ class RoutineStateTest(unittest.TestCase):
                          ("5m", "8m", "14m"))
 
 
+class InvalidAndStaleTest(unittest.TestCase):
+    """A routine the scheduler skipped, and one that stopped running while
+    its last result still says ok."""
+
+    def build(self, rows, ticks, **kw):
+        return health.build_routines(rows, ticks, [], epoch_of, **kw)
+
+    def by_id(self, routines):
+        return {r["id"]: r for r in routines}
+
+    def test_a_skipped_routine_fails_with_its_reason_whatever_its_last_tick(self):
+        rows = [row("mi-check"), row("slack-mcp")]
+        ticks = {"mi-check": ok_tick(), "slack-mcp": ok_tick()}
+        routines, groups = self.build(
+            rows, ticks, invalid={"mi-check": "source.x: broken"},
+            intervals={"mi-check": 300, "slack-mcp": 300}, now=NOW)
+        got = self.by_id(routines)
+        self.assertEqual(got["mi-check"]["state"], "fail")
+        self.assertEqual(got["mi-check"]["note"],
+                         "not running: source.x: broken")
+        self.assertEqual(got["slack-mcp"]["state"], "ok")
+        names = {g["name"]: g["state"] for g in groups}
+        self.assertEqual(names["mi"], "fail")
+
+    def test_a_disabled_routine_stays_off(self):
+        routines, _ = self.build(
+            [row("mi-check", status="disabled")], {}, invalid={"mi-check": "x"})
+        self.assertEqual(routines[0]["state"], "off")
+
+    def test_an_ok_routine_older_than_three_intervals_is_stale(self):
+        rows = [row("slack-mcp"), row("zoom-meetings")]
+        ticks = {"slack-mcp": ok_tick(16 * H), "zoom-meetings": ok_tick(180)}
+        times = {ticks["slack-mcp"]["at"]: NOW - 16 * H,
+                 ticks["zoom-meetings"]["at"]: NOW - 180}
+        routines, groups = health.build_routines(
+            rows, ticks, [], lambda v: times[v],
+            intervals={"slack-mcp": 5 * MIN, "zoom-meetings": 5 * MIN},
+            now=NOW)
+        got = self.by_id(routines)
+        self.assertEqual(got["slack-mcp"]["state"], "warn")
+        self.assertEqual(got["slack-mcp"]["note"], "stale: last ok 16h ago")
+        self.assertEqual(got["zoom-meetings"]["state"], "ok")
+        self.assertEqual(
+            {g["name"]: g["state"] for g in groups},
+            {"slack": "warn", "zoom": "ok"})
+
+    def test_three_intervals_is_the_edge(self):
+        for age, state in ((3 * 5 * MIN, "ok"), (3 * 5 * MIN + 1, "warn")):
+            tick = ok_tick(age)
+            routines, _ = health.build_routines(
+                [row("slack-mcp")], {"slack-mcp": tick}, [],
+                lambda v: NOW - age, intervals={"slack-mcp": 5 * MIN},
+                now=NOW)
+            self.assertEqual(routines[0]["state"], state, age)
+
+    def test_a_slow_routine_is_judged_by_its_own_interval(self):
+        tick = ok_tick(20 * H)
+        routines, _ = health.build_routines(
+            [row("census", every="1d")], {"census": tick}, [],
+            lambda v: NOW - 20 * H, intervals={"census": 24 * H}, now=NOW)
+        self.assertEqual(routines[0]["state"], "ok")
+
+    def test_no_interval_or_no_good_run_is_not_stale(self):
+        # never ran, or the interval is unknown: nothing to compare
+        routines, _ = self.build(
+            [row("a"), row("b")], {"b": ok_tick(16 * H)},
+            intervals={"a": 300}, now=NOW)
+        self.assertEqual([r["state"] for r in routines], ["ok", "ok"])
+
+    def test_stale_does_not_hide_a_worse_state(self):
+        tick = {"state": "error", "at": ok_tick(16 * H)["at"]}
+        routines, _ = self.build(
+            [row("slack-mcp", issues="1 last-run error")],
+            {"slack-mcp": tick}, intervals={"slack-mcp": 300}, now=NOW)
+        self.assertEqual(routines[0]["state"], "fail")
+        self.assertEqual(routines[0]["note"], "1 last-run error")
+
+    def test_the_needs_you_entry_says_what_and_how_to_fix_it(self):
+        snap = {"invalid": [
+            {"routine": "mi-check", "reason": "source.x: chmod 600 it",
+             "hint": "chmod 600 /tmp/example/claude.json",
+             "since": NOW - 3600},
+            {"routine": "zoom-meetings", "reason": "bad key", "hint": "",
+             "since": None}]}
+        first, second = health.invalid_needs(snap)
+        self.assertEqual(first["key"], "invalid:mi-check")
+        self.assertEqual(first["routine"], "mi-check")
+        self.assertEqual(first["info"]["title"],
+                         "mi-check is not running: source.x: chmod 600 it")
+        self.assertEqual(first["info"]["remedy"],
+                         "chmod 600 /tmp/example/claude.json")
+        self.assertEqual(first["since"], NOW - 3600)
+        self.assertNotIn("remedy", second["info"])
+        self.assertEqual(health.invalid_needs({}), [])
+
+    def test_an_invalid_alert_key_names_its_routine(self):
+        self.assertEqual(health._routine_of_key("invalid:mi-check"),
+                         "mi-check")
+
+
 class StripTest(unittest.TestCase):
     def snap(self, **kw):
         base = {"groups": [], "routines": [], "spend": {}, "heartbeats": []}
@@ -228,6 +328,28 @@ class AlertInfoTest(unittest.TestCase):
         self.assertEqual(thread["remedy"], "sign in again")
         stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(NOW - 7200))
         self.assertEqual(thread["active since"], stamp)   # local time
+
+    def test_an_invalid_routine_alert_is_urgent_and_names_its_routine(self):
+        with tempfile.TemporaryDirectory() as base:
+            state = Path(base) / "state"
+            state.mkdir()
+            details = {"key": "invalid:mi-check", "routine": "mi-check",
+                       "cause": "invalid_config",
+                       "last_error": "source.x: chmod 600 it",
+                       "remedy": "chmod 600 /tmp/example/claude.json"}
+            ev = events.build("daemon", "alert", None,
+                              "daemon:invalid:mi-check",
+                              "mi-check is not running: source.x", [],
+                              ts=time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                               time.gmtime(NOW - 600)),
+                              details=details)
+            (state / "events.jsonl").write_text(json.dumps(ev) + "\n")
+            (item,) = sources.load_events(base, now=NOW).items
+        self.assertEqual(item["section"], "urgent")
+        self.assertEqual(item["meta"]["cause"], "invalid_config")
+        self.assertEqual(sources.cause_label("invalid_config"),
+                         "not running: invalid config")
+        self.assertEqual(sources._key_routine("invalid:mi-check"), "mi-check")
 
     def test_an_alert_without_the_fields_keeps_the_old_thread(self):
         with tempfile.TemporaryDirectory() as base:
@@ -431,6 +553,82 @@ class ReaderTest(unittest.TestCase):
         snap = reader.read(NOW)
         self.assertEqual(snap["routines"], [])
         self.assertIsNone(snap["spend"]["total"])
+
+    def write_invalid(self, rid, reason="source.x: chmod 600 it", hint=""):
+        (self.base / "state" / "invalid-routines.json").write_text(json.dumps(
+            {"routines": {rid: {"problems": [f"{rid}: {reason}"],
+                               "hint": hint,
+                               "since": time.strftime(
+                                   "%Y-%m-%dT%H:%M:%SZ",
+                                   time.gmtime(NOW - 3600))}}}))
+
+    def test_a_skipped_routine_is_failing_with_the_reason(self):
+        self.write_invalid("slack-mcp", hint="chmod 600 /tmp/example/c.json")
+        snap = health.HealthReader(self.base, launchd=False).read(NOW)
+        self.assertIsNone(snap["error"], snap["error"])
+        by_id = {r["id"]: r for r in snap["routines"]}
+        # its last tick said ok 3 minutes ago; the skip wins
+        self.assertEqual(by_id["slack-mcp"]["state"], "fail")
+        self.assertEqual(by_id["slack-mcp"]["note"],
+                         "not running: source.x: chmod 600 it")
+        self.assertEqual(by_id["zoom-meetings"]["state"], "fail")  # its own
+        self.assertEqual(by_id["calendar-cache"]["state"], "ok")
+        (item,) = snap["invalid"]
+        self.assertEqual(item["routine"], "slack-mcp")
+        self.assertEqual(item["reason"], "source.x: chmod 600 it")
+        self.assertEqual(item["hint"], "chmod 600 /tmp/example/c.json")
+        self.assertAlmostEqual(item["since"], NOW - 3600, delta=1)
+        # the last attempt still shows how long ago it really ran
+        self.assertEqual(by_id["slack-mcp"]["last_run"], "3m")
+        names = {g["name"]: g["state"] for g in snap["groups"]}
+        self.assertEqual(names["slack"], "fail")
+
+    def test_a_skipped_routine_with_a_broken_schedule_does_not_end_the_read(self):
+        (self.base / "routines" / "slack-mcp.yaml").write_text(
+            "id: slack-mcp\nschedule:\n  every: banana\n")
+        self.write_invalid("slack-mcp", reason="schedule.every: banana")
+        snap = health.HealthReader(self.base, launchd=False).read(NOW)
+        self.assertIsNone(snap["error"], snap["error"])
+        by_id = {r["id"]: r for r in snap["routines"]}
+        self.assertEqual(by_id["slack-mcp"]["state"], "fail")
+        self.assertEqual(by_id["zoom-meetings"]["state"], "fail")
+        self.assertEqual(by_id["calendar-cache"]["state"], "ok")
+        self.assertEqual([r["id"] for r in snap["routines"]],
+                         ["calendar-cache", "slack-mcp", "zoom-meetings"])
+
+    def test_a_record_for_a_routine_that_is_gone_or_off_is_ignored(self):
+        self.write_invalid("deleted-routine")
+        snap = health.HealthReader(self.base, launchd=False).read(NOW)
+        self.assertEqual(snap["invalid"], [])
+        (self.base / "routines" / "calendar-cache.yaml").write_text(
+            "id: calendar-cache\nenabled: false\n")
+        self.write_invalid("calendar-cache")
+        snap = health.HealthReader(self.base, launchd=False).read(NOW)
+        self.assertEqual(snap["invalid"], [])
+
+    def test_a_new_record_refreshes_the_cache(self):
+        reader = health.HealthReader(self.base, launchd=False)
+        self.assertEqual(reader.read(NOW)["invalid"], [])
+        self.write_invalid("slack-mcp")
+        self.assertEqual(len(reader.read(NOW + 1)["invalid"]), 1)
+
+    def test_a_routine_that_stopped_running_is_stale_though_its_status_is_ok(self):
+        # yesterday's case: the last tick said ok, then nothing ran for 16 h
+        reader = health.HealthReader(self.base, launchd=False)
+        snap = reader.read(NOW + 16 * H)
+        by_id = {r["id"]: r for r in snap["routines"]}
+        self.assertEqual(by_id["slack-mcp"]["state"], "warn")
+        self.assertEqual(by_id["slack-mcp"]["note"], "stale: last ok 16h ago")
+        self.assertEqual(snap["alerts"], [{
+            "key": "attention:zoom-meetings", "routine": "zoom-meetings",
+            "since": snap["alerts"][0]["since"]}])
+        names = {g["name"]: g["state"] for g in snap["groups"]}
+        self.assertEqual(names["slack"], "warn")
+        # but not while it runs on time
+        fresh = health.HealthReader(self.base, launchd=False).read(NOW)
+        self.assertEqual(
+            {r["id"]: r["state"] for r in fresh["routines"]}["slack-mcp"],
+            "ok")
 
     def test_malformed_routine_file_is_reported(self):
         (self.base / "routines" / "bad.yaml").write_text("- not\n- a mapping\n")

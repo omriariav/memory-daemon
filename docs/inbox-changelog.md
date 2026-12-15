@@ -7,6 +7,30 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-15
+
+### Fixed
+
+- **Health shows a routine the scheduler skipped as failing, not `ok`.** One
+  invalid routine (a Claude config file that became mode 644, for example)
+  used to fail every tick, so no routine ran for 16 hours while Health showed
+  each of them `ok` and NEEDS YOU said "nothing needs you". The daemon now
+  skips only the invalid routine and records why in
+  `state/invalid-routines.json`; Health reads it:
+  - the routine is `failing`, noted `not running: <reason>`;
+  - NEEDS YOU has one row per such routine, `<routine> is not running:
+    <reason>`, with `chmod 600 <path>` as the fix when the reason is a
+    file-mode error, and the Health badge counts it once;
+  - when the last tick could not load the routines at all (a global config
+    error), NEEDS YOU says no routine can run;
+  - the daemon also raises an `invalid:<routine>` alert (urgent in the Feed,
+    without the file path), which clears when the routine is valid again.
+- **Health flags a stale routine.** A routine whose last good run is older
+  than 3 times its interval, in awake time (a night of sleep does not count),
+  is `attention` (`stale: last ok 16h ago`), even when its last result was ok.
+  It cannot see a scheduler that has stopped ticking altogether: the Health
+  title shows the last tick for that.
+
 ## [0.16.1] - 2026-12-15
 
 ### Fixed

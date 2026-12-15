@@ -1,7 +1,8 @@
 """Operational alerts: budget pressure, budget holds and unhealthy routines.
 
-Every scheduler tick that passes the pause and preflight checks and finds
-every routine valid calls `check` (dry runs do not). It evaluates a fixed set of conditions,
+Every scheduler tick that passes the pause and preflight checks and loads the
+routine files (a global config error stops the tick first) calls `check` (dry
+runs do not). It evaluates a fixed set of conditions,
 and each condition that becomes true is announced once: a line in the run log
 and an event in `state/events.jsonl` with source "daemon" and kind "alert",
 which the notifier (capture-events.py + notify.json) delivers. A condition
@@ -19,6 +20,13 @@ Conditions (`key` in the event's details):
 - `hold:<routine>:<day>`: a routine reached its own budget.daily_usd. Holds
   caused by the global cap are listed on `budget-hit` instead, so a cap hit
   sends one alert, not one per routine.
+- `invalid:<routine>`: the scheduler skipped the routine because its config is
+  invalid (`config.routine_problems`: its own validation, the cross-checks and
+  the 0600 check on the private files it names). The other routines still
+  run. It reads `state/invalid-routines.json`, which the tick rewrites, and
+  clears itself on the first tick that finds the routine valid. The details
+  carry the reason in `last_error` and, for a file-mode error, the `chmod 600`
+  command as the `remedy`.
 - `attention:<routine>`: `status` would show the routine as "attention".
   Tick states that a running tick produces on its own (incomplete, overlap)
   are ignored, and so is "interrupted": a failure whose log line names a
@@ -51,7 +59,7 @@ Conditions (`key` in the event's details):
 Every alert's details may also say why (all optional; see `cause_of`):
 
 - `cause`: connector_auth, connector_down, tool_error, memory_duplicate,
-  meeting_match, budget, run_state or unknown.
+  meeting_match, budget, invalid_config, run_state or unknown.
 - `last_error`: the newest ERROR/FATAL line of the routine in logs/run.log
   since its streak began (only the last LOG_TAIL_BYTES are read), cut to
   LAST_ERROR_CHARS with ids and addresses removed.
@@ -82,7 +90,8 @@ from pathlib import Path
 
 import yaml
 
-from . import claude_bridge, config, events, sleepclock, state, status
+from . import (claude_bridge, config, events, invalid_routines, sleepclock,
+               state, status)
 from .shell import log
 
 ALERT_FILE = "alerts.json"
@@ -117,7 +126,7 @@ LAST_ERROR_CHARS = 160
 MAX_REMEDY_CHARS = 300
 CAUSES = ("connector_auth", "connector_down", "tool_error", "memory_duplicate",
           "memory_parked", "memory_add_streak", "meeting_match", "budget",
-          "run_state", "unknown")
+          "invalid_config", "run_state", "unknown")
 # Generic advice; `{server}` is the connector name taken from the data.
 REMEDIES = {
     "connector_auth": ("Sign in to the {server} connector again (in Claude "
@@ -143,6 +152,8 @@ REMEDIES = {
                "budget.daily_usd), or wait for the day to roll over"),
     "run_state": ("The machine was asleep or offline; the routine retries on "
                   "its next awake run"),
+    "invalid_config": ("Fix the routine's config (`daemon.py validate` names "
+                       "the problem); it runs again on the next tick"),
     "unknown": "Run `daemon.py status` and read logs/run.log for the routine",
 }
 _UNNAMED_SERVER = "affected"
@@ -308,6 +319,7 @@ _CAUSE_TEXT = {
     "connector_down": "connector not answering",
     "tool_error": "connector tool error",
     "budget": "budget cap reached",
+    "invalid_config": "not running: invalid config",
 }
 
 
@@ -561,6 +573,22 @@ def _diagnose(lines, rid, streak, issues, failing, now, failures, facts):
     return issues, details
 
 
+def invalid_conditions(base_dir):
+    """One `invalid:<routine>` condition per routine the scheduler skipped
+    for an invalid config (see `invalid_routines`)."""
+    found = {}
+    for rid, entry in invalid_routines.read(base_dir).items():
+        why = invalid_routines.reason(rid, entry["problems"])
+        details = {"routine": rid, "cause": "invalid_config",
+                   "last_error": clean_error(why),
+                   "remedy": entry["hint"] or remedy_for("invalid_config")}
+        if entry["since"]:
+            details["since"] = entry["since"]
+        found[f"invalid:{rid}"] = (
+            f"{rid} is not running: {clean_error(why)}", details)
+    return found
+
+
 def health_conditions(base_dir, routines, entries, now):
     """Routines `status` flags for attention, and connectors failing too long."""
     found = {}
@@ -699,6 +727,7 @@ def _check_locked(base_dir, routines, now, path):
     budget = _read(lambda: claude_bridge.load_budget(base_dir))
     active, quiet = budget_conditions(routines, entries, budget, now)
     active.update(health_conditions(base_dir, routines, entries, now))
+    active.update(invalid_conditions(base_dir))
     remedies = load_remedies(base_dir)
     for key, (_message, details) in active.items():
         override_remedy(key, details, remedies)

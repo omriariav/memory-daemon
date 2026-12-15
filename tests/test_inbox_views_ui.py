@@ -919,6 +919,68 @@ class HealthUiTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("zoom ✗ connector sign-in expired", strip)
             self.assertIn("$6/$20", strip)
 
+    def invalid_snapshot(self, with_alert=False):
+        """slack-mcp ok, mi-check skipped for a file-mode error."""
+        rows = [{"routine": "slack-mcp", "status": "waiting", "every": "5m",
+                 "last_attempt": "8m ago", "last_capture": "14m ago",
+                 "issues": "-"},
+                {"routine": "mi-check", "status": "invalid", "every": "-",
+                 "last_attempt": "16h ago", "last_capture": "-",
+                 "issues": "-"}]
+        ok = time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                           time.gmtime(time.time() - 180))
+        reason = ("source.mcp_server_from: the mcp_server_from file is "
+                  "accessible to others; chmod 600 it")
+        alerts = [{"key": "invalid:mi-check", "routine": "mi-check",
+                   "since": time.time() - 3600}] if with_alert else []
+        routines, groups = healthmod.build_routines(
+            rows, {"slack-mcp": {"state": "ok", "at": ok},
+                   "mi-check": {"state": "ok", "at": ok}}, alerts,
+            lambda v: time.time() - 180, invalid={"mi-check": reason})
+        return snapshot(
+            routines=routines, groups=groups, alerts=alerts,
+            invalid=[{"routine": "mi-check", "reason": reason,
+                      "hint": "chmod 600 /tmp/example/claude.json",
+                      "since": time.time() - 3600}])
+
+    async def test_a_skipped_routine_is_failing_and_needs_you(self):
+        snap = self.invalid_snapshot()
+        app, _ = make_app([item(1)], health=lambda: snap)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, app)
+            await until(pilot, lambda: app.health_snap is not None)
+            self.assertEqual(len(app.needs_you()), 1)
+            self.assertEqual(app.health_badge(), 1)
+            await pilot.press("5")
+            self.assertTrue(await until(
+                pilot, lambda: "NEEDS YOU 1" in str(app.query_one("#health-body").render())))
+            body = str(app.query_one("#health-body").render())
+            self.assertIn(
+                "mi-check is not running: source.mcp_server_from: the "
+                "mcp_server_from file is accessible to others; chmod 600 it",
+                body)
+            self.assertIn("(since 1h ago)", body)
+            self.assertIn("→ chmod 600 /tmp/example/claude.json", body)
+            # the table says failing, with the reason; the strip says so too
+            line = next(l for l in body.splitlines()
+                        if l.lstrip(" ✗").startswith("mi-check ")
+                        and "failing" in l)
+            self.assertIn("not running: source.mcp_server_from", line)
+            self.assertIn("mi ✗", str(app.query_one("#strip").render()))
+            self.assertNotIn("nothing needs you", body)
+
+    async def test_a_skipped_routine_and_its_alert_make_one_row(self):
+        snap = self.invalid_snapshot(with_alert=True)
+        rows = [alert_item(1, "invalid:mi-check", "mi-check",
+                           cause="invalid_config", remedy="fix it")]
+        app, _ = make_app(rows, health=lambda: snap)
+        async with app.run_test(size=SIZE) as pilot:
+            await settle(pilot, app)
+            await until(pilot, lambda: app.health_snap is not None)
+            self.assertEqual([n["key"] for n in app.needs_you()],
+                             ["invalid:mi-check"])
+            self.assertEqual(app.health_badge(), 1)
+
     async def test_alerts_without_details_degrade_to_the_title(self):
         alerts = [{"key": "attention:zoom-meetings",
                    "routine": "zoom-meetings", "since": time.time() - 600}]

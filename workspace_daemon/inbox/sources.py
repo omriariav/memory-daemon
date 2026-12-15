@@ -47,6 +47,7 @@ DEFAULT_URGENT_RULES = (
     {"source": "daemon", "key_prefix": "budget-hit:"},
     {"source": "daemon", "key_prefix": "connector:"},
     {"source": "daemon", "key_prefix": "attention:"},
+    {"source": "daemon", "key_prefix": "invalid:"},
 )
 
 # Run states a routine passes through without being at fault: an alert that
@@ -509,6 +510,7 @@ CAUSE_LABELS = {
     "memory_duplicate": "memory duplicate check failed",
     "meeting_match": "meeting could not be matched",
     "budget": "budget cap reached",
+    "invalid_config": "not running: invalid config",
     "run_state": "run state",
     "unknown": "cause not known",
 }
@@ -558,9 +560,9 @@ def _benign_only(issues):
 
 def _key_routine(key):
     """The routine an alert key names (`attention:<r>`, `interrupted:<r>`,
-    `hold:<r>:<day>`), or ''."""
+    `invalid:<r>`, `hold:<r>:<day>`), or ''."""
     kind, _, rest = key.partition(":")
-    if kind in ("attention", "interrupted"):
+    if kind in ("attention", "interrupted", "invalid"):
         return rest
     if kind == "hold":
         return rest.rsplit(":", 1)[0]
