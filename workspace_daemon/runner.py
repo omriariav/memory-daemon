@@ -1720,9 +1720,9 @@ def _routine_failures(routine):
     """Turn an invalid routine into conservative ownership barriers.
 
     A routine that failed validation is never trusted to say what it owns:
-    each declared source kind becomes the wildcard for that kind (a
-    malformed `spaces`/`channels` cannot narrow it), and anything odd about
-    the routine makes it a barrier for every kind. This runs outside any
+    each declared source keeps its own scopes (a malformed `spaces` or
+    `channels` is the wildcard of its kind, never read item by item), and
+    anything odd about the routine makes it a barrier for every kind. This runs outside any
     other guard and on the scheduler's own path, so it never raises.
     """
     try:
@@ -1751,7 +1751,10 @@ def _routine_failures_checked(routine):
             and source.get("kind") in config.VALID_SOURCE_KINDS
         ):
             continue
-        scopes = {(source["kind"], "*")}
+        # The source's own scopes: a well-formed owner of one space must not
+        # block a valid peer on another. A malformed container is already the
+        # wildcard in `_source_scopes`.
+        scopes = _source_scopes(source)
         failures.append(_failure(routine, source, scopes=scopes))
         if source.get("self_forwarded_chat_followups") is True:
             failures.append(
@@ -1912,7 +1915,9 @@ def _collect_claims(routines, totals, source_kinds=None, routing_context=None,
         for routine in routing_context
         for source in config.sources(routine)
         if isinstance(source, dict)
-        and (source_kinds is None or source.get("kind") in source_kinds)
+        and (source_kinds is None
+             or (isinstance(source.get("kind"), str)
+                 and source.get("kind") in source_kinds))
     ]
     claimed_slack_channels = set()
     for source in context_sources:

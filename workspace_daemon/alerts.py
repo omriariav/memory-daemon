@@ -576,8 +576,11 @@ def _diagnose(lines, rid, streak, issues, failing, now, failures, facts):
 # What an alert may say about a routine's invalid config: no file path and no
 # `(<path>, server <name>)` suffix (those stay on the local Health screen).
 _LOCAL_PAREN = re.compile(r"\s*\([^()]*(?:/|\bserver\b)[^()]*\)")
-_PATH = re.compile(r"(?<![\w.])~?/[^\s,;)\]]+")
-_FILE_MODE_REMEDY = "chmod 600 the routine's MCP config file; see Health"
+# An absolute path runs to the closing `)` or the end of the line, spaces
+# included (a path may contain them).
+_PATH = re.compile(r"(?<![\w.])~?/[^)\r\n]*")
+_FILE_MODE_REMEDY = "chmod 600 the routine's config file; see Health"
+_MCP_FILE_MODE_REMEDY = "chmod 600 the routine's MCP config file; see Health"
 
 
 def _public_reason(text):
@@ -595,9 +598,13 @@ def invalid_conditions(base_dir, entries=None):
         entries = invalid_routines.read(base_dir)
     for rid, entry in entries.items():
         why = _public_reason(invalid_routines.reason(rid, entry["problems"]))
-        remedy = (clean_error(_FILE_MODE_REMEDY)
-                  if entry["hint"].startswith("chmod 600")
-                  else remedy_for("invalid_config"))
+        if entry["hint"].startswith("chmod 600"):
+            mcp = any(k in p for p in entry["problems"]
+                      for k in ("mcp_config", "mcp_server_from"))
+            remedy = clean_error(
+                _MCP_FILE_MODE_REMEDY if mcp else _FILE_MODE_REMEDY)
+        else:
+            remedy = remedy_for("invalid_config")
         details = {"routine": rid, "cause": "invalid_config",
                    "last_error": why, "remedy": remedy}
         if entry["since"]:

@@ -323,6 +323,23 @@ class AlertTest(IsolationBase):
         text = found[f"invalid:{BAD}"][0]
         self.assertNotIn("/opt/example", text)
         self.assertIn("<path>", text)
+        # a path with spaces goes to the closing bracket or the line end
+        found = alerts.invalid_conditions(self.base, {BAD: {
+            "problems": [f"{BAD}: file /opt/my example/dir/x.json"],
+            "hint": "", "since": ""}})
+        text = found[f"invalid:{BAD}"][0]
+        self.assertNotIn("example", text)
+        self.assertNotIn("dir", text)
+        # the file-mode remedy says MCP only for an MCP file
+        for problem, remedy in (
+            (f"{BAD}: source.mcp_config: x; chmod 600 it",
+             "chmod 600 the routine's MCP config file; see Health"),
+            (f"{BAD}: source.watch: run chmod 600 on it",
+             "chmod 600 the routine's config file; see Health"),
+        ):
+            found = alerts.invalid_conditions(self.base, {BAD: {
+                "problems": [problem], "hint": "chmod 600 x", "since": ""}})
+            self.assertEqual(found[f"invalid:{BAD}"][1]["remedy"], remedy)
         self.assertEqual(details["since"], "2026-01-01T00:00:00Z")
 
 
@@ -426,12 +443,15 @@ class MalformedScopeTest(unittest.TestCase):
                                    "private_channels": ["CB"]}),
             {("slack", "CA"), ("slack", "CB")})
 
-    def test_a_barrier_is_the_wildcard_of_each_declared_kind(self):
+    def test_a_barrier_keeps_the_scopes_of_a_well_formed_source(self):
         routine = {"id": "x", "sources": [
             {"kind": "gchat", "spaces": ["spaces/A"]},
-            {"kind": "slack", "channels": ["CA"]}]}
+            {"kind": "slack", "channels": ["chan-a"]},
+            {"kind": "slack_mcp", "channels": "chan-b"}]}
         scopes = [f["scopes"] for f in runner._routine_failures(routine)]
-        self.assertEqual(scopes, [{("gchat", "*")}, {("slack", "*")}])
+        self.assertEqual(scopes, [{("gchat", "spaces/A")},
+                                  {("slack", "chan-a")},
+                                  {("slack_mcp", "*")}])   # malformed: any
 
     def test_a_barrier_is_built_whatever_is_odd(self):
         everything = {(kind, "*") for kind in config.VALID_SOURCE_KINDS}
@@ -452,6 +472,10 @@ class MalformedScopeTest(unittest.TestCase):
         failures = runner._routine_failures(
             {"id": "x", "source": {"kind": "slack", "channels": 5}})
         self.assertEqual(failures[0]["scopes"], {("slack", "*")})
+        for kind in (["gmail"], {"a": 1}, 5):
+            failures = runner._routine_failures(
+                {"id": "x", "source": {"kind": kind}})
+            self.assertEqual(failures[-1]["scopes"], everything, kind)
 
 
 class MalformedRunTest(StubbedRunnerBase):
@@ -473,6 +497,29 @@ class MalformedRunTest(StubbedRunnerBase):
         self.assertEqual(self.scopes, [("analyze", "fine")])
         logged = " ".join(c.args[0] for c in log.call_args_list)
         self.assertNotIn("FATAL", logged)
+
+    def test_a_list_or_dict_kind_does_not_end_the_run(self):
+        for kind in (["gmail"], {"name": "gmail"}):
+            broken = routine(self.vault, rid="broken")
+            broken["source"] = dict(broken["source"], kind=kind)
+            self.assertTrue(config.routine_problems([broken]))
+            fine = routine(self.vault, rid="fine")
+            self.scopes.clear()
+            with mock.patch.object(runner, "log") as log:
+                totals = runner.run(
+                    self.base, [broken, fine],
+                    active_ids={"broken", "fine"}, invalid={"broken"})
+            self.assertEqual(totals["errors"], 0, kind)
+            logged = " ".join(c.args[0] for c in log.call_args_list)
+            self.assertNotIn("FATAL", logged)
+            # its kind is unknown, so it is a barrier for every kind: the
+            # valid routine is held back, not crashed
+            self.assertEqual(totals["processed"], 0, kind)
+        # without the barrier question: a valid routine alone still runs
+        self.scopes.clear()
+        with mock.patch.object(runner, "log"):
+            totals = runner.run(self.base, [fine], active_ids={"fine"})
+        self.assertEqual(totals["processed"], 1)
 
     def test_an_odd_invalid_routine_is_a_barrier_for_every_kind(self):
         odd = {"id": "odd", "sources": [7, {"kind": "slack",
@@ -565,6 +612,34 @@ class FallbackBarrierTest(IsolationBase):
             taken = [s for s in self.scopes if s[0] == "analyze"]
             self.assertEqual(taken, [], spaces)
             self.assertEqual(self.ledger(), {}, spaces)
+
+    def test_a_well_formed_invalid_owner_blocks_only_its_own_space(self):
+        runner_candidates = runner.SOURCES["gchat"]
+        _, fetch = runner_candidates
+
+        def candidate(space):
+            short = space.split("/")[-1]
+            return {"id": f"gchat:{short}:thread@1", "title": short,
+                    "raw": {"source_id": f"gchat:{short}:thread",
+                            "space": space}}
+
+        def candidates(source):
+            if source.get("all_spaces"):
+                return [candidate("spaces/OWNED"), candidate("spaces/OTHER")]
+            return [candidate(sp) for sp in source.get("spaces", [])]
+
+        runner.SOURCES["gchat"] = (candidates, fetch)
+        bad = self.chat_routine("domain", spaces=["spaces/OWNED"])
+        bad["bogus_key"] = 1        # invalid for a reason unrelated to scope
+        self.write(bad, self.chat_routine("peer", spaces=["spaces/OTHER"]),
+                   self.chat_routine("sweep", all_spaces=True))
+        code, logged = self.tick_real()
+        self.assertEqual(list(invalid_routines.read(self.base)), ["domain"])
+        self.assertEqual(code, 0)
+        taken = sorted(s[1] for s in self.scopes if s[0] == "analyze")
+        self.assertEqual(taken, ["peer"], logged)   # OTHER by its owner
+        ledger = json.dumps(self.ledger())
+        self.assertNotIn("OWNED", ledger)           # nobody took OWNED
 
     def setUp_clean(self):
         """Forget what an earlier pass of the test left behind."""
