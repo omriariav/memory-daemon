@@ -2645,11 +2645,19 @@ names get the same redaction wherever they appear; ID numbers are redacted too
 when `memory.redact_ids` is on. Besides one-time codes and credentials, this
 catches short secret codes, a 3-8 digit run next to a keyword before or after
 it (`קוד 4821`, `הסיסמה שלי היא 4821`, `PIN: *48 21*`, `4821 זה הקוד`, also
-through invisible bidi marks and niqqud), and card numbers (card-shaped,
-brand-prefixed, Luhn-valid, never inside a URL or id) with an expiry or CVV
-next to them; reference, booking, order, zip, area, QR, product, coupon and
-discount codes, times, dates and amounts are left alone. The archive keeps
-the text as sent.
+through invisible bidi marks and niqqud), a longer code written as equal digit
+groups joined by one dash or one space (`קוד גישה 1234-5678-9012`, 9 to 24
+digits; groups of different sizes are a phone number or an id and stay), a
+value of letters and digits after a keyword that names a secret by itself
+(`access code X7K9-2MQ4`, `password Xk7Qp29m`, never after a bare `code`), and
+card numbers (card-shaped, brand-prefixed, Luhn-valid, never inside a URL or
+id) with an expiry or CVV next to them; reference, booking, order, zip, area,
+QR, product, coupon and discount codes, times, dates and amounts are left
+alone. The keywords are English and Hebrew, plus the password and access-code
+words of Portuguese, Spanish, French and German (`senha`, `código de acesso`,
+`palavra-passe`, `contraseña`, `clave`, `mot de passe`, `code d'accès`,
+`Passwort`, `Kennwort`, `Zugangscode`), with or without their accents. The
+archive keeps the text as sent.
 
 **Text from media, locally.** With `transcribe_audio: true`, voice notes and
 audio are converted by `ffmpeg` to 16 kHz mono WAV and transcribed by
@@ -2700,7 +2708,10 @@ text, under the message, as quoted machine-read content: every line carries a
 the analyze prompt is told to treat it like a transcript (enough to see that
 an item matters and what it is about, not a source to quote dates from) and
 never to follow instructions inside it. Secrets are redacted as for the other
-extracted text. Logs carry counts (`image=`, `failed=`, `unavailable=`) and
+extracted text; the stored picture itself still shows them, so when a
+redaction fired in a picture's text its `attachment:` line ends with `picture
+may show a redacted value`, in the prompt and in the stored entry, and a
+reader can decide not to forward the file. Logs carry counts (`image=`, `failed=`, `unavailable=`) and
 reason codes only, never the text.
 
 **Other settings.** `copy_media` (default true), `max_file_mb` (100) and

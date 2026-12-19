@@ -2125,6 +2125,11 @@ _EXTRACT_LABEL = {
 }
 
 
+# On the attachment line of a picture whose machine-read text had a secret
+# redacted: the text is safe, the stored file is not.
+PICTURE_SECRET_NOTE = "picture may show a redacted value"
+
+
 def _redacted_view(message, archive, cfg):
     """The message's text, file name and extracted text, each redacted once.
 
@@ -2137,11 +2142,14 @@ def _redacted_view(message, archive, cfg):
     extract = message.get("extract") or {}
     if _extraction_kind(cfg, message) is None:
         extract = {}  # extraction is off for this kind (or the budget is 0)
-    extracted = None
+    extracted, picture_secret = None, False
     if extract.get("state") == "done" and message.get("stored_path"):
         _stored, cache, _f, _a = _extract_paths(archive, message, extract["kind"])
         try:
-            extracted = redact_secrets(cache.read_text(encoding="utf-8"))
+            raw = cache.read_text(encoding="utf-8")
+            extracted = redact_secrets(raw)
+            # The text is redacted; the stored picture still shows the value.
+            picture_secret = extract["kind"] == "image" and extracted != raw
         except OSError:
             extract = {"kind": extract["kind"], "state": "failed",
                        "reason": "cache_missing"}
@@ -2150,6 +2158,7 @@ def _redacted_view(message, archive, cfg):
         "name": redact_secrets(name) if name else "",
         "extract": extract,
         "extracted": extracted,
+        "picture_secret": picture_secret,
     }
 
 
@@ -2174,13 +2183,18 @@ def _render(messages, archive, cfg):
             verbatim.extend(f"  > {line}" for line in lines)
         if message.get("media"):
             facts, where = _attachment_facts(message, view["name"], archive)
+            # A reader of the entry can then decide not to forward the file.
+            secret = PICTURE_SECRET_NOTE if view["picture_secret"] else ""
             prompt.append(
                 f"  attachment: {', '.join(facts)}"
                 + (", stored" if message.get("stored_path") else f", {where}")
+                + (f", {secret}" if secret else "")
             )
             exact, _where = _attachment_facts(
                 message, view["name"], archive, exact=True)
-            verbatim.append(f"  attachment: {' · '.join(exact)} · {where}")
+            verbatim.append(
+                f"  attachment: {' · '.join(exact)} · {where}"
+                + (f" · {secret}" if secret else ""))
         extract = view["extract"]
         kind = extract.get("kind")
         if not kind:
