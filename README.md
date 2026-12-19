@@ -2799,8 +2799,11 @@ Security model, least privilege by construction:
 
 - The prompt goes to the CLI on stdin, never argv.
 - User plugins and hooks are not loaded (`--setting-sources ""`), nothing is
-  persisted, permission mode is `dontAsk`, and risky built-ins (shell, edit,
-  web, agents, scheduling) are disallowed.
+  persisted, permission mode is `dontAsk`, and the CLI loads only an explicit
+  allowlist of built-in tools (`--tools Glob,Grep,Read,ToolSearch`), so a
+  built-in that a Claude Code update adds is never part of a run. Risky
+  built-ins (shell, edit, web, agents, scheduling) are also disallowed by
+  name, as a second layer.
 - A PreToolUse hook denies everything except `ToolSearch select:<allowlisted
   names>` and allowlisted tools whose arguments exactly equal their pinned
   values (JSON types included, so `true` is not `1`). Any hook error denies.
@@ -2892,22 +2895,24 @@ only after it clears.
 | `interrupted:<routine>` | safety net for outages: at least 3 ticks in a row were interrupted (no clean or error tick between) and 2 hours of awake time passed since the first. A routine that is merely off schedule does not trigger it. It has its own key, so a change from outages to errors alerts again |
 | `memory-adds:<store>-<hash>` | the newest 5 or more `memory add`s of the routines writing to one store (grouped by real path) all failed or were parked, with no successful add between them, and the newest failure is under a day old. Rows that never reached an add (not worthy, skipped, a benign near-duplicate) neither extend nor end the streak. `status` prints the same `ATTENTION: memory sink: N consecutive add failures since <time>` line and exits non-zero. The key carries the store folder's name plus 6 hex digits of a hash of its real path (two stores with one folder name stay two alerts); the path itself is never shown |
 | `connector:<server>` | a connector's last error has been newer than its last success for over an hour, counted from the first error since that success |
+| `new-builtin:<tool>` | the bridge refused a run because the CLI shows a built-in tool outside its allowlist (a Claude Code update added one and `--tools` did not hide it) and no Claude call has succeeded since. It alerts at the first refusal: `Claude Code added built-in <tool>; Claude routines are paused until it is reviewed`. It is the one alert for that outage: while it is active, a routine whose only issue is its run of failures with this cause gets no `attention:` alert. Several tools are joined by `+` |
 
 Every alert's `details` may also say why. All of these fields are optional:
 
 | field | meaning |
 |---|---|
-| `cause` | `connector_auth` (sign-in expired, or an auth error), `connector_down`, `tool_error`, `memory_duplicate`, `memory_parked` (a capture was parked after repeated or deterministic memory refusals, `status` shows `N memory parked`; see `memory.max_error_attempts`), `memory_add_streak` (see `memory-adds:<store>-<hash>`), `meeting_match`, `budget`, `invalid_config` (see `invalid:<routine>`), `run_state` (sleep or offline) or `unknown` |
+| `cause` | `connector_auth` (sign-in expired, or an auth error), `connector_down`, `tool_error`, `new_builtin` (the bridge refused the run because the CLI shows a built-in tool outside its allowlist), `memory_duplicate`, `memory_parked` (a capture was parked after repeated or deterministic memory refusals, `status` shows `N memory parked`; see `memory.max_error_attempts`), `memory_add_streak` (see `memory-adds:<store>-<hash>`), `meeting_match`, `budget`, `invalid_config` (see `invalid:<routine>`), `run_state` (sleep or offline) or `unknown` |
 | `last_error` | the newest ERROR/FATAL `logs/run.log` line of the routine since its streak began, at most 160 characters, with digit runs, long id-like tokens, addresses and URLs replaced (only the last 256 KB of the log are read). A connector alert carries the newest failed call's outcome instead |
 | `since` | when the streak began (UTC); for a connector, its first failure since the last success |
 | `remedy` | one short generic sentence, such as `Sign in to the <server> connector again (in Claude Code: /mcp), then the routine retries on its next run` |
 | `connector` | the connector's server name, when the cause names one |
 
-When the cause is `connector_auth`, `connector_down`, `tool_error` or
-`budget` and a failure streak raised the alert, the alert text names the cause
-in place of the streak text (`N failed runs in a row`): `zoom-meetings:
-connector sign-in expired`, `connector not answering`, `connector tool error`
-or `budget cap reached`. Any other issue stays listed after it. Every other
+When the cause is `connector_auth`, `connector_down`, `tool_error`,
+`new_builtin` or `budget` and a failure streak raised the alert, the alert
+text names the cause in place of the streak text (`N failed runs in a row`):
+`zoom-meetings: connector sign-in expired`, `connector not answering`,
+`connector tool error`, `Claude Code added a built-in tool` or `budget cap
+reached`. Any other issue stays listed after it. Every other
 case keeps `<routine> needs attention: ...`. `connector_auth` is only set from
 the bridge's own `(auth failed)` tag or an explicit "sign in again" /
 "re-authenticate" message, never from words in a message body.

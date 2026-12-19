@@ -55,11 +55,20 @@ Conditions (`key` in the event's details):
 - `connector:<server>`: an MCP connector's last error has been newer than
   its last success for more than CONNECTOR_GRACE_SECONDS (counted from the
   first error since that success).
+- `new-builtin:<tool>`: the bridge refused a run because the CLI shows a
+  built-in tool outside `claude_bridge.ALLOWED_BUILTINS` (a Claude Code update
+  added one and `--tools` did not hide it), and no Claude call has succeeded
+  since. Every Claude routine fails the same way, so it alerts at the first
+  refusal, with no grace period, and it is one alert: while it is active, an
+  `attention:` whose only issue is a run of failures with this cause is
+  covered by it and not sent (see `builtin_conditions`). Several tools are
+  joined by `+` in the key.
 
 Every alert's details may also say why (all optional; see `cause_of`):
 
-- `cause`: connector_auth, connector_down, tool_error, memory_duplicate,
-  meeting_match, budget, invalid_config, run_state or unknown.
+- `cause`: connector_auth, connector_down, tool_error, new_builtin,
+  memory_duplicate, meeting_match, budget, invalid_config, run_state or
+  unknown.
 - `last_error`: the newest ERROR/FATAL line of the routine in logs/run.log
   since its streak began (only the last LOG_TAIL_BYTES are read), cut to
   LAST_ERROR_CHARS with ids and addresses removed.
@@ -124,7 +133,8 @@ _PARKED_ISSUE = re.compile(r"^\d+ memory parked$")
 LOG_TAIL_BYTES = 256 * 1024
 LAST_ERROR_CHARS = 160
 MAX_REMEDY_CHARS = 300
-CAUSES = ("connector_auth", "connector_down", "tool_error", "memory_duplicate",
+CAUSES = ("connector_auth", "connector_down", "tool_error", "new_builtin",
+          "memory_duplicate",
           "memory_parked", "memory_add_streak", "meeting_match", "budget",
           "invalid_config", "run_state", "unknown")
 # Generic advice; `{server}` is the connector name taken from the data.
@@ -137,6 +147,11 @@ REMEDIES = {
     "tool_error": ("A connector tool call failed; the routine retries on its "
                    "next run. If it keeps failing, check the connector "
                    "(/mcp) and its access"),
+    "new_builtin": ("A Claude Code update shows a built-in tool the bridge "
+                    "has not reviewed, so it refuses every run. Review the "
+                    "tool, add it to DEFAULT_DISALLOWED_TOOLS in "
+                    "workspace_daemon/claude_bridge.py, or pin an earlier "
+                    "CLI with WORKSPACE_DAEMON_CLAUDE_BIN"),
     "memory_duplicate": ("The memory store skipped a near-duplicate entry; "
                          "nothing to fix"),
     "memory_parked": ("A capture was parked after the memory store kept "
@@ -174,6 +189,13 @@ _DOWN_MARKERS = (
 _TOOL_MARKERS = ("tool returned", "tool results unclear", "tool call",
                  "no usable result")
 _BUDGET_MARKERS = ("budget exhausted", "daily budget", "budget cap")
+_BUILTIN_MARKER = claude_bridge.UNEXPECTED_BUILTIN_ERROR.casefold()
+BUILTIN_KEY = "new-builtin:"
+# A tool name as the CLI spells its built-ins. The names come from the CLI's
+# init event by way of the usage log, so anything else is left out of the key
+# and the alert text.
+_BUILTIN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+MAX_BUILTIN_NAMES = 5
 _MCP_SERVER = re.compile(r"\bmcp__([A-Za-z0-9][A-Za-z0-9_-]*?)__")
 _URL = re.compile(r"https?://\S+")
 _EMAIL = re.compile(r"[^\s<>@]+@[^\s<>@]+\.[A-Za-z]{2,}")
@@ -256,6 +278,8 @@ def cause_of(message):
         return "run_state"
     if any(m in text for m in _AUTH_MARKERS):
         return "connector_auth"
+    if _BUILTIN_MARKER in text:
+        return "new_builtin"
     if any(m in text for m in _BUDGET_MARKERS):
         return "budget"
     if _is_near_duplicate(text):
@@ -318,6 +342,7 @@ _CAUSE_TEXT = {
     "connector_auth": "connector sign-in expired",
     "connector_down": "connector not answering",
     "tool_error": "connector tool error",
+    "new_builtin": "Claude Code added a built-in tool",
     "budget": "budget cap reached",
     "invalid_config": "not running: invalid config",
 }
@@ -332,7 +357,7 @@ def _spend_text(spent):
 
 # Keys that cannot be evaluated while the usage log or budget file is
 # unreadable: their saved state is kept rather than treated as cleared.
-USAGE_KEYS = ("budget-hit:", "budget-80:", "hold:", "connector:")
+USAGE_KEYS = ("budget-hit:", "budget-80:", "hold:", "connector:", BUILTIN_KEY)
 BUDGET_KEYS = ("budget-hit:", "budget-80:", "hold:")
 
 
@@ -706,6 +731,62 @@ def health_conditions(base_dir, routines, entries, now):
     return found
 
 
+def builtin_conditions(entries):
+    """`new-builtin:<tools>`: the bridge is refusing runs because the CLI
+    shows a built-in tool it has not reviewed.
+
+    Active from the first refused call (a usage outcome that carries
+    `claude_bridge.UNEXPECTED_BUILTIN_ERROR`) until a call succeeds after it.
+    A success means the tool is hidden again, since every call passes the
+    same check; a failure of another kind says nothing either way. Within one
+    second a success counts as the later event, as in status.connector_times.
+    The tools named since that last success share one key, so one alert.
+    """
+    names, first = set(), None
+    marker = claude_bridge.UNEXPECTED_BUILTIN_ERROR
+
+    def outcome_of(entry):
+        return str(entry.get("outcome", ""))
+
+    for epoch, entry in sorted(
+        entries,
+        key=lambda pair: (pair[0], outcome_of(pair[1]) in ("ok", "partial")),
+    ):
+        outcome = outcome_of(entry)
+        if outcome in ("ok", "partial"):
+            names, first = set(), None
+        elif marker in outcome:
+            listed = outcome.split(marker, 1)[1].split(",")
+            names.update(
+                name.strip() for name in listed
+                if _BUILTIN_NAME.match(name.strip()))
+            first = epoch if first is None else first
+    if first is None:
+        return {}
+    shown = sorted(names)[:MAX_BUILTIN_NAMES]
+    more = len(names) - len(shown)
+    label = ", ".join(shown) + (f" and {more} more" if more else "")
+    details = {"cause": "new_builtin", "since": _stamp(first),
+               "remedy": remedy_for("new_builtin")}
+    if shown:
+        details["tools"] = shown
+    return {BUILTIN_KEY + ("+".join(shown) or "unknown"): (
+        f"Claude Code added built-in {label or 'tool (name unreadable)'}; "
+        "Claude routines are paused until it is reviewed", details)}
+
+
+def _covered_by_builtin(active):
+    """`attention:` keys the active `new-builtin:` alert already explains: a
+    routine whose only issue is its run of failures, failing for that cause.
+    A routine with another issue beside it still alerts."""
+    return {
+        key for key, (_message, details) in active.items()
+        if key.startswith("attention:")
+        and details.get("cause") == "new_builtin"
+        and len(details.get("issues") or []) == 1
+    }
+
+
 def _load(path):
     """Saved alert state: key -> sent time, or {"pending": time}.
 
@@ -772,6 +853,14 @@ def _check_locked(base_dir, routines, now, path, invalid=None):
     budget = _read(lambda: claude_bridge.load_budget(base_dir))
     active, quiet = budget_conditions(routines, entries, budget, now)
     active.update(health_conditions(base_dir, routines, entries, now))
+    builtin = ({} if isinstance(entries, Exception)
+               else builtin_conditions(entries))
+    if builtin:
+        # One alert for the outage, not one per routine: quiet keys are
+        # neither sent nor recorded, so one still failing after the built-in
+        # alert clears alerts then.
+        quiet = set(quiet) | _covered_by_builtin(active)
+        active.update(builtin)
     if invalid is None:
         invalid = invalid_routines.read(base_dir)
     active.update(invalid_conditions(base_dir, invalid))

@@ -26,6 +26,8 @@ class ClassifyTest(unittest.TestCase):
              "memory_duplicate"),
             ("not captured: Calendar match confidence=low", "meeting_match"),
             ("connection refused by the connector", "connector_down"),
+            ("ERROR id=x: unexpected built-in tool(s) visible: SavePlugin",
+             "new_builtin"),
             ("claude run timed out after 180s", "unknown"),
             ("claude stream had no init event", "connector_down"),
             ("tool returned no usable result: mcp__demo_srv__x", "tool_error"),
@@ -196,6 +198,54 @@ class AttentionCauseTest(CauseBase):
         [event] = self.emitted()
         self.assertEqual(event["details"]["cause"], "tool_error")
         self.assertEqual(event["details"]["connector"], "demo_srv")
+
+    BUILTIN = "unexpected built-in tool(s) visible: NewTool"
+
+    def refuse(self, at):
+        """One usage row for a run the bridge refused at `at`."""
+        path = self.base / "state" / "claude-usage.jsonl"
+        with path.open("a") as handle:
+            handle.write(json.dumps({
+                "ts": stamp(at), "tools": [], "total_cost_usd": 0,
+                "outcome": "error: " + self.BUILTIN}) + "\n")
+
+    def test_a_new_builtin_is_one_alert_not_one_per_routine(self):
+        self.fail(self.BUILTIN)
+        self.refuse(self.log.t)
+        self.assertEqual(self.check(), ["new-builtin:NewTool"])
+        self.assertEqual(self.check(), [])
+        # covered, so not recorded either
+        self.assertEqual(list(json.loads(
+            (self.base / "state" / "alerts.json").read_text())),
+            ["new-builtin:NewTool"])
+
+    def test_a_routine_still_failing_after_the_builtin_alert_clears_alerts(self):
+        self.fail(self.BUILTIN)
+        self.refuse(self.log.t)
+        self.check()
+        path = self.base / "state" / "claude-usage.jsonl"
+        with path.open("a") as handle:  # another routine's call succeeded
+            handle.write(json.dumps({
+                "ts": stamp(self.log.t + 5), "tools": [], "outcome": "ok",
+                "total_cost_usd": 0.01}) + "\n")
+        self.assertEqual(self.check(), ["attention:slack-direct"])
+        event = self.emitted()[-1]
+        self.assertEqual(event["title"],
+                         "slack-direct: Claude Code added a built-in tool")
+        self.assertEqual(event["details"]["cause"], "new_builtin")
+
+    def test_a_new_builtin_does_not_cover_another_issue_of_the_routine(self):
+        self.fail(self.BUILTIN)
+        self.refuse(self.log.t)
+        covered = {"attention:a": ("a", {"cause": "new_builtin",
+                                         "issues": ["3 failed runs in a row"]}),
+                   "attention:b": ("b", {"cause": "new_builtin", "issues": [
+                       "3 failed runs in a row", "2 memory parked"]}),
+                   "attention:c": ("c", {"cause": "tool_error",
+                                         "issues": ["3 failed runs in a row"]}),
+                   "connector:x": ("x", {"cause": "new_builtin",
+                                         "issues": ["one"]})}
+        self.assertEqual(alerts._covered_by_builtin(covered), {"attention:a"})
 
     def test_unknown_error_keeps_the_old_title(self):
         self.fail("something odd happened")

@@ -1191,7 +1191,8 @@ becomes a link
 `https://mail.google.com/mail/u/<gmail_account>/#all/<thread id>`; other
 events have no link yet.
 Items are `fyi`/`digest` unless an urgent rule matches. By default
-`budget-hit:*`, `connector:*` and `attention:*` alerts are urgent. Titles and
+`budget-hit:*`, `connector:*`, `attention:*`, `invalid:*` and `new-builtin:*`
+alerts are urgent. Titles and
 people are untrusted (see above).
 
 ### The `reply_to` contract
@@ -1801,8 +1802,9 @@ of that routine in `logs/run.log`, only when written since the alert became
 active, give or take the 15 minutes a failing run precedes the tick that
 alerts), `remedy` (`details.remedy`) and a `hint`: run `daemon.py status` for
 details. The details `cause` (one of `connector_auth`, `connector_down`,
-`tool_error`, `memory_duplicate`, `meeting_match`, `budget`, `run_state`,
-`unknown`; another value shows as its own words), `last_error`, `remedy`,
+`tool_error`, `new_builtin`, `memory_duplicate`, `meeting_match`, `budget`,
+`run_state`, `unknown`; another value shows as its own words), `last_error`,
+`remedy`,
 `since` (ISO UTC) and `connector` are all optional; a daemon that does not
 send them gives the earlier thread. They are also kept in the row's `meta`
 (`cause`, `last_error`, `remedy`, `since` as epoch seconds, `connector`) for
