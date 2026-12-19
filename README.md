@@ -3119,7 +3119,14 @@ model. Three config-driven guards, all safe by default:
     them in a run are never treated as a store outage). The store prints `✗
     <message>` for every error, so any other failure (drifted graph copies, a
     taken id, an embedder, git or disk error) is **not** a named refusal: it
-    only counts toward the cap. Offered `follows` targets dated after the item
+    only counts toward the cap. One self link is repaired before it parks:
+    when the store resolves an add to an entry that the same add names in
+    `--follows`, the add is sent once more without that link (the refusal
+    comes before anything is written). This happens with a store checkout
+    from before personal-memory's `--type` rules for a source-id match
+    (upstream PR 45, 30 November 2026), which resolves a capture to the entry
+    carrying its source id whatever the type; the log line asks whether the
+    checkout is up to date. Offered `follows` targets dated after the item
     are dropped before the add, as unoffered ones are; the refusal is a
     backstop.
   - **Outages are not counted, within a bound.** A failure that names a

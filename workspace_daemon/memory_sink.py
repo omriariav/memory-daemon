@@ -2627,7 +2627,7 @@ def capture(routine, item, summary, dry_run=False):
         log(f"routine={rid} memory: {original_source_id} anchors a settled "
             f"todo; capturing under {source_id}"
             + (f" following {routed_follow}" if creates
-               else " (refreshing the current outcome entry)"))
+               else f" (refreshing the current outcome entry, as {etype})"))
 
     args = ["add", "--type", etype, "--title", title, "--date", item.get("date", "")]
     if people:
@@ -2809,6 +2809,16 @@ def capture(routine, item, summary, dry_run=False):
                 f"routine={rid} memory: {todo_id} is an open todo anchored "
                 f"on this thread; logging the reply as a new entry "
                 f"{source_id}"
+            )
+            r = _cli(store, args, stdin_text=body, timeout=300)
+        relinked = _self_link_retry(args, r)
+        if relinked:
+            args, own_id = relinked
+            log(
+                f"routine={rid} memory: the store resolved {source_id} to "
+                f"{own_id}, which the add also named in --follows; adding "
+                "again without that link (the store picked another entry "
+                "than its --type rules predict: is its checkout up to date?)"
             )
             r = _cli(store, args, stdin_text=body, timeout=300)
     out = (r.stdout or "") + (r.stderr or "")
@@ -3057,7 +3067,7 @@ _GMAIL_MESSAGE_ID_RE = re.compile(r"[0-9a-f]{16}")
 # validation (src/chains.ts validateFollowsTargets).
 _FOLLOWS_NEWER_RE = re.compile(
     r"✗ --follows: target '[^']*' \([^)]*\) must not be newer than")
-_FOLLOWS_SELF_RE = re.compile(r"✗ --follows: '[^']*' cannot follow itself")
+_FOLLOWS_SELF_RE = re.compile(r"✗ --follows: '([^']*)' cannot follow itself")
 _FOLLOWS_LOOP_RE = re.compile(
     r"✗ --follows: linking '[^']*' → '[^']*' would create a cycle")
 _FOLLOWS_MISSING_RE = re.compile(r"✗ --follows: no entry with id '[^']*'")
@@ -3430,6 +3440,41 @@ def _open_todo_outcome_retry(args, result, item, source_id):
     else:
         retry += ["--follows", todo_id]
     return retry, reply_source_id, todo_id
+
+
+def _self_link_retry(args, result):
+    """Re-add args without the `--follows` target the store just refused as a
+    self link, and that target's id; None for any other result.
+
+    The guard before the add (see `_refreshed_entry_ids`) predicts which entry
+    the add rewrites from the store's `--type` rules. A store that resolves
+    its target another way rewrites an entry the guard did not predict: a
+    checkout from before those rules matches by source id alone, so a capture
+    whose type differs from the stored entry's lands on that entry instead of
+    beside it. When `--follows` names the entry too, the store refuses the
+    self link. The refusal names the entry and comes before anything is
+    written, so the same add without that one link is what the guard would
+    have sent. Tried once: a second self link refusal is the named refusal
+    it always was.
+    """
+    if result.returncode == 0 or "--follows" not in args:
+        return None
+    refused = _FOLLOWS_SELF_RE.search(
+        (result.stdout or "") + (result.stderr or ""))
+    at = args.index("--follows") + 1
+    if not refused or at >= len(args):
+        return None
+    own_id = refused.group(1)
+    follows = args[at].split(",")
+    if own_id not in follows:
+        return None
+    kept = [value for value in follows if value != own_id]
+    retry = list(args)
+    if kept:
+        retry[at] = ",".join(kept)
+    else:
+        del retry[at - 1:at + 1]
+    return retry, own_id
 
 
 def _open_todo_root_refusal(result, item, source_id):
