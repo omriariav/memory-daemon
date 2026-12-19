@@ -59,6 +59,7 @@ DEFAULT_DISALLOWED_TOOLS = (
     "CronDelete,CronList,RemoteTrigger,DesignSync,PushNotification,Monitor,"
     "EnterWorktree,ExitWorktree,SendMessage,ListAgents,Workflow,PublishPlugin,"
     "ShareOnboardingGuide,ScheduleWakeup,ReportFindings,TaskStop,McpTaskCheck,"
+    "SavePlugin,"
     # Generic MCP resource readers appear once connectors attach; they could
     # read any connector's resources, so they are removed too.
     "ListMcpResourcesTool,ReadMcpResourceDirTool,ReadMcpResourceTool"
