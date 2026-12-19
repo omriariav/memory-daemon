@@ -3104,7 +3104,8 @@ model. Three config-driven guards, all safe by default:
     run. So such a stop (`claude run failed: result subtype
     error_max_budget_usd`, or `error_max_turns`) is counted per candidate id:
     the first leaves an `analyze_error` row (`analyze_attempts: 1`) that the
-    next run retries once, and the second parks the candidate
+    next run retries once (a Gmail thread is tried again from the ledger even
+    when its query lists it no more), and the second parks the candidate
     (`memory_parked_reason: analyze stopped (error_max_budget_usd)`,
     `memory_parked_stage: analyze`), whatever `max_error_attempts` and the
     30 minutes say. A parked candidate is skipped from the next run on, so

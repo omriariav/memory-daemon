@@ -10,9 +10,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import test_runner_wiring as wiring
 from workspace_daemon import (
-    claude_bridge, config, llm, memory_sink, retry_parked, runner, state,
-    status,
+    claude_bridge, config, gmail, llm, memory_sink, retry_parked, runner,
+    state, status,
 )
 
 SOURCE_ID = "gchat:EXAMPLE:daily:2026-07-28"
@@ -236,6 +237,22 @@ class AnalyzeStopTest(unittest.TestCase):
             run()
         self.assertEqual(len(runs), 2)
 
+    def test_a_later_version_that_works_clears_the_older_versions_stop(self):
+        # A versioned source: the stopped version is never listed again, so
+        # its half-counted row would stay for ever.
+        older = SOURCE_ID + "@2026-07-28T08:00:00Z"
+        state.save(self.base, {older: {
+            "rule_id": "sweep", "source_kind": "gchat",
+            "source_id": SOURCE_ID, "processed_at": "2026-07-28T08:30:00Z",
+            "analyze_error": "claude run failed: result subtype " + BUDGET,
+            "analyze_attempts": 1,
+            "analyze_first_attempt_at": "2026-07-28T08:30:00Z"}})
+        self.analyze("A compact summary.")
+        self.run_once()
+        rows = state.load(self.base)
+        self.assertEqual(list(rows), [ITEM_ID])
+        self.assertEqual(rows[ITEM_ID]["memory"], "created")
+
     def test_a_row_parked_at_analyze_is_not_a_failed_memory_add(self):
         self.analyze(claude_bridge.BridgeLimitStop(BUDGET))
         self.run_once()
@@ -247,6 +264,103 @@ class AnalyzeStopTest(unittest.TestCase):
         # a memory failure parked the usual way still is one
         self.assertTrue(status._memory_add_failed(
             {"memory": runner.MEMORY_PARKED, "memory_parked_reason": "attempts"}))
+
+
+class GmailSecondTryTest(unittest.TestCase):
+    """A Gmail thread whose model call was stopped once is tried again from
+    the ledger, even when its query lists nothing any more."""
+
+    setUp = wiring.RunnerWiringTest.setUp
+    tearDown = wiring.RunnerWiringTest.tearDown
+    ledger = wiring.RunnerWiringTest.ledger
+
+    def run_once(self, outcome, listed=()):
+        calls = []
+
+        def analyze(_routine, prompt):
+            calls.append(1)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        gmail.search = lambda query, max_results=20: list(listed)
+        message = {
+            "id": "m1",
+            "headers": {"subject": "Durable meeting record",
+                        "from": "notes@example.com",
+                        "date": "Sat, 1 Aug 2026 08:00:00 +0000"},
+            "body": "A durable decision and named owner."}
+        gmail.read_thread = lambda thread_id: {"messages": [message]}
+        gmail.read_message = lambda message_id: message
+        llm.analyze = analyze
+        r = wiring.routine(
+            self.vault,
+            sources=[{"kind": "gmail", "query": "from:notes@example.com",
+                      "max_results": 0, "actions": []}],
+            memory={"store": "/store", "type": "note"})
+        r.pop("source")
+        r.pop("actions")
+        created = {"memory": "created", "memory_entry_id": "entry-1"}
+        with mock.patch.object(memory_sink, "capture",
+                               return_value=created) as capture:
+            totals = runner.run(self.base, [r])
+        return totals, len(calls), capture
+
+    def seed_first_stop(self):
+        """The row the first stop leaves, written by a real first run: the
+        query still lists the thread then."""
+        listed = [{"message_id": "m1", "thread_id": "thread-1",
+                   "subject": "Durable meeting record"}]
+        totals, calls, _ = self.run_once(
+            claude_bridge.BridgeLimitStop(BUDGET), listed=listed)
+        self.assertEqual((totals["errors"], calls), (1, 1))
+        row = self.ledger()["m1"]
+        self.assertEqual(row["analyze_attempts"], 1)
+        # a Gmail item has no source_id of its own: the thread id is kept
+        self.assertEqual(row["memory_source_id"], "gmail:thread-1")
+        return row
+
+    def test_the_second_stop_parks_and_nothing_is_replayed_after_it(self):
+        first = self.seed_first_stop()
+        totals, calls, capture = self.run_once(
+            claude_bridge.BridgeLimitStop(BUDGET))
+        self.assertEqual((totals["errors"], calls), (1, 1))
+        capture.assert_not_called()
+        parked = self.ledger()["m1"]
+        self.assertEqual(parked["memory_source_id"], "gmail:thread-1")
+        self.assertEqual(parked["memory"], runner.MEMORY_PARKED)
+        self.assertEqual(parked["memory_parked_stage"], "analyze")
+        self.assertEqual(parked["memory_attempts"], 2)
+        self.assertEqual(parked["memory_first_attempt_at"],
+                         first["analyze_first_attempt_at"])
+        totals, calls, capture = self.run_once(
+            claude_bridge.BridgeLimitStop(BUDGET))
+        self.assertEqual((totals["errors"], calls), (0, 0))
+
+    def test_a_second_try_that_works_is_captured(self):
+        self.seed_first_stop()
+        totals, calls, capture = self.run_once("Recovered meeting summary")
+        self.assertEqual((totals["errors"], calls), (0, 1))
+        self.assertEqual(capture.call_count, 1)
+        row = self.ledger()["m1"]
+        self.assertEqual(row["memory"], "created")
+        self.assertNotIn("analyze_error", row)
+
+    def test_retry_parked_gives_a_parked_thread_two_more_tries(self):
+        self.seed_first_stop()
+        self.run_once(claude_bridge.BridgeLimitStop(BUDGET))
+        ids, skipped = retry_parked.retry(self.base, "m1")
+        self.assertEqual((ids, skipped), (["m1"], []))
+        totals, calls, _ = self.run_once(claude_bridge.BridgeLimitStop(BUDGET))
+        self.assertEqual(calls, 1)
+        row = self.ledger()["m1"]
+        self.assertEqual(row["analyze_attempts"], 1)
+        self.assertNotIn("memory", row)
+        totals, calls, _ = self.run_once(claude_bridge.BridgeLimitStop(BUDGET))
+        self.assertEqual(calls, 1)
+        self.assertEqual(self.ledger()["m1"]["memory"], runner.MEMORY_PARKED)
+        totals, calls, _ = self.run_once(claude_bridge.BridgeLimitStop(BUDGET))
+        self.assertEqual(calls, 0)
 
 
 class AnalyzeBudgetConfigTest(unittest.TestCase):

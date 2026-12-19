@@ -2270,8 +2270,11 @@ def _collect_claims(routines, totals, source_kinds=None, routing_context=None,
             if marker > latest_by_source.get(source_id, (("", ""), None))[0]:
                 latest_by_source[source_id] = (marker, entry)
         for source_id, (_, entry) in latest_by_source.items():
-            # A guard-held capture heals the same way as a failed one.
-            if "memory_error" not in entry and not entry.get("memory_held"):
+            # A guard-held capture heals the same way as a failed one, and so
+            # does a thread whose model call was stopped once (_analyze_stop):
+            # it gets its second try even when the query lists it no more.
+            if ("memory_error" not in entry and not entry.get("memory_held")
+                    and "analyze_error" not in entry):
                 continue
             replay = requested.setdefault(source_id, {})
             replay["memory_error"] = True
@@ -3460,6 +3463,11 @@ def _analyze_stop(routine, source, item, processed, exc, totals, handler_id):
         "source_id": item.get("source_id"),
         "processed_at": utc_now_iso(),
     }
+    # The source's stable id (a Gmail item has it in its frontmatter only):
+    # the Gmail replay and `retry-parked` find the thread by it.
+    memory_source_id = memory_sink.source_id_for(item)
+    if memory_source_id:
+        record["memory_source_id"] = memory_source_id
     if handler_id:
         record["handler_id"] = handler_id
     totals["errors"] += 1
