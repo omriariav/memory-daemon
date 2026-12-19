@@ -2270,8 +2270,11 @@ def _collect_claims(routines, totals, source_kinds=None, routing_context=None,
             if marker > latest_by_source.get(source_id, (("", ""), None))[0]:
                 latest_by_source[source_id] = (marker, entry)
         for source_id, (_, entry) in latest_by_source.items():
-            # A guard-held capture heals the same way as a failed one.
-            if "memory_error" not in entry and not entry.get("memory_held"):
+            # A guard-held capture heals the same way as a failed one, and so
+            # does a thread whose model call was stopped once (_analyze_stop):
+            # it gets its second try even when the query lists it no more.
+            if ("memory_error" not in entry and not entry.get("memory_held")
+                    and "analyze_error" not in entry):
                 continue
             replay = requested.setdefault(source_id, {})
             replay["memory_error"] = True
@@ -2610,6 +2613,12 @@ def _run_owned(routine, claims, processed, label_catalog, dry_run, totals,
             existing is not None
             and ("memory_error" in existing or existing.get("memory_held"))
         )
+        # An analyze call the CLI stopped on its limit: one more try, then
+        # the candidate is parked (see _analyze_stop).
+        retry_analyze = (
+            existing is not None
+            and "analyze_error" in existing
+        )
         retry_expansion = (
             existing is not None
             and "expand_fallback" in existing
@@ -2623,6 +2632,7 @@ def _run_owned(routine, claims, processed, label_catalog, dry_run, totals,
         if (
             existing is not None
             and not retry_memory
+            and not retry_analyze
             and not retry_expansion
             and not retry_calendar
             and not upgrade_followup
@@ -2665,6 +2675,11 @@ def _run_owned(routine, claims, processed, label_catalog, dry_run, totals,
         elif retry_memory:
             log(
                 f"routine={rid} retrying id={candidate['id']} after memory error"
+            )
+        elif retry_analyze:
+            log(
+                f"routine={rid} retrying id={candidate['id']} after a "
+                "stopped model call"
             )
         elif retry_expansion:
             log(
@@ -3203,7 +3218,13 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
 
     _attach_related_memories(routine, source, item)
     prompt = llm.build_prompt(routine, item, label_catalog)
-    content = llm.analyze(routine, prompt)
+    try:
+        content = llm.analyze(routine, prompt)
+    except claude_bridge.BridgeLimitStop as exc:
+        if processed is None:
+            raise
+        return _analyze_stop(
+            routine, source, item, processed, exc, totals, handler_id)
     summary, label = llm.split_label(content, label_catalog)
     if static:
         # A configured label still goes through the catalog so a typo in the YAML
@@ -3406,6 +3427,74 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
 
 
 MEMORY_PARKED = "memory_error_parked"
+# A model call the CLI stopped on its budget or its turn limit stops the same
+# way on the same input, at the full price of the call each time: the
+# candidate is parked at this many stops (one retry, in case the first call
+# paid for a cache the second one reads).
+LIMIT_STOP_ATTEMPTS = 2
+# `memory_parked_stage` of a row parked before any memory add was tried.
+PARKED_AT_ANALYZE = "analyze"
+
+
+def _analyze_stop(routine, source, item, processed, exc, totals, handler_id):
+    """The ledger record of a candidate whose analyze call the CLI stopped on
+    its own limit (claude_bridge.BridgeLimitStop), written to the ledger.
+
+    Without a record the candidate would be matched as new on every tick and
+    cost its full budget each time, for as long as it matches, holding its
+    source's cursor. So the stop is counted per candidate id: the first
+    leaves an `analyze_error` row, which the next run retries once; at
+    LIMIT_STOP_ATTEMPTS the row is parked like a memory failure
+    (MEMORY_PARKED, with `memory_parked_stage: analyze`). A parked row is
+    settled: the next run skips it and its source's cursor moves on. `status`
+    counts it as `N memory parked` and `retry-parked` lists and retries it.
+    Any other failure of the call is still raised, and retried as before.
+    """
+    rid = routine["id"]
+    previous = processed.get(item["id"])
+    previous = previous if isinstance(previous, dict) else {}
+    count = previous.get("analyze_attempts")
+    count = (count if type(count) is int and count > 0 else 0) + 1
+    first = previous.get("analyze_first_attempt_at") if count > 1 else None
+    first = first if isinstance(first, str) and first else utc_now_iso()
+    record = {
+        "rule_id": rid,
+        "source_kind": source["kind"],
+        "source_id": item.get("source_id"),
+        "processed_at": utc_now_iso(),
+    }
+    # The source's stable id (a Gmail item has it in its frontmatter only):
+    # the Gmail replay and `retry-parked` find the thread by it.
+    memory_source_id = memory_sink.source_id_for(item)
+    if memory_source_id:
+        record["memory_source_id"] = memory_source_id
+    if handler_id:
+        record["handler_id"] = handler_id
+    totals["errors"] += 1
+    log(f"routine={rid} ERROR id={item['id']}: {exc}")
+    if count >= LIMIT_STOP_ATTEMPTS:
+        _park_record(
+            record, f"analyze stopped ({exc.subtype})", count, first, exc)
+        record["memory_parked_stage"] = PARKED_AT_ANALYZE
+        log(
+            f"routine={rid} PARKED id={item['id']} (the model call stopped "
+            f"on {exc.subtype} {count} times); not retried. Raise "
+            "analyze.max_budget_usd or exclude the item, then run "
+            "`daemon.py retry-parked`"
+        )
+    else:
+        record.update({
+            "analyze_error": str(exc)[:300],
+            "analyze_attempts": count,
+            "analyze_first_attempt_at": first,
+        })
+        log(
+            f"routine={rid} id={item['id']}: the model call stopped on "
+            f"{exc.subtype} (attempt {count} of {LIMIT_STOP_ATTEMPTS}); one "
+            "more try on the next run, then it is parked"
+        )
+    processed.record(item["id"], record)
+    return record
 
 
 # A parked capture needs this many seconds between its first and its last
@@ -3557,6 +3646,9 @@ def _memory_failure(routine, processed, item_id, exc):
     ledger record.
     - A refusal the store will repeat (memory_sink.MemoryRefused, a NAMED
       refusal) parks at once.
+    - A model call the CLI stopped on its own limit
+      (claude_bridge.BridgeLimitStop) counts, and parks at
+      LIMIT_STOP_ATTEMPTS, whatever the cap and the span.
     - A shared dependency failure (network, rate limit, sign-in) or store
       trouble (_is_store_outage) is an outage: it neither counts nor parks,
       until it has had memory.max_error_attempts such runs over at least 24
@@ -3572,6 +3664,13 @@ def _memory_failure(routine, processed, item_id, exc):
     if isinstance(exc, memory_sink.MemoryRefused):
         return dict(prior, count=prior["count"] + 1,
                     first=prior["first"] or now), exc.kind
+    if isinstance(exc, claude_bridge.BridgeLimitStop):
+        # The sink's own model call, stopped on its budget or turn limit:
+        # as deterministic as in the analyze step (see _analyze_stop).
+        count = prior["count"] + 1
+        return dict(prior, count=count, first=prior["first"] or now), (
+            f"model call stopped ({exc.subtype})"
+            if count >= LIMIT_STOP_ATTEMPTS else None)
     if _is_shared_dependency_failure(exc) or _is_store_outage(exc, routine):
         updated, exhausted = _exempt_run(prior, now, routine)
         return updated, ("repeated outage" if exhausted else None)

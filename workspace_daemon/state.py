@@ -503,6 +503,7 @@ class Store:
                     or value.get("memory_error")
                     or value.get("memory_held")
                     or value.get("expand_fallback")
+                    or value.get("analyze_error")
                 )
                 and (
                     value.get("memory_source_id") == source_id

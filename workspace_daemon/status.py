@@ -1007,9 +1007,13 @@ def bridge_lines(base_dir, now):
 
 
 def _memory_add_failed(entry):
-    """True for a ledger row whose memory add failed (or was parked)."""
+    """True for a ledger row whose memory add failed (or was parked).
+
+    A row parked at the analyze step (runner.PARKED_AT_ANALYZE) never reached
+    an add: it says nothing about the store.
+    """
     if entry.get("memory") == "memory_error_parked":
-        return True
+        return entry.get("memory_parked_stage") != "analyze"
     return (bool(entry.get("memory_error"))
             and not entry.get("memory_retry_requested_at"))
 

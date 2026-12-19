@@ -104,9 +104,13 @@ TOP_LEVEL_KEYS = {
 ANALYZE_KEYS = {
     "provider", "model", "instruction", "instruction_from_connector",
     "instruction_extra", "connector_sweep", "max_output_tokens",
+    "max_budget_usd",
     "focus_domains", "pick_label", "skip_trivial", "trivial_max_chars",
     "trivial_extra_words", "local_triage",
 }
+# analyze.max_budget_usd: what one analyze call of a provider-claude routine
+# may cost (default claude_bridge.DEFAULT_COMPLETE_BUDGET_USD, 0.25).
+ANALYZE_BUDGET_MIN, ANALYZE_BUDGET_MAX = 0.01, 5
 OUTPUT_KEYS = {"vault_dir", "slug_prefix", "filename_template", "kind", "tags"}
 SOURCE_KEYS = {
     "kind", "query", "queue_query", "exclude_query", "max_results", "actions",
@@ -1114,6 +1118,17 @@ def validate(routine):
             f"{rid}: analyze.max_output_tokens={tokens} is too low — reasoning models "
             f"truncate mid-sentence below ~2048; use 4096"
         )
+    if "max_budget_usd" in analyze:
+        budget = analyze["max_budget_usd"]
+        if analyze.get("provider") != "claude":
+            problems.append(
+                f"{rid}: analyze.max_budget_usd applies to provider claude "
+                "only (the limit of one headless Claude call)")
+        elif (isinstance(budget, bool) or not isinstance(budget, (int, float))
+                or not ANALYZE_BUDGET_MIN <= budget <= ANALYZE_BUDGET_MAX):
+            problems.append(
+                f"{rid}: analyze.max_budget_usd must be a number from "
+                f"{ANALYZE_BUDGET_MIN} to {ANALYZE_BUDGET_MAX}")
     skip_trivial = analyze.get("skip_trivial")
     if skip_trivial is not None and not isinstance(skip_trivial, bool):
         problems.append(f"{rid}: analyze.skip_trivial must be true or false")

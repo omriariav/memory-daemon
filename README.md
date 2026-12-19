@@ -1212,6 +1212,8 @@ analyze:
   provider: gemini             # yoetz provider
   model: gemini/gemini-3.1-pro-preview
   max_output_tokens: 4096      # optional, default 4096 — do not go below ~2048
+  # max_budget_usd: 0.5        # optional, provider claude only, 0.01 to 5, default 0.25:
+  #                            # what one model call of this routine may cost
   pick_label: true             # optional — let the model choose a Gmail label
   skip_trivial: true           # optional, default false — chat sources only (see Capture quality)
   trivial_max_chars: 120       # optional, default 120
@@ -2828,7 +2830,9 @@ Security model, least privilege by construction:
   retried, up to 3 attempts. The timeout covers the connector wait and the
   stdin write. `call_tools(..., accept_partial=True)` returns results gathered
   before a max-turns/max-budget stop (flagged `.partial`) if every required
-  tool already answered.
+  tool already answered. The CLI exits 1 on such a stop; the result event is
+  read first, so the error and the usage log name the stop (`claude run
+  failed: result subtype error_max_budget_usd`) and not just the exit code.
 - Errors name only kinds, exit codes and known tool names (anything else is `<invalid>`); prompts and tool
   inputs/results are never logged. `state/claude-usage.jsonl` (0600) records
   per-attempt model, tool names, denial count, duration, cost, token counts and the
@@ -3104,6 +3108,27 @@ model. Three config-driven guards, all safe by default:
   the newest parked error). The log shows `memory PARKED id=... (attempts, N
   attempts); not retried`. This applies to **every** source, Slack included:
   before it, any memory failure of any source was retried without limit.
+  - **A model call stopped by its own limit.** With `analyze.provider:
+    claude`, one call may cost at most `analyze.max_budget_usd` (default
+    0.25). A large item (a long HTML mail, say) makes the CLI stop the call on
+    that budget, at the full price, and it would stop the same way on every
+    run. So such a stop (`claude run failed: result subtype
+    error_max_budget_usd`, or `error_max_turns`) is counted per candidate id:
+    the first leaves an `analyze_error` row (`analyze_attempts: 1`) that the
+    next run retries once (a Gmail thread is tried again from the ledger even
+    when its query lists it no more), and the second parks the candidate
+    (`memory_parked_reason: analyze stopped (error_max_budget_usd)`,
+    `memory_parked_stage: analyze`), whatever `max_error_attempts` and the
+    30 minutes say. A parked candidate is skipped from the next run on, so
+    its source's cursor moves again. The log shows `PARKED id=... (the model
+    call stopped on error_max_budget_usd 2 times); not retried`. To capture
+    it after all, raise `analyze.max_budget_usd` for the routine and run
+    `retry-parked`; to drop it, exclude it in the source's query. The same
+    stop in the memory sink's own model call parks at two attempts as well
+    (`model call stopped (...)`). Any other failure of a model call is not
+    counted by this rule and is retried as before. A row parked at the
+    analyze step never reached a `memory add`, so it is not part of a
+    `memory-adds:` streak.
   - **Per version.** The count is kept per candidate id, so a source that puts
     a version in its candidate ids (WhatsApp chat-days, Slack replies, Chat
     batches) starts again at 0 for a new version, and a success clears it. A

@@ -155,7 +155,8 @@ REMEDIES = {
     "memory_duplicate": ("The memory store skipped a near-duplicate entry; "
                          "nothing to fix"),
     "memory_parked": ("A capture was parked after the memory store kept "
-                      "refusing it; it is not retried. Log it by hand or "
+                      "refusing it, or after its model call kept stopping "
+                      "on its budget; it is not retried. Log it by hand or "
                       "fix the cause, then run `daemon.py retry-parked`"),
     "memory_add_streak": ("Every recent `memory add` failed and none has "
                           "succeeded since; the store is refusing or "

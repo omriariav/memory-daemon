@@ -489,7 +489,9 @@ def analyze(routine, prompt, model=None):
         if _base_dir is None:
             raise RuntimeError("analyze.provider claude needs llm.configure(base_dir)")
         return claude_bridge.complete(
-            prompt, model=model, base_dir=_base_dir
+            prompt, model=model, base_dir=_base_dir,
+            max_budget_usd=cfg.get(
+                "max_budget_usd", claude_bridge.DEFAULT_COMPLETE_BUDGET_USD),
         )
     cmd = [
         yoetz_bin(), "ask",

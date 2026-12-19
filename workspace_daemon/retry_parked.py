@@ -1,7 +1,9 @@
 """`daemon.py retry-parked`: list parked memory captures, or retry them.
 
 A capture is parked (runner.MEMORY_PARKED) after memory.max_error_attempts
-failures, or at once on a named refusal, or as a repeated outage. A parked row
+failures, or at once on a named refusal, or as a repeated outage, or when its
+analyze call was stopped by the CLI's own limit twice (runner._analyze_stop).
+A parked row
 is settled, so no source lists it again. Retrying one puts the row back in the
 state it had before it was parked: a plain `memory_error` row with no attempt
 counters, which a run retries when its source offers the item again.
@@ -30,7 +32,8 @@ from .shell import utc_now_iso
 
 # Fields that mark a row as parked (runner._park_record). The attempt counters
 # are cleared by runner._keep_attempts.
-_PARKED_FIELDS = ("memory", "memory_parked_reason", "memory_parked_error")
+_PARKED_FIELDS = ("memory", "memory_parked_reason", "memory_parked_error",
+                  "memory_parked_stage")
 _FRESH = {"count": 0, "first": None, "outage": 0, "outage_first": None}
 OUTAGE_REASON = "repeated outage"
 ERROR_WIDTH = 100

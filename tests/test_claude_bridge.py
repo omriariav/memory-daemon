@@ -1677,8 +1677,9 @@ class AnalyzeDispatchTest(unittest.TestCase):
                                return_value="text") as complete, \
                 mock.patch.object(llm, "run_json") as run_json:
             self.assertEqual(llm.analyze(routine, "prompt"), "text")
-        complete.assert_called_once_with("prompt", model="sonnet",
-                                         base_dir="/base")
+        complete.assert_called_once_with(
+            "prompt", model="sonnet", base_dir="/base",
+            max_budget_usd=claude_bridge.DEFAULT_COMPLETE_BUDGET_USD)
         run_json.assert_not_called()
 
     def test_claude_provider_needs_base_dir(self):
@@ -1715,6 +1716,95 @@ class ClaudeProviderConfigTest(unittest.TestCase):
 
     def test_other_sources_accept_claude_provider(self):
         self.assertEqual(self._problems("gmail"), [])
+
+
+class LimitStopTest(BridgeBase):
+    """The real CLI exits 1 when it stops on its budget or its turn limit,
+    with a result event that says which (checked on 2.1.347 and 2.1.353)."""
+
+    def exit_code(self, code):
+        (self.stub_dir / "exit").write_text(str(code))
+
+    def call(self, tools=None, **kwargs):
+        kwargs.setdefault("attempts", 1)
+        return claude_bridge.call_tools(
+            SECRET_PROMPT, tools or {TOOL_A: {}}, base_dir=self.base,
+            connect_delay=0, **kwargs)
+
+    def test_a_budget_stop_says_so_instead_of_the_exit_code(self):
+        self.exit_code(1)
+        self.stream(init() + result(subtype="error_max_budget_usd",
+                                    is_error=True))
+        with self.assertRaises(claude_bridge.BridgeLimitStop) as ctx:
+            claude_bridge.complete("p", model="sonnet", base_dir=self.base)
+        self.assertEqual(ctx.exception.subtype, "error_max_budget_usd")
+        self.assertEqual(
+            str(ctx.exception),
+            "claude run failed: result subtype error_max_budget_usd")
+        row = self.usage_lines()[-1]
+        self.assertEqual(
+            row["outcome"],
+            "error: claude run failed: result subtype error_max_budget_usd")
+        self.assertEqual(row["total_cost_usd"], 0.01)  # the CLI's own figure
+
+    def test_a_turn_limit_stop_is_a_limit_stop_too(self):
+        for code in (0, 1):
+            self.exit_code(code)
+            self.stream(good_stream().replace(
+                result(), result(subtype="error_max_turns", is_error=True)))
+            with self.assertRaises(claude_bridge.BridgeLimitStop) as ctx:
+                self.call()
+            self.assertEqual(ctx.exception.subtype, "error_max_turns")
+
+    def test_accept_partial_keeps_the_results_of_a_stop_that_exits_1(self):
+        # Before, the exit code was read first, so on the real CLI
+        # accept_partial never returned anything.
+        self.exit_code(1)
+        for subtype in ("error_max_turns", "error_max_budget_usd"):
+            self.stream(good_stream().replace(
+                result(), result(subtype=subtype, is_error=True)))
+            out = self.call(accept_partial=True)
+            self.assertTrue(out.partial)
+            self.assertEqual([r["name"] for r in out], [TOOL_A])
+        self.assertEqual(self.usage_lines()[-1]["outcome"], "partial")
+
+    def test_a_partial_stop_without_the_required_result_still_fails(self):
+        self.exit_code(1)
+        self.stream(init() + result(subtype="error_max_turns", is_error=True))
+        with self.assertRaises(claude_bridge.BridgeError) as ctx:
+            self.call(accept_partial=True)
+        self.assertIn("error_max_turns", str(ctx.exception))
+
+    def test_another_non_zero_exit_names_its_subtype_when_it_has_one(self):
+        self.exit_code(1)
+        self.stream(init() + result(subtype="error_during_execution",
+                                    is_error=True))
+        with self.assertRaises(claude_bridge.BridgeError) as ctx:
+            self.call()
+        self.assertNotIsInstance(ctx.exception, claude_bridge.BridgeLimitStop)
+        self.assertEqual(
+            str(ctx.exception),
+            "claude exited with code 1 (result subtype error_during_execution)")
+
+    def test_a_non_zero_exit_keeps_its_plain_text_otherwise(self):
+        self.exit_code(3)
+        for stream in (
+                "",                                           # no result event
+                init() + result(),                            # success, exit 3
+                init() + result(subtype="Not A Subtype\x1b[31m", is_error=True),
+                init() + line({"type": "result", "subtype": 7})):
+            self.stream(stream)
+            with self.assertRaises(claude_bridge.BridgeError) as ctx:
+                self.call()
+            self.assertEqual(str(ctx.exception), "claude exited with code 3")
+
+    def test_a_limit_stop_after_an_unparseable_line_is_the_exit_code(self):
+        self.exit_code(1)
+        self.stream(init() + "not json\n" + result(
+            subtype="error_max_budget_usd", is_error=True))
+        with self.assertRaises(claude_bridge.BridgeError) as ctx:
+            self.call()
+        self.assertEqual(str(ctx.exception), "claude exited with code 1")
 
 
 class SavePluginDisallowedTest(unittest.TestCase):
