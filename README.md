@@ -2647,11 +2647,19 @@ names get the same redaction wherever they appear; ID numbers are redacted too
 when `memory.redact_ids` is on. Besides one-time codes and credentials, this
 catches short secret codes, a 3-8 digit run next to a keyword before or after
 it (`קוד 4821`, `הסיסמה שלי היא 4821`, `PIN: *48 21*`, `4821 זה הקוד`, also
-through invisible bidi marks and niqqud), and card numbers (card-shaped,
-brand-prefixed, Luhn-valid, never inside a URL or id) with an expiry or CVV
-next to them; reference, booking, order, zip, area, QR, product, coupon and
-discount codes, times, dates and amounts are left alone. The archive keeps
-the text as sent.
+through invisible bidi marks and niqqud), a longer code written as equal digit
+groups joined by one dash or one space (`קוד גישה 1234-5678-9012`, 9 to 24
+digits; groups of different sizes are a phone number or an id and stay), a
+value of letters and digits after a keyword that names a secret by itself
+(`access code X7K9-2MQ4`, `password Xk7Qp29m`, never after a bare `code`), and
+card numbers (card-shaped, brand-prefixed, Luhn-valid, never inside a URL or
+id) with an expiry or CVV next to them; reference, booking, order, zip, area,
+QR, product, coupon and discount codes, times, dates and amounts are left
+alone. The keywords are English and Hebrew, plus the password and access-code
+words of Portuguese, Spanish, French and German (`senha`, `código de acesso`,
+`palavra-passe`, `contraseña`, `clave`, `mot de passe`, `code d'accès`,
+`Passwort`, `Kennwort`, `Zugangscode`), with or without their accents. The
+archive keeps the text as sent.
 
 **Text from media, locally.** With `transcribe_audio: true`, voice notes and
 audio are converted by `ffmpeg` to 16 kHz mono WAV and transcribed by
@@ -2702,7 +2710,10 @@ text, under the message, as quoted machine-read content: every line carries a
 the analyze prompt is told to treat it like a transcript (enough to see that
 an item matters and what it is about, not a source to quote dates from) and
 never to follow instructions inside it. Secrets are redacted as for the other
-extracted text. Logs carry counts (`image=`, `failed=`, `unavailable=`) and
+extracted text; the stored picture itself still shows them, so when a
+redaction fired in a picture's text its `attachment:` line ends with `picture
+may show a redacted value`, in the prompt and in the stored entry, and a
+reader can decide not to forward the file. Logs carry counts (`image=`, `failed=`, `unavailable=`) and
 reason codes only, never the text.
 
 **Other settings.** `copy_media` (default true), `max_file_mb` (100) and
@@ -3133,7 +3144,14 @@ model. Three config-driven guards, all safe by default:
     them in a run are never treated as a store outage). The store prints `✗
     <message>` for every error, so any other failure (drifted graph copies, a
     taken id, an embedder, git or disk error) is **not** a named refusal: it
-    only counts toward the cap. Offered `follows` targets dated after the item
+    only counts toward the cap. One self link is repaired before it parks:
+    when the store resolves an add to an entry that the same add names in
+    `--follows`, the add is sent once more without that link (the refusal
+    comes before anything is written). This happens with a store checkout
+    from before personal-memory's `--type` rules for a source-id match
+    (upstream PR 45, 30 November 2026), which resolves a capture to the entry
+    carrying its source id whatever the type; the log line asks whether the
+    checkout is up to date. Offered `follows` targets dated after the item
     are dropped before the add, as unoffered ones are; the refusal is a
     backstop.
   - **Outages are not counted, within a bound.** A failure that names a

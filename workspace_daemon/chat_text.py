@@ -40,6 +40,19 @@ _CREDENTIAL_RE = re.compile(
     r"\s*(?:is|:|=)\s*"
     r")([^\r\n]+)"
 )
+# The same in Portuguese, Spanish, French and German, but only after ":" or
+# "=": the rest of the line goes. (After a link word such as "é" / "es" /
+# "est" / "ist" the keyword pass below takes a number or a mixed value, and
+# an ordinary sentence keeps its words.) Accents are optional everywhere:
+# the keyword pass matches on text without combining marks.
+_INTL_CREDENTIAL_RE = re.compile(
+    r"(?im)(?<![^\W\d_])("
+    r"(?:senha(?:\s+de\s+acesso)?|palavra[\s-]passe|contrase[ñn]a"
+    r"|clave(?:\s+de\s+acceso)?|mot\s+de\s+passe|pass?wort|kennwort"
+    r"|c[oó]digo\s+de\s+ac(?:ess|ces)o|code\s+d['’]acc[eè]s|zugangs-?code)"
+    r"\s*[:=]\s*"
+    r")([^\r\n]+)"
+)
 _TOKEN_RE = re.compile(
     r"(?i)\b(?:"
     r"gh[pousr]_[A-Za-z0-9_]{20,}|"
@@ -84,9 +97,39 @@ _EN_KEYWORD = (
     r"|wi-?fi\s+pass|digits\s+on\s+the\s+back(?:\s+of\s+the\s+card)?"
     r"|(?:door|gate)(?=\s*:))"
 )
+# Portuguese, Spanish, French and German. A bare "código" is an ordinary word
+# too and gets the narrow rules of a bare "code" (_BARE_KEYWORD); "clave" is
+# also an adjective ("fecha clave 2026"), so alone it needs ":" or "es".
+_INTL_SECRET_KIND = (
+    r"(?:ac(?:ess|ces)o|seguran[cç]a|seguridad|verifica[cç][aã]o"
+    r"|verificaci[oó]n|confirma[cç][aã]o|confirmaci[oó]n|ativa[cç][aã]o"
+    r"|activaci[oó]n|autentica[cç][aã]o|autenticaci[oó]n)"
+)
+_INTL_KEYWORD = (
+    r"(?:senha(?:\s+de\s+acesso)?|palavra[\s-]passe|contrase[ñn]a"
+    r"|clave(?:\s+de\s+acceso|(?=\s*(?:[:=]|es(?![^\W\d_]))))"
+    rf"|c[oó]digo(?:\s+de\s+{_INTL_SECRET_KIND})?"
+    r"|mot\s+de\s+passe"
+    r"|code\s+(?:d['’]acc[eè]s|secret|confidentiel"
+    r"|de\s+(?:s[eé]curit[eé]|v[eé]rification|confirmation))"
+    r"|pass?wort|kennwort|geheimzahl"
+    r"|(?:zugangs|sicherheits|best[aä]tigungs)-?code)"
+)
+# The longer keyword first: "code d'accès" is one keyword, not a bare "code".
 _KEYWORD = (
-    rf"(?:{_LETTER_BEFORE}(?:(?:[ובלשה]{{1,2}}-?)?{_EN_KEYWORD}"
+    rf"(?:{_LETTER_BEFORE}(?:{_INTL_KEYWORD}"
+    rf"|(?:[ובלשה]{{1,2}}-?)?{_EN_KEYWORD}"
     rf"|{_HE_PREFIX}{_HE_KEYWORD}){_LETTER_AFTER})"
+)
+# "is" and the small words around a keyword in those four languages ("a sua
+# senha é", "la contraseña del wifi es", "Ihr Passwort lautet").
+# Never glued to a digit: "ES2015" and "LA2028" are names, not "es 2015".
+_INTL_LINK = r"(?:(?:é|es|est|ist|lautet)(?!\d))"
+_INTL_FILLER = (
+    rf"(?:{_INTL_LINK}|(?:de|del|do|da|du|la|el|le|para|pour|f[uü]r|tu|su|sua"
+    r"|seu|votre|ihr|mi|mon|mein|meu|minha|nov[oa]|nuev[oa]|nouveau|neues?"
+    r"|tempor[aá]ri[ao]|temporal|temporaire|provis[oó]ri[ao]|provisoire)"
+    r"(?!\d))"
 )
 # Words allowed between a keyword and its number ("הקוד שלי הוא", "code for
 # the gate is"), at most five of them.
@@ -98,7 +141,7 @@ _FILLER_WORD = (
     r"|ה?חדשה?|ה?חד[\s-]?פעמי|ה?סודי"
     r"|[ובלשה]{0,2}(?:דלת|כניסה|בניין|בנין|שער|כספת|אזעקה|מחסן|חניה|חנייה"
     r"|בית|דירה|משרד|מוסך|כרטיס|אשראי|בנק|ויפי|וויפי|אתר|אינטרקום|כספומט"
-    r"|wi-?fi))"
+    rf"|wi-?fi)|{_INTL_FILLER})"
 )
 # Punctuation, chat markup (*bold*, _italic_, ~strike~, `mono`), quotes,
 # brackets, arrows and emoji may sit between the keyword and the number.
@@ -107,6 +150,9 @@ _GAP_CHAR = (r"[\s:=\-–—\"'״׳“”‘’„#(),*_~`«»\[\]<>→⇒➡➜
 _GAP = (rf"(?:{_GAP_CHAR}{{0,8}}{_LETTER_BEFORE}{_FILLER_WORD}{_LETTER_AFTER})"
         rf"{{0,5}}{_GAP_CHAR}{{0,8}}")
 _KEYWORD_RE = re.compile(rf"(?i)(?P<kw>{_KEYWORD})(?P<gap>{_GAP})(?=\d)")
+# The same keyword and gap before a value that may start with a letter.
+_KEYWORD_VALUE_RE = re.compile(
+    rf"(?i)(?P<kw>{_KEYWORD})(?P<gap>{_GAP})(?=[A-Za-z0-9])")
 # A bare "code" / "קוד" is a common word in engineering chatter ("deployed
 # the code to 1200 hosts"), so only a narrow set of words may sit between it
 # and the number: is / the / my..., and places ("code for the gate is").
@@ -118,7 +164,7 @@ _PLACE = (
 )
 _BARE_FILLER = (
     r"(?:is|was|the|my|your|our|הוא|היא|זה|זו|זאת|של|שלי|שלך|שלו|שלה|שלנו"
-    rf"|שלכם|שלהם|ה?חדשה?|ה?סודי|{_PLACE}"
+    rf"|שלכם|שלהם|ה?חדשה?|ה?סודי|{_INTL_LINK}|{_PLACE}"
     rf"|(?:for|to|of)\s+(?:(?:the|my|our|your)\s+)?{_PLACE})"
 )
 _BARE_GAP = re.compile(
@@ -159,8 +205,24 @@ _PUBLIC_CODE_AFTER = re.compile(
     r"|אסמכתא|טיסה|עסקה|תיק|תביעה|יציאה|חיוג|חשבונית|כרטיסיה|בנק|סניף|דואר"
     rf"|סטטוס)|qr){_LETTER_AFTER}"
 )
-_BARE_CODE = re.compile(r"(?i)code|[ובלשמכ]{0,2}קוד")
-_BARE_KEYWORD = re.compile(r"(?i)(?:[ובלשה]{0,2}-?)?code|[ובלשהמכ]{0,3}קוד")
+_BARE_CODE = re.compile(r"(?i)code|c[oó]digo|[ובלשמכ]{0,2}קוד")
+_BARE_KEYWORD = re.compile(
+    r"(?i)(?:[ובלשה]{0,2}-?)?code|c[oó]digo|[ובלשהמכ]{0,3}קוד")
+# A bare English "code" is still a secret's label after one of these ("access
+# code", "gift card code"): what lets a mixed letter-and-digit value after it
+# be taken (see _mixed_end).
+_SECRET_CODE_BEFORE = re.compile(
+    rf"(?i){_LETTER_BEFORE}(?:access|entry|security|verification|confirmation"
+    r"|activation|login|one[- ]time|authentication|recovery|backup|reset"
+    r"|gift\s+card|voucher|redemption)[\s-]*$"
+)
+# A value of letters and digits, in one piece or in dash-joined groups:
+# "Xk7Qp29m", "X7K9-2MQ4-88AB". At least one letter and one digit and 6 to 40
+# characters, so a word, a number and a short label ("B12", "v2") are not one.
+_MIXED_VALUE = re.compile(
+    r"(?=[A-Za-z0-9-]*\d)(?=[A-Za-z0-9-]*[A-Za-z])"
+    r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?![A-Za-z0-9])")
+_HEX_LITERAL = re.compile(r"(?i)0x[0-9a-f]+")
 _PUBLIC_WINDOW = 40  # characters before a keyword checked for a qualifier
 _STATUS_AFTER = re.compile(r"(?i)\s+from\s+(?:the\s+)?(?:server|api|backend)")
 
@@ -190,8 +252,36 @@ def _public_code(text, start, end):
     return bool(_PUBLIC_CODE_AFTER.match(text, end))
 
 
+def _grouped_length(groups, seps, compound):
+    """Length of a code written as equal digit groups, or 0.
+
+    "1234-5678-9012", "123 456 789", "12 34 56 78 90": two or more groups of
+    one size (2 to 6 digits), joined throughout by one dash or one space, 9 to
+    24 digits in all. Up to 8 digits the rules of `_code_end` decide. A phone
+    number ("054-000-0000"), a date and a dashed order id have groups of
+    different sizes and are not this. A shorter last group joined by the same
+    dash belongs to the code ("12345-67890-123").
+    """
+    size = len(groups[0])
+    if (len(groups) < 2 or not 2 <= size <= 6 or compound[0]
+            or seps[0] not in (" ", "-")):
+        return 0
+    count = 1
+    while (count < len(groups) and seps[count - 1] == seps[0]
+           and len(groups[count]) == size and not compound[count]):
+        count += 1
+    if not 9 <= size * count <= 24:
+        return 0
+    length = size * count + count - 1
+    if (seps[0] == "-" and count < len(groups) and seps[count - 1] == "-"
+            and len(groups[count]) < size and not compound[count]):
+        length += 1 + len(groups[count])
+    return length
+
+
 def _code_end(text, start):
-    """End of the 3-8 digit secret code starting at text[start], or None.
+    """End of the secret code starting at text[start], or None: 3 to 8
+    digits, or equal digit groups up to 24 digits (see `_grouped_length`).
 
     A split code is joined only when its groups look like one code: single
     digits ("4 8 2 1", redacted whole even past 8), groups as long as the
@@ -203,14 +293,17 @@ def _code_end(text, start):
     run = _DIGIT_RUN.match(text, start)
     parts = _RUN_SEP.split(run.group(0))
     groups, seps = parts[0::2], parts[1::2]
+    compound = [False] * len(groups)  # part of 17:30, 12/27, 3.12, 1,500
+    for index, sep in enumerate(seps):
+        if sep in "./:,":
+            compound[index] = compound[index + 1] = True
+    grouped = _grouped_length(groups, seps, compound) if seps else 0
     if (len(groups) >= 3 and set(seps) == {"."}
             and all(len(group) == 1 for group in groups)):
         length = len(run.group(0))  # 4.8.2.1
+    elif grouped and not _CURRENCY_AFTER.match(text, start + grouped):
+        length = grouped  # 1234-5678-9012
     else:
-        compound = [False] * len(groups)  # part of 17:30, 12/27, 3.12, 1,500
-        for index, sep in enumerate(seps):
-            if sep in "./:,":
-                compound[index] = compound[index + 1] = True
         if compound[0] or len(groups[0]) > 8:
             return None
         first = len(groups[0])
@@ -247,7 +340,38 @@ def _code_end(text, start):
     return start + length
 
 
+def _mixed_end(text, match):
+    """End of a letter-and-digit value right after a keyword match, or None.
+
+    Only after a keyword that names a secret by itself ("password", "senha",
+    "קוד גישה", "access code"), never a bare "code" or a label like "door",
+    and only across the narrow gap a bare code gets ("is", "the", "my", a
+    place): "the password to server01 is in the vault" keeps its words.
+    """
+    keyword, start = match.group("kw"), match.start("kw")
+    if _LABEL_KEYWORD.fullmatch(keyword):
+        return None
+    if _BARE_KEYWORD.fullmatch(keyword) and not (
+            keyword[-4:].lower() == "code" and _SECRET_CODE_BEFORE.search(
+                text, max(0, start - _PUBLIC_WINDOW), start)):
+        return None
+    if _public_code(text, start, match.end("kw")):
+        return None
+    if not _BARE_GAP.fullmatch(match.group("gap")):
+        return None
+    value = _MIXED_VALUE.match(text, match.end())
+    if not value or _HEX_LITERAL.fullmatch(value.group(0)):
+        return None
+    if not 6 <= sum(char != "-" for char in value.group(0)) <= 40:
+        return None
+    return value.end()
+
+
 def _keyword_spans(text):
+    for match in _KEYWORD_VALUE_RE.finditer(text):
+        end = _mixed_end(text, match)
+        if end is not None:
+            yield match.end(), end
     for match in _KEYWORD_RE.finditer(text):
         keyword = match.group("kw")
         if _public_code(text, match.start("kw"), match.end("kw")):
@@ -433,6 +557,7 @@ def redact_secrets(text):
     value = str(text or "")
     value = _CODE_RE.sub(r"\1[REDACTED]", value)
     value = _CREDENTIAL_RE.sub(r"\1[REDACTED]", value)
+    value = _INTL_CREDENTIAL_RE.sub(r"\1[REDACTED]", value)
     value = _redact_codes(value)
     return _TOKEN_RE.sub("[REDACTED]", value)
 

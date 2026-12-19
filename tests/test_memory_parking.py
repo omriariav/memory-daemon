@@ -65,6 +65,72 @@ def refusal(text):
     return FakeResult("", returncode=1, stderr=text)
 
 
+class SelfLinkRetryTest(unittest.TestCase):
+    """`_self_link_retry`: the same add without the link the store named."""
+
+    ARGS = ["add", "--type", "note", "--title", "t", "--date", DAY,
+            "--source-ids", ROOT, "--follows", "2026-07-27-outcome,older"]
+
+    def test_the_named_target_is_removed_and_the_rest_is_kept(self):
+        args, own = memory_sink._self_link_retry(self.ARGS, refusal(SELF))
+        self.assertEqual(own, "2026-07-27-outcome")
+        self.assertEqual(args, self.ARGS[:-1] + ["older"])
+        self.assertEqual(self.ARGS[-1], "2026-07-27-outcome,older")  # a copy
+
+    def test_the_flag_goes_with_its_last_target(self):
+        only = self.ARGS[:-1] + ["2026-07-27-outcome", "--force-new"]
+        args, own = memory_sink._self_link_retry(only, refusal(SELF))
+        self.assertEqual(args, self.ARGS[:-2] + ["--force-new"])
+
+    def test_anything_else_is_left_alone(self):
+        retry = memory_sink._self_link_retry
+        self.assertIsNone(retry(self.ARGS, FakeResult("✓ updated x\n")))
+        self.assertIsNone(retry(self.ARGS, refusal(NEWER)))
+        self.assertIsNone(retry(self.ARGS[:-2], refusal(SELF)))  # no --follows
+        # a self link the add did not ask for: nothing to take out
+        self.assertIsNone(retry(self.ARGS[:-1] + ["older"], refusal(SELF)))
+        # the success text of another run quoting the refusal is not one
+        self.assertIsNone(retry(self.ARGS, FakeResult(SELF)))
+
+    def test_a_second_self_link_refusal_is_the_named_refusal(self):
+        # One retry only: the store naming another target of the same add
+        # parks as before.
+        results = [refusal(SELF), refusal(
+            "✗ --follows: 'older' cannot follow itself\n")]
+        calls = []
+        routine = {"id": "r", "memory": {
+            "store": "/store", "type": "note", "extract": True}}
+        item = {"id": f"{ROOT}@{DIGEST}", "source_id": ROOT, "title": "t",
+                "date": DAY, "frontmatter": {"related_memory_entries": [
+                    {"id": "2026-07-27-outcome", "type": "note", "date": DAY},
+                    {"id": "older", "type": "note", "date": DAY}]}}
+        extraction = {"worthy": True, "type": "note", "title": "t",
+                      "owner_attention": True, "people": [], "tags": ["x"],
+                      "follows": ["2026-07-27-outcome", "older"], "body": "b"}
+
+        def fake_cli(store, args, stdin_text=None, timeout=120):
+            calls.append(list(args))
+            return results.pop(0)
+
+        memory_sink._slug_cache.clear()
+        memory_sink._slug_cache["/store"] = set()
+        with mock.patch.object(memory_sink, "_extract",
+                               return_value=extraction), \
+                mock.patch.object(memory_sink, "_cli", side_effect=fake_cli), \
+                mock.patch.object(
+                    memory_sink, "_authenticated_identity",
+                    return_value={"email": None, "person": None,
+                                  "safe": False}), \
+                mock.patch.object(memory_sink.subprocess, "run",
+                                  return_value=FakeResult()), \
+                mock.patch.object(memory_sink, "log"):
+            with self.assertRaises(memory_sink.MemoryRefused) as ctx:
+                memory_sink.capture(routine, item, "s")
+        self.assertEqual(ctx.exception.kind, "follows_self")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][calls[1].index("--follows") + 1], "older")
+
+
 class OutcomeRetryTest(unittest.TestCase):
     def setUp(self):
         memory_sink._slug_cache.clear()
@@ -304,6 +370,16 @@ class FakeStore:
         (self.dir / f"{front['id']}.md").write_text(
             f"---\n{yaml.safe_dump(front)}---\n{body}\n")
 
+    @staticmethod
+    def pick_target(matches, etype, is_open):
+        """The entry a typed add acts on, or None for a new one."""
+        target = next((m for m in matches if m["type"] == etype), None)
+        target = target or next((m for m in matches if is_open(m)), None)
+        if not target and matches and all(
+                m["type"] == "note" for m in matches):
+            target = matches[0]
+        return target
+
     def cli(self, store, args, stdin_text=None, timeout=120):
         self.calls.append(list(args))
         assert args[0] == "add"
@@ -318,15 +394,10 @@ class FakeStore:
         def is_open(e):
             return e["type"] in self.OPEN and e["id"] not in followed
 
-        target = None
         matches = sorted(
             (e for e in entries if set(e.get("source_ids") or []) & set(sids)),
             key=lambda e: (e["date"], e["id"]))
-        if matches:
-            target = next((m for m in matches if m["type"] == etype), None)
-            target = target or next((m for m in matches if is_open(m)), None)
-            if not target and all(m["type"] == "note" for m in matches):
-                target = matches[0]
+        target = self.pick_target(matches, etype, is_open)
         out = ""
         if target:
             via = next(s for s in sids if s in target["source_ids"])
@@ -372,6 +443,15 @@ class FakeStore:
             front["follows"] = follows
         self.write(front, stdin_text or "")
         return FakeResult(out + f"✓ created {new_id}\n")
+
+
+class SourceIdOnlyStore(FakeStore):
+    """A store checkout from before the `--type` rules: the first entry that
+    carries a given source id is the target, whatever its type."""
+
+    @staticmethod
+    def pick_target(matches, etype, is_open):
+        return matches[0] if matches else None
 
 
 class ChatDayRoutingTest(unittest.TestCase):
@@ -512,6 +592,75 @@ class ChatDayRoutingTest(unittest.TestCase):
         self.assertEqual(out["memory_entry_id"], outcome)
         add = self.store.calls[-1]
         self.assertEqual(add[add.index("--follows") + 1], older)
+
+    def settle_with_a_decision(self):
+        """A todo, and the decision that settled it as the day's outcome."""
+        todo = self.capture("a" * 16, "todo", "Pay invoice")["memory_entry_id"]
+        outcome = self.capture(DIGEST, "decision", "Invoice approved")
+        self.assertEqual(outcome["memory_source_id"], f"{ROOT}:{DIGEST}")
+        return todo, outcome["memory_entry_id"]
+
+    def test_another_type_than_the_stored_outcome_is_a_sibling_that_follows_it(
+            self):
+        # The model answers `note` for a day whose outcome entry is a
+        # decision: the store splits a note off beside it, and a follows link
+        # from the note to the decision is a real link.
+        todo, outcome = self.settle_with_a_decision()
+        calls = len(self.store.calls)
+        out = self.capture(
+            LATER, "note", "Receipt sent",
+            related=[self.offered(outcome, "decision")], follows=[outcome])
+        self.assertEqual(out["memory"], "created")
+        self.assertNotEqual(out["memory_entry_id"], outcome)
+        self.assertEqual(self.entry(out["memory_entry_id"])["follows"],
+                         [outcome])
+        self.assertEqual(self.entry(outcome)["type"], "decision")
+        self.assertEqual(len(self.store.calls), calls + 1)  # no second add
+
+    def test_a_store_that_matches_by_source_id_alone_is_not_parked(self):
+        # The same capture on a store checkout without the --type rules: it
+        # resolves the add to the decision itself and refuses the self link.
+        # Before, that parked the day's new version as `follows_self`.
+        self.store = SourceIdOnlyStore(Path(self.tmp.name) / "old")
+        self.routine["memory"]["store"] = str(self.store.root)
+        memory_sink._slug_cache[str(self.store.root)] = set()
+        todo, outcome = self.settle_with_a_decision()
+        older = "2026-07-01-earlier-note"
+        self.store.seed(older, "note", ["manual:y"], date="2026-07-01",
+                        tags=["manual"])
+        calls = len(self.store.calls)
+        out = self.capture(
+            LATER, "note", "Receipt sent",
+            related=[self.offered(outcome, "decision"), self.offered(older)],
+            follows=[outcome, older])
+        self.assertEqual(out["memory"], "updated")
+        self.assertEqual(out["memory_entry_id"], outcome)
+        first, second = self.store.calls[calls:]
+        self.assertEqual(first[first.index("--follows") + 1],
+                         f"{outcome},{older}")
+        # the same add, minus the one link the store named
+        self.assertEqual(second[second.index("--follows") + 1], older)
+        self.assertEqual(
+            [a for i, a in enumerate(first)
+             if i != first.index("--follows") + 1],
+            [a for i, a in enumerate(second)
+             if i != second.index("--follows") + 1])
+        self.assertEqual(sorted(self.entry(outcome)["follows"]),
+                         sorted([todo, older]))
+        self.assertEqual(self.ids(), sorted([todo, outcome, older]))
+
+    def test_the_only_follows_target_being_the_entry_itself_drops_the_flag(
+            self):
+        self.store = SourceIdOnlyStore(Path(self.tmp.name) / "old")
+        self.routine["memory"]["store"] = str(self.store.root)
+        memory_sink._slug_cache[str(self.store.root)] = set()
+        todo, outcome = self.settle_with_a_decision()
+        out = self.capture(
+            LATER, "note", "Receipt sent",
+            related=[self.offered(outcome, "decision")], follows=[outcome])
+        self.assertEqual(out["memory"], "updated")
+        self.assertNotIn("--follows", self.store.calls[-1])
+        self.assertEqual(self.entry(outcome)["follows"], [todo])
 
     def test_a_refresh_of_an_ordinary_entry_never_follows_itself(self):
         # The guard is general: any add that rewrites an entry in place
