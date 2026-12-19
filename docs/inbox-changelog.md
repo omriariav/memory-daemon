@@ -7,6 +7,12 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+## [0.16.3] - 2026-12-19
+
+### Fixed
+
+- Every headless routine stopped with "unexpected built-in tool(s) visible: SavePlugin" after a Claude Code update added the SavePlugin built-in. SavePlugin is now on the disallowed list, so it is removed before the visibility check.
+
 ## [0.16.2] - 2026-12-15
 
 ### Fixed

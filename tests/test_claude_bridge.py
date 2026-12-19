@@ -1707,3 +1707,8 @@ class ClaudeProviderConfigTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SavePluginDisallowedTest(unittest.TestCase):
+    def test_saveplugin_is_on_the_disallowed_list(self):
+        self.assertIn("SavePlugin", claude_bridge.DEFAULT_DISALLOWED_TOOLS.split(","))
