@@ -48,6 +48,8 @@ DEFAULT_URGENT_RULES = (
     {"source": "daemon", "key_prefix": "connector:"},
     {"source": "daemon", "key_prefix": "attention:"},
     {"source": "daemon", "key_prefix": "invalid:"},
+    # Every Claude routine is refused at once (see alerts.builtin_conditions).
+    {"source": "daemon", "key_prefix": "new-builtin:"},
 )
 
 # Run states a routine passes through without being at fault: an alert that
@@ -507,6 +509,7 @@ CAUSE_LABELS = {
     "connector_auth": "connector sign-in expired",
     "connector_down": "connector not answering",
     "tool_error": "connector tool error",
+    "new_builtin": "Claude Code added a built-in tool",
     "memory_duplicate": "memory duplicate check failed",
     "meeting_match": "meeting could not be matched",
     "budget": "budget cap reached",

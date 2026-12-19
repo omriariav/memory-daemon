@@ -316,7 +316,9 @@ class CallToolsTest(BridgeBase):
         self.assertIn("Bash", value("--disallowedTools").split(","))
         self.assertEqual(value("--allowedTools"),
                          f"ToolSearch,{TOOL_B},{TOOL_A}")
-        self.assertNotIn("--tools", argv)
+        # an explicit allowlist of built-ins: one a CLI update adds is not loaded
+        self.assertEqual(argv.count("--tools"), 1)
+        self.assertEqual(value("--tools"), "Glob,Grep,Read,ToolSearch")
         self.assertNotIn("--append-system-prompt", argv)
         settings = json.loads((self.stub_dir / "settings-1.json").read_text())
         hook = settings["hooks"]["PreToolUse"][0]
@@ -500,6 +502,12 @@ class CallToolsTest(BridgeBase):
         with self.assertRaises(claude_bridge.BridgeError) as ctx:
             self.call()
         self.assertIn("NewShinyTool", str(ctx.exception))
+        # the guard still fails closed with the allowlist flag on the command
+        self.assertIn("--tools", self.argv())
+        # the usage log carries the text alerts.builtin_conditions reads back
+        self.assertEqual(
+            self.usage_lines()[-1]["outcome"],
+            "error: unexpected built-in tool(s) visible: NewShinyTool")
 
     def test_non_success_subtype_fails(self):
         for subtype, is_error in (("error_max_turns", False), ("success", True)):
@@ -708,6 +716,8 @@ class McpConfigTest(BridgeBase):
                          f"ToolSearch,{TOOL_A}")
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
         self.assertIn("Bash", argv[argv.index("--disallowedTools") + 1].split(","))
+        self.assertEqual(argv[argv.index("--tools") + 1],
+                         claude_bridge.BUILTIN_TOOLS_ARG)
         self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
         settings_doc = json.loads((self.stub_dir / "settings-1.json").read_text())
         self.assertIn("claude_bridge_hook.py",
@@ -1340,7 +1350,9 @@ class CompleteTest(BridgeBase):
         self.assertEqual(argv[argv.index("--allowedTools") + 1], "")
         self.assertEqual(argv[argv.index("--append-system-prompt") + 1],
                          claude_bridge.NO_TOOLS_NOTE)
-        self.assertNotIn("--tools", argv)
+        # never empty: `--tools ""` made the CLI hang (see NO_TOOLS_NOTE)
+        self.assertEqual(argv[argv.index("--tools") + 1],
+                         "Glob,Grep,Read,ToolSearch")
         self.assertEqual(argv[argv.index("--max-turns") + 1], "1")
         self.assertIn(SECRET_PROMPT, (self.stub_dir / "stdin-1.txt").read_text())
         self.assertNotIn(SECRET_PROMPT, " ".join(argv))
@@ -1705,10 +1717,77 @@ class ClaudeProviderConfigTest(unittest.TestCase):
         self.assertEqual(self._problems("gmail"), [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SavePluginDisallowedTest(unittest.TestCase):
     def test_saveplugin_is_on_the_disallowed_list(self):
         self.assertIn("SavePlugin", claude_bridge.DEFAULT_DISALLOWED_TOOLS.split(","))
+
+
+# A CLI whose update added a built-in ("BrandNewTool") that no list names. Like
+# the real one, it loads only what `--tools` names when the flag is given, and
+# never what `--disallowedTools` names.
+NEW_BUILTIN_STUB = textwrap.dedent(
+    """\
+    #!%(python)s
+    import json, sys
+    argv = sys.argv[1:]
+    sys.stdin.read()
+    builtins = ["ToolSearch", "Read", "Glob", "Grep", "Bash", "BrandNewTool"]
+    def value(flag):
+        return argv[argv.index(flag) + 1] if flag in argv else None
+    if value("--tools") is not None:
+        builtins = [t for t in builtins if t in value("--tools").split(",")]
+    denied = (value("--disallowedTools") or "").split(",")
+    builtins = [t for t in builtins if t not in denied]
+    for event in (
+        {"type": "system", "subtype": "init", "tools": builtins},
+        {"type": "result", "subtype": "success", "is_error": False,
+         "num_turns": 1, "duration_ms": 5, "total_cost_usd": 0.01,
+         "usage": {"input_tokens": 1, "output_tokens": 1},
+         "permission_denials": [], "result": "the summary"},
+    ):
+        print(json.dumps(event))
+    """
+)
+
+
+class BuiltinAllowlistTest(BridgeBase):
+    def setUp(self):
+        super().setUp()
+        self.stub.write_text(NEW_BUILTIN_STUB % {"python": sys.executable})
+
+    def complete(self):
+        return claude_bridge.complete(
+            SECRET_PROMPT, model="sonnet", base_dir=self.base)
+
+    def test_a_builtin_a_cli_update_adds_is_not_loaded(self):
+        self.assertEqual(self.complete(), "the summary")
+        self.assertEqual(self.usage_lines()[-1]["outcome"], "ok")
+
+    def test_without_the_allowlist_flag_the_same_cli_is_refused(self):
+        # What happened on every CLI update before the flag: the deny list
+        # does not name the new built-in, so it is visible and the run stops.
+        build = claude_bridge._build_command
+
+        def without_flag(*args, **kwargs):
+            cmd = build(*args, **kwargs)
+            at = cmd.index("--tools")
+            return cmd[:at] + cmd[at + 2:]
+
+        with mock.patch.object(claude_bridge, "_build_command", without_flag):
+            with self.assertRaises(claude_bridge.BridgeError) as ctx:
+                self.complete()
+        self.assertEqual(
+            str(ctx.exception),
+            claude_bridge.UNEXPECTED_BUILTIN_ERROR + "BrandNewTool")
+
+    def test_the_allowlist_is_exactly_the_allowed_builtins(self):
+        listed = claude_bridge.BUILTIN_TOOLS_ARG.split(",")
+        self.assertEqual(set(listed), claude_bridge.ALLOWED_BUILTINS)
+        self.assertEqual(len(listed), len(set(listed)))
+        self.assertTrue(all(listed))  # never empty: see NO_TOOLS_NOTE
+        self.assertFalse(set(listed) & set(
+            claude_bridge.DEFAULT_DISALLOWED_TOOLS.split(",")))
+
+
+if __name__ == "__main__":
+    unittest.main()
