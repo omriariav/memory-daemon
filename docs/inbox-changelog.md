@@ -7,6 +7,20 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+### Added
+
+- A `new-builtin:` alert (the daemon's one alert for "Claude Code added a built-in tool; Claude routines are paused") is urgent by default, and its cause reads "Claude Code added a built-in tool" in the alert thread, the Health view and the health strip.
+
+### Changed
+
+- The AI summary and every other bridge call start the CLI with an explicit allowlist of built-in tools (`--tools Glob,Grep,Read,ToolSearch`), so a built-in that a Claude Code update adds is not loaded and no longer stops the call with "unexpected built-in tool(s) visible".
+
+## [0.16.3] - 2026-12-19
+
+### Fixed
+
+- Every headless routine stopped with "unexpected built-in tool(s) visible: SavePlugin" after a Claude Code update added the SavePlugin built-in. SavePlugin is now on the disallowed list, so it is removed before the visibility check.
+
 ## [0.16.2] - 2026-12-15
 
 ### Fixed

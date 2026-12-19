@@ -263,11 +263,14 @@ sources:
     email_require_label: null    # e.g. MY_LABEL
     # Rules that put an event in the Urgent section; an event matching any
     # rule is urgent. All keys inside one rule must match. Omit `urgent` for
-    # the default (budget-hit:, connector:, attention: alerts).
+    # the default (budget-hit:, connector:, attention:, invalid: and
+    # new-builtin: alerts).
     urgent:
       - {source: daemon, key_prefix: "budget-hit:"}
       - {source: daemon, key_prefix: "connector:"}
       - {source: daemon, key_prefix: "attention:"}
+      - {source: daemon, key_prefix: "invalid:"}
+      - {source: daemon, key_prefix: "new-builtin:"}
       - {source: gcal, kind: cancel, starts_within_h: 24}
       # - {source: gmail, title_regex: "(?i)\\burgent\\b"}
     # Rule keys: source, kind, key_prefix (alerts), title_regex, starts_within_h

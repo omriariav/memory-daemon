@@ -5,10 +5,12 @@ of MCP connector tools and returns the tool results parsed from the stream, neve
 the model's own restatement (models hallucinate tool output as plain text).
 `complete` is a no-tools completion used as an LLM provider.
 
-Enforcement is layered: a PreToolUse hook (claude_bridge_hook.py) allows only the
-allowlisted calls, risky built-ins are disallowed, and every tool_use in the
-stream is re-checked here with the same decide(): an off-allowlist call, a call
-that ran despite failing its pins, or an unknown built-in fails the run closed.
+Enforcement is layered: the CLI loads only an explicit allowlist of built-ins
+(`--tools`), risky built-ins are also disallowed by name, a PreToolUse hook
+(claude_bridge_hook.py) allows only the allowlisted calls, and every tool_use in
+the stream is re-checked here with the same decide(): an off-allowlist call, a
+call that ran despite failing its pins, or an unknown built-in fails the run
+closed.
 Hook-denied calls (e.g. a model poking at Read) never contribute results and
 only bump a denial count; the run is judged on its required tool results.
 BridgeError messages carry only kinds, subtypes, exit codes, tool
@@ -52,20 +54,35 @@ def intent_sentence(text):
 
 HOOK_PATH = Path(__file__).with_name("claude_bridge_hook.py")
 
-# Built-ins removed so only ToolSearch, Read, Glob and Grep stay visible. The
-# hook denies Read/Glob/Grep too; this list is the first layer, not the only one.
+# Built-ins removed by name. Since `--tools` (BUILTIN_TOOLS_ARG below) this is
+# the second layer: the CLI is started with an explicit allowlist, so a
+# built-in that a CLI update adds is never loaded and needs no entry here. The
+# list still names every built-in known to be risky, in case the allowlist
+# flag is ever ignored. The hook denies Read/Glob/Grep too.
 DEFAULT_DISALLOWED_TOOLS = (
     "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent,CronCreate,"
     "CronDelete,CronList,RemoteTrigger,DesignSync,PushNotification,Monitor,"
     "EnterWorktree,ExitWorktree,SendMessage,ListAgents,Workflow,PublishPlugin,"
     "ShareOnboardingGuide,ScheduleWakeup,ReportFindings,TaskStop,McpTaskCheck,"
+    "SavePlugin,"
     # Generic MCP resource readers appear once connectors attach; they could
     # read any connector's resources, so they are removed too.
     "ListMcpResourcesTool,ReadMcpResourceDirTool,ReadMcpResourceTool"
 )
-# A built-in outside this set showing up in init means a new CLI version added
-# one; refuse rather than run with an unreviewed capability.
+# The only built-ins a run may see. A built-in outside this set showing up in
+# init means the CLI loaded one in spite of `--tools`; refuse rather than run
+# with an unreviewed capability.
 ALLOWED_BUILTINS = {"ToolSearch", "Read", "Glob", "Grep"}
+# The value of `--tools`: the CLI loads these built-ins and no other, so a new
+# CLI version cannot add one to a run (a deny list alone made every CLI update
+# with a new built-in stop every run until the list was edited). MCP tools are
+# not built-ins and stay governed by `--mcp-config`. Sorted, so the command
+# line is stable.
+BUILTIN_TOOLS_ARG = ",".join(sorted(ALLOWED_BUILTINS))
+# Start of the error for a built-in outside ALLOWED_BUILTINS in init; the
+# tool names follow, joined by ", ". alerts.builtin_conditions reads it back
+# from the usage log.
+UNEXPECTED_BUILTIN_ERROR = "unexpected built-in tool(s) visible: "
 SEARCH_TOOL = "ToolSearch"
 # Result subtypes where the CLI stopped on a limit rather than failing; with
 # accept_partial the results collected so far may still be used.
@@ -517,8 +534,9 @@ def _write_private(path, text):
         handle.write(text)
 
 
-# A plain completion still shows the model the built-in tools (disabling them
-# all with `--tools ""` makes the CLI hang once the model reaches for one).
+# A plain completion still shows the model the built-ins of ALLOWED_BUILTINS
+# (disabling them all with `--tools ""` made the CLI hang once the model
+# reached for one, so the allowlist is never empty).
 # Shown Grep/Bash and untrusted text, smaller models try them, get denied and
 # burn their only turn, so completions say up front that no tool exists.
 NO_TOOLS_NOTE = (
@@ -653,6 +671,7 @@ def _build_command(model, settings_path, allowed, max_turns, max_budget_usd,
         "--verbose",
         "--setting-sources", "",
         "--settings", str(settings_path),
+        "--tools", BUILTIN_TOOLS_ARG,
         "--disallowedTools", disallowed,
         "--permission-mode", "dontAsk",
         "--no-session-persistence",
@@ -961,8 +980,7 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
                 )
                 if extra:
                     raise BridgeError(
-                        f"unexpected built-in tool(s) visible: {', '.join(extra)}"
-                    )
+                        UNEXPECTED_BUILTIN_ERROR + ", ".join(extra))
             elif kind == "assistant":
                 for block in _content_blocks(event):
                     if block.get("type") != "tool_use":

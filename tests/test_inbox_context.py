@@ -585,7 +585,7 @@ class BridgeNoToolsTest(unittest.TestCase):
         self.assertEqual(self.value("--setting-sources"), "")
         self.assertIn("--disable-slash-commands", self.seen["cmd"])
         self.assertEqual(self.seen["connect_delay"], 0)
-        self.assertNotIn("--tools", self.seen["cmd"])
+        self.assertEqual(self.value("--tools"), "Glob,Grep,Read,ToolSearch")
 
     def test_the_prompt_is_stdin_never_argv(self):
         self.run_summary(stream(INIT, result()))
