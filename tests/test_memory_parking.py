@@ -108,7 +108,10 @@ class SelfLinkRetryTest(unittest.TestCase):
     def test_a_second_self_link_refusal_is_the_named_refusal(self):
         # One retry only: the store naming another target of the same add
         # parks as before.
+        # (the second refusal carries its match line too, so only the
+        # one-retry rule stops a third add)
         results = [refusal(SELF), refusal(
+            "↻ matches existing older via x\n"
             "✗ --follows: 'older' cannot follow itself\n")]
         calls = []
         routine = {"id": "r", "memory": {
