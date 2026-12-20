@@ -13,6 +13,8 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ### Fixed
 
+- **The `new-builtin:` alert is urgent whatever the config says, and for as long as it is active.** A custom `urgent:` list replaces the defaults, so a config written before the alert existed (one copied from `inbox.example.yaml`, for example) listed it under FYI; and after `alert_urgent_max_age_h` (6 hours) it dropped to FYI while the `attention:` alerts it stands for stayed unsent. It is now urgent with any `urgent` list, and it does not age out of urgent while `state/alerts.json` lists it as active. Once the daemon clears it, it is resolved like any other alert.
+- **The `new-builtin:` row names the tools the daemon names now.** The alert has one key (`new-builtin:cli`), and a later refusal that names another tool sends no second event. The daemon keeps the current text in `state/alerts-builtin.json`; the inbox shows it on the active row (title, cause, since, remedy), watches the file, and keeps the row's id and time, so a done or ack mark stays. A row that had no event of its own (the key of an earlier daemon version was renamed) reads the same text in place of `Alert active: new-builtin:cli`.
 - **A reply landing on top of a thread no longer moves the reader twice as far.** In newest-first order the thread pane keeps your place when a message arrives by shifting the scroll position by the added height. One redraw draws the pane twice, and when the second drawing came before the first one's layout, both shifted it: the view jumped down by one extra message height. The two drawings now share one correction. This was also the cause of the CI failure of `test_a_new_message_on_top_keeps_the_readers_place` (#215).
 
 ### Changed

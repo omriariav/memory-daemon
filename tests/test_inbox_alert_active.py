@@ -306,5 +306,188 @@ class ActiveAlertTest(unittest.TestCase):
         self.assertEqual(item["id"], f"events:alert-active:attention:a@{int(NOW - 3 * 3600)}")
 
 
+BUILTIN = "new-builtin:cli"
+PAUSED = "; Claude routines are paused until it is reviewed"
+
+
+class CoveringAlertTest(unittest.TestCase):
+    """`new-builtin:` stands for the `attention:` alerts of the routines it
+    stops (issue 216): urgent whatever the config, for as long as it is
+    active, and worded as the daemon words it now."""
+
+    # the fixture of ActiveAlertTest, without running its tests again
+    setUp = ActiveAlertTest.setUp
+    events = ActiveAlertTest.events
+    active = ActiveAlertTest.active
+    load = ActiveAlertTest.load
+    thread = staticmethod(ActiveAlertTest.thread)
+
+    # a config written before the alert existed: the list replaces the defaults
+    CUSTOM = [{"source": "daemon", "key_prefix": "attention:"},
+              {"source": "gcal", "kind": "cancel", "starts_within_h": 24}]
+
+    def builtin_event(self, ago_h, tools=("NewTool",)):
+        return events.build(
+            "daemon", "alert", None, f"daemon:{BUILTIN}",
+            f"Claude Code added built-in {', '.join(tools)}{PAUSED}", [],
+            ts=iso(-ago_h), details={
+                "key": BUILTIN, "cause": "new_builtin", "tools": list(tools),
+                "since": iso(-ago_h), "remedy": "review the tool"})
+
+    def record(self, doc):
+        (self.base / "state" / "alerts-builtin.json").write_text(
+            json.dumps(doc))
+
+    def live(self, tools, key=BUILTIN, ago_h=2):
+        self.record({"active": {
+            "key": key,
+            "message": f"Claude Code added built-in {', '.join(tools)}{PAUSED}",
+            "details": {"cause": "new_builtin", "tools": list(tools),
+                        "since": iso(-ago_h), "remedy": "review both tools"}}})
+
+    def test_it_is_urgent_with_a_custom_urgent_list(self):
+        self.events([self.builtin_event(1),
+                     alert_event("connector:srv", 1)])
+        self.active({BUILTIN: iso(-1), "connector:srv": iso(-1)})
+        got = self.load(rules=self.CUSTOM)
+        self.assertEqual(
+            (got[BUILTIN]["section"], got[BUILTIN]["urgency"]),
+            ("urgent", "urgent"))
+        self.assertEqual(got["connector:srv"]["section"], "fyi")  # the list rules
+        cfg = settings.validate({"sources": [
+            {"type": "events", "urgent": self.CUSTOM}]})
+        self.assertEqual(cfg["sources"][0]["urgent"], self.CUSTOM)
+        (unit,) = [u for u in sources.make_units(cfg, self.base)
+                   if u.name == "events"]
+        (res,) = unit.run(NOW, False)
+        self.assertEqual({i["meta"]["key"]: i["section"] for i in res.items},
+                         {BUILTIN: "urgent", "connector:srv": "fyi"})
+
+    def test_an_empty_urgent_list_still_leaves_it_urgent(self):
+        item = sources.event_to_item(self.builtin_event(1), NOW, rules=[])
+        self.assertEqual(item["section"], "urgent")
+        other = sources.event_to_item(alert_event("attention:a", 1), NOW,
+                                      rules=[])
+        self.assertEqual(other["section"], "fyi")
+
+    def test_it_stays_urgent_past_the_age_limit_while_it_is_active(self):
+        self.events([self.builtin_event(30),
+                     alert_event("attention:a", 30, routine="a")])
+        self.active({BUILTIN: iso(-30), "attention:a": iso(-30)})
+        got = self.load()
+        self.assertEqual(got[BUILTIN]["section"], "urgent")
+        self.assertEqual(got["attention:a"]["section"], "fyi")  # the age rule
+        self.assertEqual(self.load(alert_max_age_h=1)[BUILTIN]["section"],
+                         "urgent")
+
+    def test_an_active_one_older_than_the_window_is_still_urgent(self):
+        self.events([self.builtin_event(6 * DAY_H)])
+        self.active({BUILTIN: iso(-6 * DAY_H)})
+        self.assertEqual(self.load(rules=self.CUSTOM)[BUILTIN]["section"],
+                         "urgent")
+
+    def test_once_cleared_it_is_resolved_and_ages_like_any_alert(self):
+        self.events([self.builtin_event(30)])
+        self.active({"attention:other": iso(-1)})
+        item = self.load()[BUILTIN]
+        self.assertEqual(item["section"], "fyi")
+        self.assertTrue(item["meta"]["resolved"])
+        # an unknown alerts.json: only the age rule is left
+        (self.base / "state" / "alerts.json").write_text("not json")
+        self.assertEqual(self.load()[BUILTIN]["section"], "fyi")
+        self.assertEqual(self.load(alert_max_age_h=48)[BUILTIN]["section"],
+                         "urgent")
+
+    def test_the_row_reads_as_the_daemon_words_it_now(self):
+        self.events([self.builtin_event(2)])
+        self.active({BUILTIN: iso(-2)})
+        before = self.load()[BUILTIN]
+        self.assertEqual(before["gist"],
+                         "Claude Code added built-in NewTool" + PAUSED)
+        self.live(["NewTool", "OtherTool"])
+        item = self.load()[BUILTIN]
+        self.assertEqual(
+            item["gist"],
+            "Claude Code added built-in NewTool, OtherTool" + PAUSED)
+        self.assertEqual(item["meta"]["title"], item["gist"])
+        self.assertEqual(self.thread(item)["remedy"]["text"],
+                         "review both tools")
+        # the same row: its id and time are the episode's, not the rewording's
+        self.assertEqual((item["id"], item["ts"]), (before["id"], before["ts"]))
+        self.assertEqual(item["id"],
+                         f"events:alert-active:{BUILTIN}@{int(NOW - 2 * 3600)}")
+        self.assertEqual(item["section"], "urgent")
+        self.assertEqual(itm.validate_item(item), [])
+
+    def test_a_row_with_no_event_gets_the_daemons_text(self):
+        # the key of an earlier version was renamed: no event carries this one
+        self.active({BUILTIN: iso(-2)})
+        self.assertEqual(self.load()[BUILTIN]["gist"],
+                         f"Alert active: {BUILTIN}")
+        self.live(["NewTool"])
+        item = self.load()[BUILTIN]
+        self.assertEqual(item["gist"],
+                         "Claude Code added built-in NewTool" + PAUSED)
+        self.assertEqual(item["meta"]["cause"], "new_builtin")
+        self.assertEqual(self.thread(item)["cause"]["text"],
+                         "Claude Code added a built-in tool")
+
+    def test_the_record_is_used_for_its_own_active_key_only(self):
+        self.events([self.builtin_event(2),
+                     alert_event("attention:a", 2, routine="a")])
+        self.live(["NewTool", "OtherTool"], key="attention:a")
+        self.active({BUILTIN: iso(-2), "attention:a": iso(-2)})
+        got = self.load()
+        self.assertEqual(got["attention:a"]["gist"],
+                         "Claude Code added built-in NewTool, OtherTool"
+                         + PAUSED)  # whatever key the daemon names
+        self.assertEqual(got[BUILTIN]["gist"],
+                         "Claude Code added built-in NewTool" + PAUSED)
+        # not active: the record is left alone (the daemon removes it)
+        self.live(["NewTool", "OtherTool"])
+        self.active({"attention:a": iso(-2)})
+        self.assertEqual(self.load()[BUILTIN]["gist"],
+                         "Claude Code added built-in NewTool" + PAUSED)
+
+    def test_a_malformed_record_changes_nothing(self):
+        self.events([self.builtin_event(2)])
+        self.active({BUILTIN: iso(-2)})
+        want = "Claude Code added built-in NewTool" + PAUSED
+        for doc in ("not json", [], {}, {"active": None}, {"active": []},
+                    {"active": {"key": BUILTIN, "message": " ",
+                                "details": {}}},
+                    {"active": {"key": BUILTIN, "message": "x",
+                                "details": []}},
+                    {"active": {"key": 7, "message": "x", "details": {}}}):
+            with self.subTest(doc=doc):
+                self.record(doc)
+                item = self.load()[BUILTIN]
+                self.assertEqual(item["gist"], want)
+                self.assertEqual(item["section"], "urgent")
+
+    def test_text_from_the_record_is_cleaned_like_an_event_title(self):
+        self.events([self.builtin_event(2)])
+        self.active({BUILTIN: iso(-2)})
+        self.record({"active": {"key": BUILTIN,
+                                "message": "two\nlines \x1b[31mred",
+                                "details": {"remedy": "a\tb", "cause": 5}}})
+        item = self.load()[BUILTIN]
+        self.assertNotIn("\n", item["gist"])
+        self.assertNotIn("\x1b", item["gist"])
+        self.assertEqual(itm.validate_item(item), [])
+
+    def test_a_reeval_keeps_the_text_it_read(self):
+        self.events([self.builtin_event(2)])
+        self.active({BUILTIN: iso(-2)})
+        self.live(["NewTool", "OtherTool"])
+        cfg = settings.validate({})
+        (unit,) = [u for u in sources.make_units(cfg, self.base)
+                   if u.name == "events"]
+        unit.run(NOW, False)
+        (self.base / "state" / "alerts-builtin.json").unlink()
+        (res,) = unit.reeval(NOW + 60)
+        self.assertIn("OtherTool", res.items[0]["gist"])
+
+
 if __name__ == "__main__":
     unittest.main()

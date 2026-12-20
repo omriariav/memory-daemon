@@ -235,7 +235,7 @@ class UnitsTest(TmpBase):
         state = self.base / "state"
         self.assertEqual(units["events"].watch(), [
             str(state / "events.jsonl"), str(state / "events.jsonl.1"),
-            str(state / "alerts.json")])
+            str(state / "alerts.json"), str(state / "alerts-builtin.json")])
         self.assertEqual(units["events.invites"].watch(),
                          [str(state / "calendar-snapshot.json")])
 
