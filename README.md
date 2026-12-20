@@ -3115,20 +3115,47 @@ model. Three config-driven guards, all safe by default:
     run. So such a stop (`claude run failed: result subtype
     error_max_budget_usd`, or `error_max_turns`) is counted per candidate id:
     the first leaves an `analyze_error` row (`analyze_attempts: 1`) that the
-    next run retries once (a Gmail thread is tried again from the ledger even
-    when its query lists it no more), and the second parks the candidate
+    next run tries again (every source lists such a row again; a Gmail
+    thread is tried again from the ledger even when its query lists it no
+    more), and the second parks the candidate at the end of that run
     (`memory_parked_reason: analyze stopped (error_max_budget_usd)`,
     `memory_parked_stage: analyze`), whatever `max_error_attempts` and the
     30 minutes say. A parked candidate is skipped from the next run on, so
-    its source's cursor moves again. The log shows `PARKED id=... (the model
-    call stopped on error_max_budget_usd 2 times); not retried`. To capture
-    it after all, raise `analyze.max_budget_usd` for the routine and run
-    `retry-parked`; to drop it, exclude it in the source's query. The same
-    stop in the memory sink's own model call parks at two attempts as well
-    (`model call stopped (...)`). Any other failure of a model call is not
-    counted by this rule and is retried as before. A row parked at the
-    analyze step never reached a `memory add`, so it is not part of a
-    `memory-adds:` streak.
+    its source's cursor moves again. The log shows `PARKED id=... (analyze
+    stopped (error_max_budget_usd), 2 stop(s)); not retried`.
+    - **When every call stops, it is the setting.** Two or more candidates
+      of a routine stopping in one run, with not one analyze call of that
+      routine succeeding, points at the limit (a budget set too low) and not
+      at the candidates. Those stops are not counted and nothing parks: the
+      log says `treated as a setting problem (check analyze.max_budget_usd),
+      not counted`, the run reports the errors (so the cursor is held and
+      the routine's attention alert fires), and the backlog is captured once
+      the setting is fixed. This is bounded, because a few large items
+      arriving alone look the same: a candidate parks as `repeated stop
+      (...)` once its uncounted stops have cost about 1 USD (each run adds
+      the `analyze.max_budget_usd` then in force: 4 runs at the default
+      0.25, 100 at 0.01, and never fewer than 2 runs whatever the budget),
+      or after `max_error_attempts` such runs over 24 hours, whichever comes
+      first. A candidate that already has a counted stop keeps counting. A
+      handler that sets its own budget or model is judged by its own calls;
+      handlers that share the routine's are judged together.
+    - **A run that ends early counts nothing.** A stop is counted at the
+      end of its run. If the run is killed before that, the row keeps
+      `analyze_unsettled: true` and that stop is later kept as an uncounted
+      one, so a killed run never parks a backlog early; the 1 USD bound
+      still applies.
+    - **Bringing a parked one back.** Raise `analyze.max_budget_usd` for the
+      routine and run `retry-parked`; to drop the item, exclude it in the
+      source's query. `retry-parked` can re-drive `gmail`, `mila`,
+      `whatsapp` and `mi` items only. Every other source (`gchat`, `slack`,
+      `slack_mcp`, `gmail_mcp`, ...) has moved its cursor past the item, and
+      the log line says so in place of the `retry-parked` advice: such an
+      item has to be re-captured by hand.
+    - The same stop in the memory sink's own model call parks at two
+      attempts as well (`model call stopped (...)`). Any other failure of a
+      model call is not counted by this rule and is retried as before. A
+      row parked at the analyze step never reached a `memory add`, so it is
+      not part of a `memory-adds:` streak.
   - **Per version.** The count is kept per candidate id, so a source that puts
     a version in its candidate ids (WhatsApp chat-days, Slack replies, Chat
     batches) starts again at 0 for a new version, and a success clears it. A
