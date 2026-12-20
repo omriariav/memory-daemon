@@ -2652,22 +2652,24 @@ groups joined by one dash or one space (`קוד גישה 1234-5678-9012`, 9 to 2
 digits; groups of different sizes are a phone number or an id and stay), a
 value of letters and digits after a keyword that names a secret by itself
 (`access code X7K9-2MQ4`, `password Xk7Qp29m`, `senha é Abc#1234!`; never
-after a bare `code`, never after `pin`, `cvv` or a lock's combination, which
-name numbers, so `pin PROJ-4821 in the channel` stays), and
+after a bare `code`; a ticket key after `pin` is what gets pinned, so `pin
+PROJ-4821 in the channel` stays, and so does a standard's name such as
+`security code ISO27001`), and
 card numbers (card-shaped, brand-prefixed, Luhn-valid, never inside a URL or
 id) with an expiry or CVV next to them; reference, booking, order, zip, area,
 QR, product, coupon and discount codes, times, dates and amounts are left
 alone. The keywords are English and Hebrew, plus the password and access-code
 words of Portuguese, Spanish, French and German (`senha`, `código de acesso`,
 `palavra-passe`, `contraseña`, `clave`, `mot de passe`, `code d'accès`,
-`Passwort`, `Kennwort`, `Zugangscode`), with or without their accents, before
-or after the number (`482913 es tu código de verificación`). Two of them are
-ordinary words too, so before a colon `clave` and `Kennwort` take the line
-only when the value reads as a secret (one token, or a first token with a
-digit) and `clave` is not an adjective after a noun: `Palabra clave: marketing
-digital` and `Kennwort: Spende Flutopfer` stay. Digit groups may also be
-joined by a no-break or thin space or by a dash variant. The archive keeps
-the text as sent.
+`Passwort`, `Kennwort`, `Zugangscode`), with or without their accents. After
+the number they count only in the form a service sends (`482913 es tu código
+de verificación`, `482913 ist Ihr Bestätigungscode`), so a year before
+`la contraseña` stays. `clave` is an adjective too: right after a noun it
+usually qualifies, or after `es`, it is left alone (`Palabra clave: marketing
+digital`, `Fecha clave: 15 de marzo`); anywhere else it takes its value.
+`Kennwort:` always takes its line, a payment reference included. Digit groups
+may also be joined by a no-break or thin space or a hyphen variant (not an en
+dash, which writes a range). The archive keeps the text as sent.
 
 **Text from media, locally.** With `transcribe_audio: true`, voice notes and
 audio are converted by `ffmpeg` to 16 kHz mono WAV and transcribed by
