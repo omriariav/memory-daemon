@@ -357,6 +357,8 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
               "trivial": 0, "extract_failed": 0}
     local_triage.reset_breaker()
     _RUN_MEMORY_FAILURES.clear()
+    _RUN_SINK_STOPS.clear()
+    _RUN_SINK_OK.clear()
     _RUN_ANALYZE_STOPS.clear()
     _RUN_ANALYZE_OK.clear()
 
@@ -655,6 +657,12 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
     except Exception as exc:  # never fail the run over the bookkeeping
         _RUN_ANALYZE_STOPS.clear()
         log(f"analyze WARN: could not settle this run's stopped calls: {exc}")
+    try:
+        _settle_sink_stops(processed, dry_run)
+    except Exception as exc:  # never fail the run over the bookkeeping
+        _RUN_SINK_STOPS.clear()
+        log("memory WARN: could not settle this run's stopped model calls: "
+            f"{exc}")
 
     # A manually self-forwarded Chat message uses Gmail's Inbox as an explicit
     # follow-up queue. Reconcile after capture so an archived item whose prior
@@ -3315,6 +3323,7 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
     if memory_sink.memory_cfg(routine):
         try:
             outcome = memory_sink.capture(routine, item, summary)
+            _RUN_SINK_OK.add((rid, _sink_profile(routine)))
             if outcome:
                 record.update(outcome)
                 try:
@@ -3348,7 +3357,7 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
         except Exception as exc:
             tally, park_reason = _memory_failure(
                 routine, processed, item["id"], exc)
-            attempts = tally["count"]
+            attempts = tally.get("stops") or tally["count"]
             if park_reason:
                 _park_record(
                     record, park_reason, attempts, tally["first"], exc)
@@ -3723,6 +3732,12 @@ _STORE_OUTAGE_MARKERS = (
 # _settle_memory_failures can tell one bad candidate from a store-wide
 # outage (the same error on two or more candidates). Reset by run().
 _RUN_MEMORY_FAILURES = []
+# The memory step's own model calls that the CLI stopped on its limit in this
+# run, and the (routine id, settings) pairs that had a capture go through:
+# what _settle_sink_stops needs to tell one oversized candidate from a limit
+# that stops every call (the same rule as _settle_analyze_stops).
+_RUN_SINK_STOPS = []
+_RUN_SINK_OK = set()
 
 
 # What a FileNotFoundError names when it is the store CLI that cannot run.
@@ -3787,7 +3802,8 @@ def _prior_memory_attempts(processed, item_id):
     again (an operator re-drive is a fresh start), as does a record that
     never failed.
     """
-    fresh = {"count": 0, "first": None, "outage": 0, "outage_first": None}
+    fresh = {"count": 0, "first": None, "outage": 0, "outage_first": None,
+             "spend": 0.0}
     previous = processed.get(item_id) if processed is not None else None
     if not isinstance(previous, dict) or previous.get("memory") == MEMORY_PARKED:
         return fresh
@@ -3801,11 +3817,29 @@ def _prior_memory_attempts(processed, item_id):
         return value if count and isinstance(value, str) else None
 
     count, outage = number("memory_attempts"), number("memory_outage_runs")
+    spend = previous.get("memory_stop_spend_usd")
     return {
         "count": count, "first": stamp("memory_first_attempt_at", count),
         "outage": outage,
         "outage_first": stamp("memory_outage_first_at", outage),
+        # what the uncounted stops of the sink's model call have cost
+        # (see _settle_sink_stops)
+        "spend": float(spend) if outage and type(spend) in (int, float)
+        and spend > 0 else 0.0,
     }
+
+
+# A stop of the sink's own model call: what its uncounted stops have cost,
+# and the mark of a stop no end of run has judged yet.
+_SINK_STOP_FIELDS = ("memory_stop_spend_usd", "memory_stop_unsettled")
+
+
+def _sink_profile(routine):
+    """What decides whether the memory step's model call hits its limit, as
+    a key (see _analyze_profile): it runs with the routine's analyze settings
+    and, when set, memory.extract_model."""
+    return _analyze_profile(routine) + (
+        str(memory_sink.memory_cfg(routine).get("extract_model")),)
 
 
 def _keep_attempts(record, prior):
@@ -3820,6 +3854,12 @@ def _keep_attempts(record, prior):
         if count:
             record[key] = count
             record[first_key] = first
+    for key in _SINK_STOP_FIELDS:
+        record.pop(key, None)
+    if prior["outage"] and prior.get("spend"):
+        record["memory_stop_spend_usd"] = round(prior["spend"], 4)
+    if prior.get("unsettled"):
+        record["memory_stop_unsettled"] = True
     return record
 
 
@@ -3857,8 +3897,10 @@ def _memory_failure(routine, processed, item_id, exc):
     - A refusal the store will repeat (memory_sink.MemoryRefused, a NAMED
       refusal) parks at once.
     - A model call the CLI stopped on its own limit
-      (claude_bridge.BridgeLimitStop) counts, and parks at
-      LIMIT_STOP_ATTEMPTS, whatever the cap and the span.
+      (claude_bridge.BridgeLimitStop) is judged at the end of the run
+      (_settle_sink_stops): it counts, and parks at LIMIT_STOP_ATTEMPTS
+      whatever the cap and the span, unless the run shows the limit itself
+      is the cause.
     - A shared dependency failure (network, rate limit, sign-in) or store
       trouble (_is_store_outage) is an outage: it neither counts nor parks,
       until it has had memory.max_error_attempts such runs over at least 24
@@ -3876,11 +3918,33 @@ def _memory_failure(routine, processed, item_id, exc):
                     first=prior["first"] or now), exc.kind
     if isinstance(exc, claude_bridge.BridgeLimitStop):
         # The sink's own model call, stopped on its budget or turn limit:
-        # as deterministic as in the analyze step (see _analyze_stop).
-        count = prior["count"] + 1
-        return dict(prior, count=count, first=prior["first"] or now), (
-            f"model call stopped ({exc.subtype})"
-            if count >= LIMIT_STOP_ATTEMPTS else None)
+        # as deterministic as in the analyze step, and judged like it at the
+        # end of the run (_settle_sink_stops). Until then the row keeps the
+        # counters it had plus `memory_stop_unsettled`; a stop whose run
+        # never reached that step is later kept as an uncounted one with its
+        # cost, bounded here by the same money bound (see _analyze_stop).
+        subtype = exc.subtype if isinstance(exc.subtype, str) else "unknown"
+        previous = processed.get(item_id) if processed is not None else None
+        earlier = next((stop for stop in _RUN_SINK_STOPS
+                        if stop["id"] == item_id), None)
+        if earlier is not None:
+            prior = earlier["prior"]  # twice in this run: one stop
+        elif isinstance(previous, dict) and previous.get(
+                "memory_stop_unsettled") and previous.get(
+                "memory") != MEMORY_PARKED:
+            prior, spent_out = _exempt_run(
+                prior, previous.get("processed_at") or now, routine)
+            prior["spend"] += _analyze_budget(routine)
+            if spent_out or (prior["spend"] >= ANALYZE_EXEMPT_SPEND_USD
+                             and prior["outage"] >= LIMIT_STOP_ATTEMPTS):
+                return dict(prior, first=prior["outage_first"],
+                            stops=prior["outage"] + 1), (
+                    f"repeated stop ({subtype})")
+        _RUN_SINK_STOPS.append({
+            "id": item_id, "key": (routine["id"], _sink_profile(routine)),
+            "routine": routine, "prior": prior, "subtype": subtype,
+        })
+        return dict(prior, unsettled=True), None
     if _is_shared_dependency_failure(exc) or _is_store_outage(exc, routine):
         updated, exhausted = _exempt_run(prior, now, routine)
         return updated, ("repeated outage" if exhausted else None)
@@ -3969,6 +4033,77 @@ def _settle_memory_failures(processed, dry_run):
                     or record.get("source_id"))
                 log(f"routine={rid} memory PARKED id={failure['id']} "
                     f"(attempts, {attempts} attempts); not retried")
+
+
+def _settle_sink_stops(processed, dry_run):
+    """End of run: count the stops of the memory step's own model call, and
+    park the candidates that earned it, unless the run shows the cause is the
+    setting. The rule of _settle_analyze_stops, on the memory failure's own
+    counters: two or more candidates of a routine (with the same settings)
+    stopped and not one capture of it went through, so the stop of a
+    candidate with no counted failure is not counted. It is an exempt run
+    (`memory_outage_runs`), bounded by what such stops have cost
+    (ANALYZE_EXEMPT_SPEND_USD, never before LIMIT_STOP_ATTEMPTS runs) and by
+    time (_exempt_run), and then parks as a repeated stop. Any other stop
+    counts, and parks at LIMIT_STOP_ATTEMPTS counted failures.
+    """
+    stops = {}
+    for stop in _RUN_SINK_STOPS:
+        stops[stop["id"]] = stop  # the same candidate twice is one stop
+    _RUN_SINK_STOPS.clear()
+    if dry_run or not stops:
+        return
+    by_profile = {}
+    for stop in stops.values():
+        by_profile.setdefault(stop["key"], []).append(stop)
+    for key, group in by_profile.items():
+        rid = key[0]
+        setting_wide = len(group) >= 2 and key not in _RUN_SINK_OK
+        for stop in group:
+            record = processed.get(stop["id"])
+            if (not isinstance(record, dict) or "memory_error" not in record
+                    or not record.get("memory_stop_unsettled")):
+                continue
+            record = dict(record)
+            prior, subtype, now = stop["prior"], stop["subtype"], utc_now_iso()
+            reason = None
+            if setting_wide and not prior["count"]:
+                prior, exhausted = _exempt_run(prior, now, stop["routine"])
+                prior["spend"] += _analyze_budget(stop["routine"])
+                exhausted = exhausted or (
+                    prior["spend"] >= ANALYZE_EXEMPT_SPEND_USD
+                    and prior["outage"] >= LIMIT_STOP_ATTEMPTS)
+                hint = ("analyze.max_budget_usd" if "budget" in subtype
+                        else "the routine's memory settings")
+                log(f"routine={rid} memory: the model call stopped on "
+                    f"{subtype} for all {len(group)} candidates of this run "
+                    "and no capture went through; treated as a setting "
+                    f"problem (check {hint}), not counted id={stop['id']}")
+                if exhausted:
+                    reason = f"repeated stop ({subtype})"
+                    stops_made, first = prior["outage"], prior["outage_first"]
+            else:
+                prior = dict(prior, count=prior["count"] + 1,
+                             first=prior["first"] or now)
+                if prior["count"] >= LIMIT_STOP_ATTEMPTS:
+                    reason = f"model call stopped ({subtype})"
+                    stops_made, first = prior["count"], prior["first"]
+            _keep_attempts(record, prior)
+            if reason is None:
+                processed.record(stop["id"], record)
+                continue
+            _park_record(record, reason, stops_made, first,
+                         record["memory_error"])
+            for field in _SINK_STOP_FIELDS:
+                record.pop(field, None)
+            processed.record_resolving(
+                stop["id"], record,
+                record.get("memory_thread_source_id")
+                or record.get("memory_source_id")
+                or record.get("source_id"))
+            log(f"routine={rid} memory PARKED id={stop['id']} ({reason}, "
+                f"{stops_made} attempt{'' if stops_made == 1 else 's'}); "
+                "not retried")
 
 
 def _stream_for(routine, item):

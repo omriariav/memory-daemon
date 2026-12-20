@@ -1864,7 +1864,8 @@ class ParkingRunnerTest(unittest.TestCase):
                "memory_first_attempt_at": "2026-07-01T00:00:00Z"}
         self.assertEqual(
             runner._prior_memory_attempts({"x": row}, "x"),
-            {"count": 0, "first": None, "outage": 0, "outage_first": None})
+            {"count": 0, "first": None, "outage": 0, "outage_first": None,
+             "spend": 0.0})
 
     def test_parked_candidate_is_a_status_issue(self):
         def capture(routine, item, summary, dry_run=False):

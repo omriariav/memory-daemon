@@ -3163,9 +3163,14 @@ model. Three config-driven guards, all safe by default:
       `slack_mcp`, `gmail_mcp`, ...) has moved its cursor past the item, and
       the log line says so in place of the `retry-parked` advice: such an
       item has to be re-captured by hand.
-    - The same stop in the memory sink's own model call parks at two
-      attempts as well (`model call stopped (...)`). Any other failure of a
-      model call is not counted by this rule and is retried as before. A
+    - The same stop in the memory sink's own model call follows the same
+      rules on the memory failure's counters: it parks at two counted stops
+      (`model call stopped (...)`), and when every capture of a run stops
+      and none goes through, the stops are not counted (`memory_outage_runs`,
+      with their cost in `memory_stop_spend_usd`) until the same two bounds
+      park them as `repeated stop (...)`. A stop whose run ended early keeps
+      `memory_stop_unsettled: true` and counts nothing. Any other failure of
+      a model call is not counted by this rule and is retried as before. A
       row parked at the analyze step never reached a `memory add`, so it is
       not part of a `memory-adds:` streak.
   - **Per version.** The count is kept per candidate id, so a source that puts
