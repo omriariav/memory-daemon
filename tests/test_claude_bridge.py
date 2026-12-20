@@ -1747,6 +1747,17 @@ class LimitStopTest(BridgeBase):
             "error: claude run failed: result subtype error_max_budget_usd")
         self.assertEqual(row["total_cost_usd"], 0.01)  # the CLI's own figure
 
+    def test_a_subtype_that_is_not_text_is_a_plain_failure(self):
+        # A list is unhashable: the membership test must not raise TypeError.
+        for code in (0, 1):
+            self.exit_code(code)
+            self.stream(init() + line(
+                {"type": "result", "subtype": ["error_max_turns"]}))
+            with self.assertRaises(claude_bridge.BridgeError) as ctx:
+                claude_bridge.complete("p", model="sonnet", base_dir=self.base)
+            self.assertNotIsInstance(
+                ctx.exception, claude_bridge.BridgeLimitStop)
+
     def test_a_turn_limit_stop_is_a_limit_stop_too(self):
         for code in (0, 1):
             self.exit_code(code)

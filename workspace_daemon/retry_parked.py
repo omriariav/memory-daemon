@@ -68,6 +68,9 @@ def row_state(entry):
         return f"failing, and retried on every run{counted}"
     if entry.get("memory_held"):
         return "held by a budget or pause stop, and retried on the next run"
+    if entry.get("analyze_error"):
+        return ("its model call was stopped by the CLI's limit, and it is "
+                "tried again on the next run")
     memory = entry.get("memory")
     if memory:
         return f"settled (memory: {memory})"

@@ -404,7 +404,44 @@ class ViewportTest(ScrollBase):
             self.assertTrue(await wait_for(
                 pilot, lambda: pane.virtual_size.height > before
                 and pane.scroll_y == 10 + pane.virtual_size.height - before,
-                tries=300))
+                tries=300),
+                f"scroll_y={pane.scroll_y} height={pane.virtual_size.height} "
+                f"before={before}")
+
+    async def test_two_drawings_before_one_layout_move_the_reader_once(self):
+        # One redraw draws the thread pane twice (the queue list re-announces
+        # its highlighted row). When the second drawing came before the first
+        # one's layout, each added the growth: the reader ended one message
+        # height too far down (#215). Two redraws in a row force that order.
+        thread = [{"who": f"P{n}", "ts": 1893490000.0 + n,
+                   "text": "line " * 40} for n in range(30)]
+        row = itm.make_item(
+            id="t:1", source="slack", section="urgent", urgency="urgent",
+            sender="Person", where="#room", gist="gist", ts=1893492000.0,
+            link=None, draft=None, actions=["ack"], thread=thread)
+        app = self.app(lambda: [sources.SourceResult("t", [row], False, None,
+                                                      None)], "inbox")
+        async with app.run_test(size=SIZE) as pilot:
+            await self.settle(pilot, app)
+            pane = app.query_one("#thread")
+            self.assertTrue(await wait_for(pilot, lambda: pane.max_scroll_y > 0,
+                                           tries=300))
+            pane.scroll_to(y=10, animate=False)
+            self.assertTrue(await wait_for(pilot, lambda: pane.scroll_y == 10,
+                                           tries=300))
+            before = pane.virtual_size.height
+            app.current.messages.append(type(app.current.messages[0])(
+                "Late", 1893499000.0, "a new reply\n" * 6))
+            app.redraw()
+            app.redraw()
+            self.assertTrue(await wait_for(
+                pilot, lambda: pane.virtual_size.height > before, tries=300))
+            for _ in range(5):  # let every scheduled correction run
+                await pilot.pause(0.05)
+            growth = pane.virtual_size.height - before
+            self.assertEqual(pane.scroll_y, 10 + growth)
+            self.assertIsNone(pane._keep_from)
+            self.assertEqual(pane._keep_waiting, 0)
 
 
 class HintsTest(ScrollBase):

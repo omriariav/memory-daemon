@@ -480,9 +480,32 @@ class Queue(OptionList):
 class ThreadView(VerticalScroll):
     can_focus = True
     _shown = None      # (item key, newest_first) of the last drawing
+    # Keeping the reader's place when a message lands on top (see `show`):
+    # the content height before a drawing whose layout has not been seen
+    # yet, and how many scheduled corrections have not run.
+    _keep_from = None
+    _keep_waiting = 0
 
-    def _keep_place(self, before):
+    def _keep_place(self):
+        """Move the scroll position by what the content grew since
+        `_keep_from`, once.
+
+        One redraw of the app draws this pane more than once (the queue list
+        re-announces its highlighted row), and a second drawing can come
+        before the first one's layout. Each drawing schedules this, but they
+        share one baseline, and the first call that sees the new height uses
+        it up: two calls do not move the reader twice. A call that sees no
+        growth leaves the baseline for the calls still to come, and the last
+        one clears it."""
+        self._keep_waiting -= 1
+        before = self._keep_from
+        if before is None:
+            return
         delta = self.virtual_size.height - before
+        # A correction still to come measures from here: a second reply
+        # drawn before this one ran is laid out after it.
+        self._keep_from = (
+            self.virtual_size.height if self._keep_waiting > 0 else None)
         if delta and self.scroll_y > 0:
             self.scroll_to(y=max(0, self.scroll_y + delta), animate=False,
                            immediate=True)
@@ -507,9 +530,15 @@ class ThreadView(VerticalScroll):
         self._shown = shown
         if not fresh and newest_first and self.scroll_y > 0:
             # Same item, newest message first: a new message lands on top.
-            # Keep the reader's place by the change in content height.
-            before = self.virtual_size.height
-            self.call_after_refresh(self._keep_place, before)
+            # Keep the reader's place by the change in content height,
+            # measured from the first drawing that is still waiting for its
+            # layout (see _keep_place).
+            if self._keep_from is None:
+                self._keep_from = self.virtual_size.height
+            if self.call_after_refresh(self._keep_place):
+                self._keep_waiting += 1
+        else:
+            self._keep_from = None  # another item, or nothing to keep
         if item is None:
             body.update(Text("Nothing selected.", Style(color=pal["muted"], italic=True)))
             return

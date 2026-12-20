@@ -357,6 +357,8 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
               "trivial": 0, "extract_failed": 0}
     local_triage.reset_breaker()
     _RUN_MEMORY_FAILURES.clear()
+    _RUN_ANALYZE_STOPS.clear()
+    _RUN_ANALYZE_OK.clear()
 
     valid = []
     routing_failures = []
@@ -646,6 +648,13 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
     except Exception as exc:  # never fail the run over the bookkeeping
         _RUN_MEMORY_FAILURES.clear()
         log(f"memory WARN: could not settle this run's memory failures: {exc}")
+    # Stopped model calls are settled the same way: one candidate that stops
+    # twice parks, a run in which every call stopped parks nothing.
+    try:
+        _settle_analyze_stops(processed, dry_run)
+    except Exception as exc:  # never fail the run over the bookkeeping
+        _RUN_ANALYZE_STOPS.clear()
+        log(f"analyze WARN: could not settle this run's stopped calls: {exc}")
 
     # A manually self-forwarded Chat message uses Gmail's Inbox as an explicit
     # follow-up queue. Reconcile after capture so an archived item whose prior
@@ -3225,6 +3234,7 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
             raise
         return _analyze_stop(
             routine, source, item, processed, exc, totals, handler_id)
+    _RUN_ANALYZE_OK.add((rid, _analyze_profile(routine)))
     summary, label = llm.split_label(content, label_catalog)
     if static:
         # A configured label still goes through the catalog so a typo in the YAML
@@ -3436,27 +3446,135 @@ LIMIT_STOP_ATTEMPTS = 2
 PARKED_AT_ANALYZE = "analyze"
 
 
+# Stopped analyze calls of this run: one dict per stop, so
+# _settle_analyze_stops can tell one oversized candidate from a setting that
+# stops every call. _RUN_ANALYZE_OK holds the (routine id, analyze settings)
+# pairs that had at least one analyze call succeed in this run (a handler
+# may set its own budget or model, see _analyze_profile). Both are reset by
+# run().
+_RUN_ANALYZE_STOPS = []
+_RUN_ANALYZE_OK = set()
+# The source kinds `retry-parked` can bring back (retry_parked._SOURCE_CHECKS
+# must list the same ones): every other source moves a cursor past the item.
+RETRYABLE_PARKED_KINDS = ("gmail", "mila", "whatsapp", "mi")
+# What the uncounted stops of one candidate may cost before it parks anyway
+# (see _settle_analyze_stops): each stopped call costs about its budget.
+ANALYZE_EXEMPT_SPEND_USD = 1.0
+_ANALYZE_STOP_FIELDS = (
+    "analyze_error", "analyze_attempts", "analyze_first_attempt_at",
+    "analyze_exempt_runs", "analyze_exempt_first_at",
+    "analyze_exempt_spend_usd", "analyze_unsettled",
+)
+
+
+def _prior_analyze_stops(previous):
+    """The stops already recorded on a candidate's ledger row, in the shape
+    _exempt_run takes: `count` and `first` (counted stops), `outage` and
+    `outage_first` (runs in which every call stopped, which do not count),
+    plus `spend`, what those uncounted stops have cost."""
+    previous = previous if isinstance(previous, dict) else {}
+
+    def number(key):
+        value = previous.get(key)
+        return value if type(value) is int and value > 0 else 0
+
+    def stamp(key, count):
+        value = previous.get(key)
+        return value if count and isinstance(value, str) and value else None
+
+    count, exempt = number("analyze_attempts"), number("analyze_exempt_runs")
+    spend = previous.get("analyze_exempt_spend_usd")
+    return {
+        "count": count, "first": stamp("analyze_first_attempt_at", count),
+        "outage": exempt,
+        "outage_first": stamp("analyze_exempt_first_at", exempt),
+        "spend": float(spend) if exempt and type(spend) in (int, float)
+        and spend > 0 else 0.0,
+    }
+
+
+def _keep_analyze_stops(record, error, prior):
+    """Write an `analyze_error` row's counters (see _prior_analyze_stops)."""
+    for key in _ANALYZE_STOP_FIELDS:
+        record.pop(key, None)
+    record["analyze_error"] = str(error)[:300]
+    if prior["count"]:
+        record["analyze_attempts"] = prior["count"]
+        record["analyze_first_attempt_at"] = prior["first"]
+    if prior["outage"]:
+        record["analyze_exempt_runs"] = prior["outage"]
+        record["analyze_exempt_first_at"] = prior["outage_first"]
+        record["analyze_exempt_spend_usd"] = round(prior["spend"], 4)
+    return record
+
+
+def _park_analyze_stop(processed, item_id, record, reason, stops, first):
+    """Settle an `analyze_error` row as parked at the analyze step. `stops`
+    is every stop the candidate had, counted or not."""
+    error = record.get("analyze_error")
+    for key in _ANALYZE_STOP_FIELDS:
+        record.pop(key, None)
+    _park_record(record, reason, stops, first, error)
+    record["memory_parked_stage"] = PARKED_AT_ANALYZE
+    processed.record_resolving(
+        item_id, record,
+        record.get("memory_source_id") or record.get("source_id"))
+    kind = record.get("source_kind")
+    # A turn-limit stop of a one-turn call means the model tried to use a
+    # tool: a larger budget does not change that.
+    setting = ("Raise analyze.max_budget_usd or exclude the item"
+               if "budget" in reason else
+               "Exclude the item or change the routine's instruction")
+    remedy = (
+        f"{setting}, then run `daemon.py retry-parked`"
+        if kind in RETRYABLE_PARKED_KINDS else
+        f"`retry-parked` cannot bring a {kind or 'cursor'} item back (its "
+        f"source has moved past it). {setting} so the next ones pass, and "
+        "re-capture this one by hand"
+    )
+    log(f"routine={record.get('rule_id')} PARKED id={item_id} ({reason}, "
+        f"{stops} stop(s)); not retried. {remedy}")
+
+
 def _analyze_stop(routine, source, item, processed, exc, totals, handler_id):
     """The ledger record of a candidate whose analyze call the CLI stopped on
     its own limit (claude_bridge.BridgeLimitStop), written to the ledger.
 
     Without a record the candidate would be matched as new on every tick and
     cost its full budget each time, for as long as it matches, holding its
-    source's cursor. So the stop is counted per candidate id: the first
-    leaves an `analyze_error` row, which the next run retries once; at
-    LIMIT_STOP_ATTEMPTS the row is parked like a memory failure
-    (MEMORY_PARKED, with `memory_parked_stage: analyze`). A parked row is
-    settled: the next run skips it and its source's cursor moves on. `status`
-    counts it as `N memory parked` and `retry-parked` lists and retries it.
+    source's cursor. So the stop leaves an `analyze_error` row, which every
+    source lists again and the next run retries. The row keeps the counters
+    it had: this stop is counted at the end of the run
+    (_settle_analyze_stops), when it is known whether it was one oversized
+    candidate or a setting that stopped every call. Until then the row is
+    marked `analyze_unsettled`. A run that ends before that step (killed, or
+    the settle failed) leaves the mark, and the candidate's next stop keeps
+    the unsettled one as an uncounted stop with its cost: that never parks a
+    candidate early, and it is bounded by the same money bound, applied here,
+    so a daemon whose runs never reach their end cannot retry for ever. A
+    parked row (MEMORY_PARKED, with
+    `memory_parked_stage: analyze`) is settled: the next run skips it and its
+    source's cursor moves on. `status` counts it as `N memory parked`;
+    `retry-parked` lists it, and retries it for the sources it can re-drive
+    (RETRYABLE_PARKED_KINDS).
     Any other failure of the call is still raised, and retried as before.
     """
     rid = routine["id"]
     previous = processed.get(item["id"])
-    previous = previous if isinstance(previous, dict) else {}
-    count = previous.get("analyze_attempts")
-    count = (count if type(count) is int and count > 0 else 0) + 1
-    first = previous.get("analyze_first_attempt_at") if count > 1 else None
-    first = first if isinstance(first, str) and first else utc_now_iso()
+    prior = _prior_analyze_stops(previous)
+    subtype = exc.subtype if isinstance(exc.subtype, str) else "unknown"
+    spent_out = False
+    earlier = next((stop for stop in _RUN_ANALYZE_STOPS
+                    if stop["id"] == item["id"]), None)
+    if earlier is not None:
+        prior = earlier["prior"]  # twice in this run: one stop, not two
+    elif isinstance(previous, dict) and previous.get("analyze_unsettled"):
+        prior, spent_out = _exempt_run(
+            prior, previous.get("processed_at") or utc_now_iso(), routine)
+        prior["spend"] += _analyze_budget(routine)
+        spent_out = spent_out or (
+            prior["spend"] >= ANALYZE_EXEMPT_SPEND_USD
+            and prior["outage"] >= LIMIT_STOP_ATTEMPTS)
     record = {
         "rule_id": rid,
         "source_kind": source["kind"],
@@ -3470,31 +3588,123 @@ def _analyze_stop(routine, source, item, processed, exc, totals, handler_id):
         record["memory_source_id"] = memory_source_id
     if handler_id:
         record["handler_id"] = handler_id
+    _keep_analyze_stops(record, exc, prior)
     totals["errors"] += 1
     log(f"routine={rid} ERROR id={item['id']}: {exc}")
-    if count >= LIMIT_STOP_ATTEMPTS:
-        _park_record(
-            record, f"analyze stopped ({exc.subtype})", count, first, exc)
-        record["memory_parked_stage"] = PARKED_AT_ANALYZE
-        log(
-            f"routine={rid} PARKED id={item['id']} (the model call stopped "
-            f"on {exc.subtype} {count} times); not retried. Raise "
-            "analyze.max_budget_usd or exclude the item, then run "
-            "`daemon.py retry-parked`"
-        )
-    else:
-        record.update({
-            "analyze_error": str(exc)[:300],
-            "analyze_attempts": count,
-            "analyze_first_attempt_at": first,
-        })
-        log(
-            f"routine={rid} id={item['id']}: the model call stopped on "
-            f"{exc.subtype} (attempt {count} of {LIMIT_STOP_ATTEMPTS}); one "
-            "more try on the next run, then it is parked"
-        )
+    if spent_out:  # only ever after runs that did not reach their settle
+        _park_analyze_stop(
+            processed, item["id"], record, f"repeated stop ({subtype})",
+            prior["outage"] + 1, prior["outage_first"])
+        return record
+    record["analyze_unsettled"] = True
     processed.record(item["id"], record)
+    _RUN_ANALYZE_STOPS.append({
+        "id": item["id"], "key": (rid, _analyze_profile(routine)),
+        "routine": routine,
+        "prior": prior, "subtype": subtype,
+    })
     return record
+
+
+def _analyze_profile(routine):
+    """What decides whether a call of this (effective) routine hits its
+    limit, as a key: the provider, the model and the budget. A handler
+    usually overrides the instruction only and so shares its routine's key (a
+    routine-wide bad budget is seen across handlers); one with its own budget
+    or model is judged by its own calls."""
+    analyze = routine.get("analyze")
+    analyze = analyze if isinstance(analyze, dict) else {}
+    return (str(analyze.get("provider")), str(analyze.get("model")),
+            _analyze_budget(routine))
+
+
+def _analyze_budget(routine):
+    """What one analyze call of this routine may cost (llm.analyze)."""
+    value = (routine.get("analyze") or {}).get("max_budget_usd")
+    if type(value) in (int, float) and value > 0:
+        return float(value)
+    return claude_bridge.DEFAULT_COMPLETE_BUDGET_USD
+
+
+def _settle_analyze_stops(processed, dry_run):
+    """End of run: count this run's stopped calls, and park the candidates
+    that earned it, unless the run shows the cause is the setting.
+
+    When two or more candidates of a routine (with the same analyze settings:
+    a handler may have its own budget) stopped and not one analyze call of it
+    succeeded in this run, the limit itself is the likely cause (a budget
+    set too low stops every call). The stop of a candidate that has no
+    counted stop yet is then not counted and does not park: the row stays
+    `analyze_error`, the run reports the error, and the candidate is tried
+    again, so a backlog survives until the setting is fixed. That is bounded
+    twice, and the candidate parks as a repeated stop at the first bound it
+    reaches:
+    - by money: its uncounted stops have cost about ANALYZE_EXEMPT_SPEND_USD.
+      Each run adds the budget then in force (analyze.max_budget_usd), so 4
+      runs at the default 0.25 and 100 at 0.01; never before
+      LIMIT_STOP_ATTEMPTS runs, whatever the budget;
+    - by time, like a memory outage (_exempt_run): memory.max_error_attempts
+      such runs over at least 24 hours.
+
+    Any other stop counts: one candidate stopping alone, a stop beside a
+    call that worked, or a candidate that already has a counted stop (it
+    stopped while the setting was shown to work). At LIMIT_STOP_ATTEMPTS
+    counted stops the candidate parks.
+    """
+    stops = {}
+    for stop in _RUN_ANALYZE_STOPS:
+        stops[stop["id"]] = stop  # the same candidate twice is one stop
+    _RUN_ANALYZE_STOPS.clear()
+    if dry_run or not stops:
+        return
+    by_profile = {}
+    for stop in stops.values():
+        by_profile.setdefault(stop["key"], []).append(stop)
+    for key, group in by_profile.items():
+        rid = key[0]
+        setting_wide = len(group) >= 2 and key not in _RUN_ANALYZE_OK
+        for stop in group:
+            record = processed.get(stop["id"])
+            if not isinstance(record, dict) or "analyze_error" not in record:
+                continue
+            record = dict(record)
+            error, prior = record["analyze_error"], stop["prior"]
+            subtype, now = stop["subtype"], utc_now_iso()
+            if setting_wide and not prior["count"]:
+                prior, exhausted = _exempt_run(prior, now, stop["routine"])
+                prior["spend"] += _analyze_budget(stop["routine"])
+                exhausted = exhausted or (
+                    prior["spend"] >= ANALYZE_EXEMPT_SPEND_USD
+                    and prior["outage"] >= LIMIT_STOP_ATTEMPTS)
+                _keep_analyze_stops(record, error, prior)
+                hint = ("analyze.max_budget_usd" if "budget" in subtype
+                        else "the routine's instruction")
+                log(f"routine={rid} analyze: the model call stopped on "
+                    f"{subtype} for all {len(group)} candidates of this run "
+                    "and none succeeded; treated as a setting problem "
+                    f"(check {hint}), not counted id={stop['id']}")
+                if exhausted:
+                    _park_analyze_stop(
+                        processed, stop["id"], record,
+                        f"repeated stop ({subtype})", prior["outage"],
+                        prior["outage_first"])
+                else:
+                    processed.record(stop["id"], record)
+                continue
+            counted = dict(prior, count=prior["count"] + 1,
+                           first=prior["first"] or now)
+            _keep_analyze_stops(record, error, counted)
+            if counted["count"] >= LIMIT_STOP_ATTEMPTS:
+                _park_analyze_stop(
+                    processed, stop["id"], record,
+                    f"analyze stopped ({subtype})",
+                    counted["count"] + counted["outage"], counted["first"])
+            else:
+                processed.record(stop["id"], record)
+                log(f"routine={rid} id={stop['id']}: the model call stopped "
+                    f"on {subtype} (attempt {counted['count']} of "
+                    f"{LIMIT_STOP_ATTEMPTS}); one more try on the next run, "
+                    "then it is parked")
 
 
 # A parked capture needs this many seconds between its first and its last

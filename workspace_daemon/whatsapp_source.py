@@ -1906,8 +1906,12 @@ _PARKED = "memory_error_parked"
 
 
 def _settled(entry):
+    """A ledger row the runner will not try again. A model call stopped once
+    (`analyze_error`, see runner._analyze_stop) gets a second try, so the
+    chat-day is listed again and its archive is kept."""
     return isinstance(entry, dict) and not (
         entry.get("memory_error") or entry.get("memory_held")
+        or entry.get("analyze_error")
     )
 
 

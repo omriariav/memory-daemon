@@ -1705,11 +1705,16 @@ def _group(cfg, found):
 
 
 def _already_done(processed, candidate_id):
+    """Whether the ledger settled this candidate. A failed memory write, an
+    incomplete expansion and a model call stopped once (`analyze_error`, see
+    runner._analyze_stop) are all tried again by the runner, so none is done.
+    """
     entry = processed.get(candidate_id) if processed is not None else None
     return (
         entry is not None
         and "memory_error" not in entry
         and "expand_fallback" not in entry
+        and "analyze_error" not in entry
     )
 
 

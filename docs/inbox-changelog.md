@@ -11,6 +11,10 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 - A `new-builtin:` alert (the daemon's one alert for "Claude Code added a built-in tool; Claude routines are paused") is urgent by default, and its cause reads "Claude Code added a built-in tool" in the alert thread, the Health view and the health strip.
 
+### Fixed
+
+- **A reply landing on top of a thread no longer moves the reader twice as far.** In newest-first order the thread pane keeps your place when a message arrives by shifting the scroll position by the added height. One redraw draws the pane twice, and when the second drawing came before the first one's layout, both shifted it: the view jumped down by one extra message height. The two drawings now share one correction. This was also the cause of the CI failure of `test_a_new_message_on_top_keeps_the_readers_place` (#215).
+
 ### Changed
 
 - The AI summary and every other bridge call start the CLI with an explicit allowlist of built-in tools (`--tools Glob,Grep,Read,ToolSearch`), so a built-in that a Claude Code update adds is not loaded and no longer stops the call with "unexpected built-in tool(s) visible".

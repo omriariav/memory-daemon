@@ -17,6 +17,7 @@ def _is_new(processed, item_id):
         entry is None
         or "memory_error" in entry
         or "expand_fallback" in entry
+        or "analyze_error" in entry
     )
 
 
