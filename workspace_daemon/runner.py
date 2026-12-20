@@ -3323,11 +3323,14 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
     if memory_sink.memory_cfg(routine):
         try:
             forced = memory_sink.forced_summary_count()
-            outcome = memory_sink.capture(routine, item, summary)
-            if memory_sink.forced_summary_count() != forced:
-                # The one model call of a capture whose stop is raised out
-                # of it came back: its limit is workable.
-                _RUN_SINK_OK.add((rid, _sink_profile(routine)))
+            try:
+                outcome = memory_sink.capture(routine, item, summary)
+            finally:
+                if memory_sink.forced_summary_count() != forced:
+                    # The one model call of a capture whose stop is raised
+                    # out of it came back: its limit is workable, whatever
+                    # became of the capture after it.
+                    _RUN_SINK_OK.add((rid, _sink_profile(routine)))
             if outcome:
                 record.update(outcome)
                 try:
@@ -3997,8 +4000,14 @@ def _memory_failure(routine, processed, item_id, exc):
 
 
 def _park_record(record, reason, attempts, first, error):
-    """`record` settled as parked (the retry paths see no memory_error)."""
+    """`record` settled as parked (the retry paths see no memory_error).
+
+    Whatever parks it, the stops no run counted go with it: a parked row
+    that retry-parked brings back starts again.
+    """
     record.pop("memory_error", None)
+    for field in _SINK_STOP_FIELDS:
+        record.pop(field, None)
     record.update({
         "memory": MEMORY_PARKED,
         "memory_attempts": attempts,
@@ -4133,8 +4142,6 @@ def _settle_sink_stops(processed, dry_run):
                 processed.record(stop["id"], record)
                 continue
             _park_record(record, reason, made, first, record["memory_error"])
-            for field in _SINK_STOP_FIELDS:
-                record.pop(field, None)
             processed.record_resolving(
                 stop["id"], record,
                 record.get("memory_thread_source_id")

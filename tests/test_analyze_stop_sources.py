@@ -140,6 +140,7 @@ class ManyCandidates:
     sink_stop = None
     sink_settle_fails = False
     forced_ok = None  # captures whose own forced summary came back
+    sink_fail = None  # captures that fail in the ordinary way
     hold = False  # the capture is held by a budget or pause stop
 
     def routine(self):
@@ -181,6 +182,8 @@ class ManyCandidates:
             if self.forced_ok and self.forced_ok in item["id"]:
                 # a forced summary of this capture came back
                 memory_sink._FORCED_SUMMARIES[0] += 1
+            if self.sink_fail and self.sink_fail in item["id"]:
+                raise RuntimeError(f"memory add failed for {item['id']}")
             self.captured.append(item["id"])
             return {"memory": "created", "memory_entry_id": "e1"}
 
@@ -500,6 +503,41 @@ class SinkStopTest(ManyCandidates, unittest.TestCase):
         self.assertEqual(row["memory_parked_reason"],
                          "model call stopped (error_max_budget_usd)")
         self.assertEqual(row["memory_attempts"], 2)
+
+    def test_a_call_that_came_back_is_proof_even_if_its_capture_failed(self):
+        self.names = ("heavy-one", "heavy-two", "small")
+        self.sink_stop = "heavy"
+        self.forced_ok = self.sink_fail = "small"
+        self.run_once()
+        for item_id in self.ids()[:2]:
+            row = self.rows()[item_id]
+            self.assertEqual(row["memory_attempts"], 1)
+            self.assertNotIn("memory_stop_runs", row)
+
+    def test_a_row_parked_another_way_leaves_its_stops_behind(self):
+        # uncounted stops, then ordinary failures park the row: the stop
+        # counters go with the park, and a retry-parked row starts again
+        for _run in range(3):
+            self.run_once()
+        target = self.ids()[0]
+        self.assertEqual(self.rows()[target]["memory_stop_runs"], 3)
+        self.sink_stop, self.sink_fail = None, "example-one"
+        for _run in range(12):
+            self.run_once(after=datetime.timedelta(hours=3))
+            if self.parked():
+                break
+        self.assertEqual(self.parked(), [target])
+        row = self.rows()[target]
+        for key in runner._SINK_STOP_FIELDS:
+            self.assertNotIn(key, row)
+        # ... and a row parked before this rule held is cleaned on its reset
+        stale = dict(row, memory_stop_runs=3, memory_stop_spend_usd=0.75,
+                     memory_stop_first_at="2026-07-28T10:00:00Z",
+                     memory_stop_unsettled=True)
+        reset = retry_parked.reset_entry(stale)
+        for key in runner._SINK_STOP_FIELDS:
+            self.assertNotIn(key, reset)
+        self.assertIn("memory_error", reset)
 
     def test_a_capture_that_made_no_such_call_proves_nothing(self):
         # an ordinary capture never raises this stop: only a forced summary
