@@ -45,14 +45,71 @@ _CREDENTIAL_RE = re.compile(
 # "est" / "ist" the keyword pass below takes a number or a mixed value, and
 # an ordinary sentence keeps its words.) Accents are optional everywhere:
 # the keyword pass matches on text without combining marks.
-_INTL_CREDENTIAL_RE = re.compile(
+# The label only: what follows it up to the end of the line is the value
+# (see _redact_intl_labels).
+_INTL_LABEL_RE = re.compile(
     r"(?im)(?<![^\W\d_])("
-    r"(?:senha(?:\s+de\s+acesso)?|palavra[\s-]passe|contrase[ñn]a"
-    r"|clave(?:\s+de\s+acceso)?|mot\s+de\s+passe|pass?wort|kennwort"
+    r"(?P<kw>senha(?:\s+de\s+acesso)?|palavra[\s-]passe"
+    r"|contrase(?:ñ|n\u0303?)a"
+    r"|clave(?:\s+de\s+acceso)?|mot\s+de\s+passe|(?:einmal-?)?pass?wort"
+    r"|kennwort"
     r"|c[oó]digo\s+de\s+ac(?:ess|ces)o|code\s+d['’]acc[eè]s|zugangs-?code)"
     r"\s*[:=]\s*"
-    r")([^\r\n]+)"
+    r")(?=[^\r\n])"
 )
+# "clave" is an adjective as well ("palabra clave: marketing digital",
+# "fecha clave: 15 de marzo", "es clave: ..."). Only right after one of the
+# nouns below or after "es" / "son", on the same line and with nothing but
+# spaces (and at most a number) between, is it left alone; in every other
+# place it is a secret's label and takes its value. The nouns are ones no
+# credential belongs to: not "datos", "clientes", "reunión" or "proyecto"
+# ("wifi clientes clave: ...", "te mando los datos" above a "Clave:" line).
+_CLAVE_ADJECTIVE = re.compile(
+    r"(?i)(?<![^\W\d_])(?:palabras?|fechas?|puntos?|factor(?:es)?|piezas?"
+    r"|elementos?|momentos?|temas?|objetivos?|figuras?|conceptos?|aspectos?"
+    r"|ideas?|preguntas?|años?|semanas?|hitos?|indicador(?:es)?"
+    r"|t[eé]rminos?|cifras?|lecci[oó]n(?:es)?|es|son)"
+    r"(?: {1,2}\d{1,4})? {1,2}$")
+
+
+# "mi palabra clave: ..." is somebody's secret word, not a keyword.
+_POSSESSIVE_BEFORE = re.compile(
+    r"(?i)(?<![^\W\d_])(?:mis?|tus?|sus?|[nv]uestr[ao]s?)\s+$")
+
+
+def _adjective_clave(text, start, end):
+    """True when text[start:end] is "clave" used as an adjective."""
+    if text[start:end].lower() != "clave":
+        return False
+    noun = _CLAVE_ADJECTIVE.search(text, max(0, start - 40), start)
+    return bool(noun) and not _POSSESSIVE_BEFORE.search(
+        text, max(0, noun.start() - 12), noun.start())
+
+
+_LINE_END = re.compile(r"[\r\n]")
+
+
+def _redact_intl_labels(value):
+    """`value` with what follows each _INTL_LABEL_RE label, up to the end of
+    its line, redacted."""
+    out, pos = [], 0
+    while True:
+        match = _INTL_LABEL_RE.search(value, pos)
+        if match is None:
+            break
+        out.append(value[pos:match.end()])
+        pos = match.end()
+        if _adjective_clave(value, match.start("kw"), match.end("kw")):
+            # Not a label: the rest of its line is still read for one of
+            # its own ("palabra clave: oferta. Contraseña: ...").
+            continue
+        end = _LINE_END.search(value, pos)
+        pos = end.start() if end else len(value)
+        out.append("[REDACTED]")
+    out.append(value[pos:])
+    return "".join(out)
+
+
 _TOKEN_RE = re.compile(
     r"(?i)\b(?:"
     r"gh[pousr]_[A-Za-z0-9_]{20,}|"
@@ -103,17 +160,20 @@ _EN_KEYWORD = (
 _INTL_SECRET_KIND = (
     r"(?:ac(?:ess|ces)o|seguran[cç]a|seguridad|verifica[cç][aã]o"
     r"|verificaci[oó]n|confirma[cç][aã]o|confirmaci[oó]n|ativa[cç][aã]o"
-    r"|activaci[oó]n|autentica[cç][aã]o|autenticaci[oó]n)"
+    r"|activaci[oó]n|autentica[cç][aã]o|autenticaci[oó]n|valida[cç][aã]o"
+    r"|validaci[oó]n)"
 )
 _INTL_KEYWORD = (
     r"(?:senha(?:\s+de\s+acesso)?|palavra[\s-]passe|contrase[ñn]a"
-    r"|clave(?:\s+de\s+acceso|(?=\s*(?:[:=]|es(?![^\W\d_]))))"
+    r"|clave(?:\s+de\s+acceso|(?=(?:\s+(?:temporal|provisional))?"
+    r"\s*(?:[:=]|es(?![^\W\d_]))))"
     rf"|c[oó]digo(?:\s+de\s+{_INTL_SECRET_KIND})?"
     r"|mot\s+de\s+passe"
     r"|code\s+(?:d['’]acc[eè]s|secret|confidentiel"
-    r"|de\s+(?:s[eé]curit[eé]|v[eé]rification|confirmation))"
-    r"|pass?wort|kennwort|geheimzahl"
-    r"|(?:zugangs|sicherheits|best[aä]tigungs)-?code)"
+    r"|de\s+(?:s[eé]curit[eé]|v[eé]rification|confirmation|validation))"
+    r"|(?:einmal-?)?(?:pass?wort|kennwort)|geheimzahl"
+    r"|(?:zugangs|sicherheits|best[aä]tigungs|verifizierungs|aktivierungs"
+    r"|freischalt|einmal)-?code)"
 )
 # The longer keyword first: "code d'accès" is one keyword, not a bare "code".
 _KEYWORD = (
@@ -128,7 +188,8 @@ _INTL_LINK = r"(?:(?:é|es|est|ist|lautet)(?!\d))"
 _INTL_FILLER = (
     rf"(?:{_INTL_LINK}|(?:de|del|do|da|du|la|el|le|para|pour|f[uü]r|tu|su|sua"
     r"|seu|votre|ihr|mi|mon|mein|meu|minha|nov[oa]|nuev[oa]|nouveau|neues?"
-    r"|tempor[aá]ri[ao]|temporal|temporaire|provis[oó]ri[ao]|provisoire)"
+    r"|tempor[aá]ri[ao]|temporal|temporaire|provis[oó]ri[ao]|provisoire"
+    r"|provisional)"
     r"(?!\d))"
 )
 # Words allowed between a keyword and its number ("הקוד שלי הוא", "code for
@@ -170,6 +231,28 @@ _BARE_FILLER = (
 _BARE_GAP = re.compile(
     rf"(?i)(?:{_GAP_CHAR}*{_LETTER_BEFORE}{_BARE_FILLER}{_LETTER_AFTER})*"
     rf"{_GAP_CHAR}*")
+# The gap before a letter-and-digit value: the bare gap, plus the words that
+# qualify the secret in the four languages ("sua senha temporária é", "votre
+# mot de passe provisoire est") and its wifi ("la contraseña del wifi es").
+# A preposition before any other noun still ends it: "a senha do servidor01
+# está no cofre" keeps its words, as "the password to server01" does.
+_MIXED_WIFI = (r"(?:de|del|do|da|du|para|pour|f[uü]r)\s+"
+               r"(?:(?:la|el|le|o|a)\s+)?wi-?fi")
+_MIXED_FILLER = (
+    rf"(?:{_BARE_FILLER}"
+    r"|nov[oa]|nuev[oa]|nouveau|neues?|tempor[aá]ri[ao]|temporal"
+    rf"|temporaire|provis[oó]ri[ao]|provisoire|provisional|{_MIXED_WIFI})"
+)
+_MIXED_GAP = re.compile(
+    rf"(?i)(?:{_GAP_CHAR}*{_LETTER_BEFORE}{_MIXED_FILLER}{_LETTER_AFTER})*"
+    rf"{_GAP_CHAR}*")
+# After "del wifi" the value needs "es" / "é" / "est" / "ist" or a colon
+# before it: without one the next token is the network's name ("le mot de
+# passe du wifi Livebox-4F2A est sur le frigo").
+_WIFI_IN_GAP = re.compile(rf"(?i){_LETTER_BEFORE}{_MIXED_WIFI}{_LETTER_AFTER}")
+_LINKED_GAP_END = re.compile(
+    rf"(?i)(?:[:=]|{_LETTER_BEFORE}{_INTL_LINK}{_LETTER_AFTER})"
+    rf"{_GAP_CHAR}*$")
 # Labels that are also ordinary words need 4+ digits and no unit after them
 # ("intercom 26" is a flat, "Gate: 482" a boarding gate, "דלת: 1200 מטר").
 _LABEL_KEYWORD = re.compile(
@@ -219,12 +302,82 @@ _SECRET_CODE_BEFORE = re.compile(
 # A value of letters and digits, in one piece or in dash-joined groups:
 # "Xk7Qp29m", "X7K9-2MQ4-88AB". At least one letter and one digit and 6 to 40
 # characters, so a word, a number and a short label ("B12", "v2") are not one.
+# Password symbols may sit inside it or end it ("Abc#1234!"), never a full
+# stop (a file name, a version, the end of a sentence) and never a closing
+# question mark. It is matched in a window (see _mixed_end), so no keyword
+# makes the scan read the rest of the text; whatever is longer than the
+# window has more than the 40 letters and digits a value may have.
+_MIXED_SYMBOL = r"[-!@#$%^&*+=_]"
 _MIXED_VALUE = re.compile(
+    rf"(?=(?:[A-Za-z0-9]|{_MIXED_SYMBOL})*\d)"
+    rf"(?=(?:[A-Za-z0-9]|{_MIXED_SYMBOL})*[A-Za-z])"
+    rf"[A-Za-z0-9]+(?:{_MIXED_SYMBOL}{{1,2}}[A-Za-z0-9]+)*[!@#$%^&*]{{0,2}}"
+    r"(?![A-Za-z0-9])")
+# Wider than any value: 40 letters and digits with two symbols between each
+# pair come to 120 characters.
+_MIXED_WINDOW = 128
+_MIXED_SEPARATOR = re.compile(_MIXED_SYMBOL)
+# "pin" is a verb too: a ticket key or a quarter after it is what gets
+# pinned ("please pin PROJ-4821 in the channel", "pin the Q4-2026 roadmap").
+# Any other value after it is still taken ("PIN A1B2C3D4").
+# Not in capitals and not after a word that makes it the noun ("bank PIN
+# TAN-482913", "wifi pin WPS-4821").
+_PIN_VERB = re.compile(r"[Pp]in")
+_PIN_NOUN_BEFORE = re.compile(
+    rf"(?i){_LETTER_BEFORE}(?:the|my|your|our|his|her|their|its|a|an|this"
+    r"|that|bank|wi-?fi|wlan|router|card|sim|phone|door|gate|atm|debit"
+    r"|credit|account|new|old|temporary|default|same|is|was)\s+$")
+_PINNED_ID = re.compile(r"[A-Za-z]{1,10}\d{0,2}-\d{1,6}")
+# Between the verb and what it pins: nothing, or an article. A place there
+# ("pin for the gate GT-4821") makes it the noun.
+_PIN_VERB_GAP = re.compile(r"(?i)\s+(?:(?:the|this|that)\s+)?")
+# A standard's name after "security code" is not a value ("security code
+# ISO27001"); after any other kind of code it still is one.
+_STANDARD_NAME = re.compile(
+    r"(?i)(?:iso|iec|rfc|ieee)[-/ ]?\d{3,5}")
+_SECURITY_BEFORE = re.compile(rf"(?i){_LETTER_BEFORE}security[\s-]*$")
+# The value as it was read before symbols were allowed in it: dash-joined
+# groups only. It is the second try, so a run of symbol-joined words too long
+# to be a value still gives up its first piece ("password Xk7Qp29m_for_the_
+# office_upstairs_...").
+_MIXED_VALUE_PLAIN = re.compile(
     r"(?=[A-Za-z0-9-]*\d)(?=[A-Za-z0-9-]*[A-Za-z])"
     r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?![A-Za-z0-9])")
+
+
+def _mixed_value(text, start):
+    """The letter-and-digit value at text[start], or None: 6 to 40 letters
+    and digits, in one piece or joined by symbols."""
+    # Bounded: the value is looked for in a short window, so a long run of
+    # keyword-like text costs each keyword a constant, not the rest of it.
+    # The window is a little wider than the longest value, so a run that goes
+    # on past it is seen as too long and not cut into a value.
+    limit = start + _MIXED_WINDOW + 4
+    for pattern in (_MIXED_VALUE, _MIXED_VALUE_PLAIN):
+        value = pattern.match(text, start, limit)
+        if not value or len(value.group(0)) > _MIXED_WINDOW:
+            continue
+        if _HEX_LITERAL.fullmatch(value.group(0)):
+            continue
+        if 6 <= len(_MIXED_SEPARATOR.sub("", value.group(0))) <= 40:
+            return value
+    return None
 _HEX_LITERAL = re.compile(r"(?i)0x[0-9a-f]+")
 _PUBLIC_WINDOW = 40  # characters before a keyword checked for a qualifier
 _STATUS_AFTER = re.compile(r"(?i)\s+from\s+(?:the\s+)?(?:server|api|backend)")
+
+
+# Separators a phone keyboard or an app puts between digit groups: no-break
+# and thin spaces read as a space, the hyphen variants as "-" (not the en
+# dash or the minus sign, which write a range: "10–12 Uhr"). The keyword
+# pass reads the text a second time with these replaced, one character for
+# one, so positions stay the same. It is a second reading and never the only
+# one: a hyphen that is not ASCII in front of a number is not a "-" to the
+# other passes ("card‑4111 1111 1111 1111" is still a card).
+_SEPARATOR_VARIANTS = str.maketrans({
+    **dict.fromkeys("\u00a0\u2007\u2009\u202f", " "),
+    **dict.fromkeys("\u2010\u2011\u2012", "-"),
+})
 
 
 def _shadow(text):
@@ -270,13 +423,14 @@ def _grouped_length(groups, seps, compound):
     while (count < len(groups) and seps[count - 1] == seps[0]
            and len(groups[count]) == size and not compound[count]):
         count += 1
-    if not 9 <= size * count <= 24:
+    tail = 0
+    if (count >= 2 and seps[0] == "-" and count < len(groups)
+            and seps[count - 1] == "-" and len(groups[count]) < size
+            and not compound[count]):
+        tail = len(groups[count])
+    if count < 2 or size * count > 24 or size * count + tail < 9:
         return 0
-    length = size * count + count - 1
-    if (seps[0] == "-" and count < len(groups) and seps[count - 1] == "-"
-            and len(groups[count]) < size and not compound[count]):
-        length += 1 + len(groups[count])
-    return length
+    return size * count + count - 1 + (1 + tail if tail else 0)
 
 
 def _code_end(text, start):
@@ -351,18 +505,31 @@ def _mixed_end(text, match):
     keyword, start = match.group("kw"), match.start("kw")
     if _LABEL_KEYWORD.fullmatch(keyword):
         return None
-    if _BARE_KEYWORD.fullmatch(keyword) and not (
+    bare = bool(_BARE_KEYWORD.fullmatch(keyword))
+    if bare and not (
             keyword[-4:].lower() == "code" and _SECRET_CODE_BEFORE.search(
                 text, max(0, start - _PUBLIC_WINDOW), start)):
         return None
     if _public_code(text, start, match.end("kw")):
         return None
-    if not _BARE_GAP.fullmatch(match.group("gap")):
+    if _adjective_clave(text, start, match.end("kw")):
         return None
-    value = _MIXED_VALUE.match(text, match.end())
-    if not value or _HEX_LITERAL.fullmatch(value.group(0)):
+    gap = match.group("gap")
+    if not _BARE_GAP.fullmatch(gap):
+        if not _MIXED_GAP.fullmatch(gap):
+            return None
+        if _WIFI_IN_GAP.search(gap) and not _LINKED_GAP_END.search(gap):
+            return None
+    value = _mixed_value(text, match.end())
+    if value is None:
         return None
-    if not 6 <= sum(char != "-" for char in value.group(0)) <= 40:
+    if (_PIN_VERB.fullmatch(keyword) and _PINNED_ID.fullmatch(value.group(0))
+            and _PIN_VERB_GAP.fullmatch(gap)
+            and not _PIN_NOUN_BEFORE.search(text, max(0, start - 16), start)):
+        return None
+    if (bare and _STANDARD_NAME.fullmatch(value.group(0))
+            and _SECURITY_BEFORE.search(
+                text, max(0, start - _PUBLIC_WINDOW), start)):
         return None
     return value.end()
 
@@ -375,6 +542,8 @@ def _keyword_spans(text):
     for match in _KEYWORD_RE.finditer(text):
         keyword = match.group("kw")
         if _public_code(text, match.start("kw"), match.end("kw")):
+            continue
+        if _adjective_clave(text, match.start("kw"), match.end("kw")):
             continue
         if _BARE_KEYWORD.fullmatch(keyword) and not _BARE_GAP.fullmatch(
                 match.group("gap")):
@@ -405,12 +574,29 @@ _TRAILING_RE = re.compile(
 _CLAUSE_END = re.compile(
     r"(?i)\s*(?:$|[.,;:!?)\n☀-➿\U0001f300-\U0001faff]"
     rf"|{_FILLER_WORD}{_LETTER_AFTER})")
+# The same in the four languages, and narrower: a 4 to 8 digit number, the
+# verb, then "your" ("482913 es tu código de verificación", "482913 é o seu
+# código", "482913 ist Ihr Bestätigungscode"). An article is not enough
+# ("seit 2023 ist das Passwort geändert", "en 2024 la contraseña cambió"),
+# a number that follows a word is not the subject ("seit 2023 ist Ihr
+# Passwort abgelaufen", "Zimmer 4120 ist Ihr ..."), and a bare "código" /
+# "code" must end its clause there ("482913 es tu código de reserva" is a
+# booking).
+_INTL_TRAILING_RE = re.compile(
+    r"(?i)(?<![\w$₪€£.:/\-,])(?<![^\W_]\s)"
+    r"(?P<code>\d(?:[ -]?\d){3,7})(?![ -]?\d)(?!\s*[:/.,]\d)"
+    rf"\s+{_INTL_LINK}\s+(?:(?:o|a|el|la|le)\s+)?"
+    r"(?:tu|su|seu|sua|teu|tua|votre|ton|ihr|deine?)\s+"
+    r"(?:(?:nov[oa]|nuev[oa]|nouveau|neue[rs]?)\s+)?"
+    rf"(?P<kw>{_INTL_KEYWORD}){_LETTER_AFTER}")
+_STRICT_CLAUSE_END = re.compile(r"\s*(?:$|[.,;:!?)\n])")
 _USE_TO_RE = re.compile(
     rf"(?i){_LETTER_BEFORE}use\s+(?!(?:19|20)\d\d\s)(?P<code>\d{{4,8}})\s+"
     r"(?:to|for)\s+(?:log\s*in|login|sign\s*in|verify|confirm|reset)")
 _G_CODE_RE = re.compile(
     r"(?i)(?<![\w-])G-(?P<code>\d{6})(?!\d)"
-    r"(?=[^.!?\n]{0,60}?(?:code|verification|קוד))")
+    r"(?=[^.!?\n]{0,60}?(?:code|verification|קוד|c[oó]digo|verifica"
+    r"|best[aä]tigung))")
 
 
 def _trailing_spans(text):
@@ -425,7 +611,19 @@ def _trailing_spans(text):
         bare = _BARE_CODE.fullmatch(match.group("kw"))
         if bare and not match.group("link") and not match.group("modifier"):
             continue
+        # "objetivo 2026 clave: crecer": the year belongs to the noun
+        if _adjective_clave(text, match.start("kw"), match.end("kw")):
+            continue
         if not _CLAUSE_END.match(text, match.end()):
+            continue
+        yield match.span("code")
+    for match in _INTL_TRAILING_RE.finditer(text):
+        if _CURRENCY_AFTER.match(text, match.end("code")):
+            continue
+        if _public_code(text, match.start("kw"), match.end("kw")):
+            continue
+        if _BARE_CODE.fullmatch(match.group("kw")) and not (
+                _STRICT_CLAUSE_END.match(text, match.end())):
             continue
         yield match.span("code")
     for pattern in (_USE_TO_RE, _G_CODE_RE):
@@ -525,9 +723,12 @@ def _card_spans(text):
 def _redact_codes(value):
     """Apply the card, keyword and trailing-keyword passes to one text."""
     shadow, index = _shadow(value)
-    spans = sorted(span for spans in (
-        _card_spans(shadow), _keyword_spans(shadow), _trailing_spans(shadow))
-        for span in spans)
+    passes = [_card_spans(shadow), _keyword_spans(shadow),
+              _trailing_spans(shadow)]
+    plain = shadow.translate(_SEPARATOR_VARIANTS)
+    if plain != shadow:
+        passes.append(_keyword_spans(plain))
+    spans = sorted(span for spans in passes for span in spans)
     if not spans:
         return value
     if index is not None:
@@ -557,7 +758,7 @@ def redact_secrets(text):
     value = str(text or "")
     value = _CODE_RE.sub(r"\1[REDACTED]", value)
     value = _CREDENTIAL_RE.sub(r"\1[REDACTED]", value)
-    value = _INTL_CREDENTIAL_RE.sub(r"\1[REDACTED]", value)
+    value = _redact_intl_labels(value)
     value = _redact_codes(value)
     return _TOKEN_RE.sub("[REDACTED]", value)
 
