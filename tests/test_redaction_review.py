@@ -66,6 +66,7 @@ class KeptTest(Base):
         self.hidden("bank PIN TAN-482913", "482913")
         self.hidden("wifi pin WPS-4821", "4821")
         self.hidden("my pin AB-482913", "482913")
+        self.hidden("pin for the gate GT-4821", "4821")
         self.hidden("lock combo R24-L16-R08", "L16")
 
     def test_a_standards_name_is_not_a_code(self):
@@ -98,6 +99,9 @@ class KeptTest(Base):
         self.hidden("usuario admin clave: girasol", "girasol")
         self.hidden("4821 - clave: girasol", "girasol")
         # a noun a credential belongs to, or one on the line above
+        # somebody's secret word
+        self.hidden("Mi palabra clave: girasol", "girasol")
+        self.hidden("tu palabra clave: girasol", "girasol")
         self.hidden("Wifi clientes clave: bienvenido", "bienvenido")
         self.hidden("Wifi sala de reuniones clave: girasol", "girasol")
         self.hidden("Te mando los datos\nclave: Girasol2024", "Girasol2024")

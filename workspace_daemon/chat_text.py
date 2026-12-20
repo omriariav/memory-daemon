@@ -72,10 +72,18 @@ _CLAVE_ADJECTIVE = re.compile(
     r"(?: {1,2}\d{1,4})? {1,2}$")
 
 
+# "mi palabra clave: ..." is somebody's secret word, not a keyword.
+_POSSESSIVE_BEFORE = re.compile(
+    r"(?i)(?<![^\W\d_])(?:mis?|tus?|sus?|[nv]uestr[ao]s?)\s+$")
+
+
 def _adjective_clave(text, start, end):
     """True when text[start:end] is "clave" used as an adjective."""
-    return text[start:end].lower() == "clave" and bool(
-        _CLAVE_ADJECTIVE.search(text, max(0, start - 40), start))
+    if text[start:end].lower() != "clave":
+        return False
+    noun = _CLAVE_ADJECTIVE.search(text, max(0, start - 40), start)
+    return bool(noun) and not _POSSESSIVE_BEFORE.search(
+        text, max(0, noun.start() - 12), noun.start())
 
 
 _LINE_END = re.compile(r"[\r\n]")
@@ -320,6 +328,9 @@ _PIN_NOUN_BEFORE = re.compile(
     r"|that|bank|wi-?fi|wlan|router|card|sim|phone|door|gate|atm|debit"
     r"|credit|account|new|old|temporary|default|same|is|was)\s+$")
 _PINNED_ID = re.compile(r"[A-Za-z]{1,10}\d{0,2}-\d{1,6}")
+# Between the verb and what it pins: nothing, or an article. A place there
+# ("pin for the gate GT-4821") makes it the noun.
+_PIN_VERB_GAP = re.compile(r"(?i)\s+(?:(?:the|this|that)\s+)?")
 # A standard's name after "security code" is not a value ("security code
 # ISO27001"); after any other kind of code it still is one.
 _STANDARD_NAME = re.compile(
@@ -513,6 +524,7 @@ def _mixed_end(text, match):
     if value is None:
         return None
     if (_PIN_VERB.fullmatch(keyword) and _PINNED_ID.fullmatch(value.group(0))
+            and _PIN_VERB_GAP.fullmatch(gap)
             and not _PIN_NOUN_BEFORE.search(text, max(0, start - 16), start)):
         return None
     if (bare and _STANDARD_NAME.fullmatch(value.group(0))
