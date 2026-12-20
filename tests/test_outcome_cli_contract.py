@@ -186,6 +186,61 @@ class OutcomeCliContractTest(unittest.TestCase):
         self.assertEqual(
             memory_sink.open_item_ids(str(self.root), {TODO: "todo"}), {TODO})
 
+    def test_a_reply_captured_again_names_only_the_open_todos_above_it(self):
+        # root (todo) <- first (meeting) <- second (todo) <- third (meeting):
+        # both todos are open, but `second` follows `first`.
+        thread = "slack:c1:1.0"
+        self.seed("root", "todo", [thread])
+        self.seed("first", "meeting", [f"{thread}:2.5"], date="2026-07-27",
+                  follows=["root"])
+        self.seed("second", "todo", [f"{thread}:3.5"], date="2026-07-27",
+                  follows=["first"])
+        self.seed("third", "meeting", [f"{thread}:4.5"], date="2026-07-27",
+                  follows=["second"])
+        self.assertEqual(self.store_open(), {"root", "second"})
+        # The hazard: the store refuses a link from `first` to an entry
+        # that follows it, and the sink parks a capture so refused.
+        result, out = self.add(*self.add_args(
+            "meeting", "Kickoff, with the notes", f"{thread}:2.5",
+            extra=["--follows", "root,second"]))
+        self.assertNotEqual(result.returncode, 0, out)
+        self.assertEqual(memory_sink._deterministic_refusal(out),
+                         "follows_loop", out)
+        # Reply 2.5 captured again: only `root` is above its entry.
+        routed = memory_sink._route_to_outcome(
+            str(self.root), {"id": f"{thread}@2.5", "date": "2026-07-27"},
+            thread)
+        self.assertEqual(routed, (f"{thread}:2.5", None, False, ("root",)))
+        result, out = self.add(*self.add_args(
+            "meeting", "Kickoff, with the notes", routed[0],
+            extra=["--follows", ",".join(routed[3])]))
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("↻ matches existing first via", out)
+        self.assertEqual(self.store_open(), {"root", "second"})
+        # A middle reply captured again: `root` and `second` are above it.
+        routed = memory_sink._route_to_outcome(
+            str(self.root), {"id": f"{thread}@4.5", "date": "2026-07-27"},
+            thread)
+        self.assertEqual(
+            routed, (f"{thread}:4.5", None, False, ("root", "second")))
+        result, out = self.add(*self.add_args(
+            "meeting", "Review, with the notes", routed[0],
+            extra=["--follows", ",".join(routed[3])]))
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("↻ matches existing third via", out)
+        # A new reply follows the leaf and both todos, and closes them.
+        routed = memory_sink._route_to_outcome(
+            str(self.root), {"id": f"{thread}@5.5", "date": "2026-07-27"},
+            thread)
+        self.assertEqual(
+            routed, (f"{thread}:5.5", "third", True, ("root", "second")))
+        result, out = self.add(*self.add_args(
+            "note", "All of it is done", routed[0],
+            extra=["--follows", ",".join([routed[1], *routed[3]])]))
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("✓ created", out)
+        self.assertEqual(self.store_open(), set())
+
     def test_follows_validation_refusals_are_the_named_ones(self):
         self.seed(TODO, "todo", [CHAT_DAY], date="2026-07-30")
         result, out = self.add(*self.add_args(

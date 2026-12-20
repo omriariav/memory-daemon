@@ -354,7 +354,10 @@ class FakeStore:
     or pending decision that no entry closes) is never rewritten, a todo
     that a direct follower closes is RESOLVED (`is_open`, written out here
     from the store's src/chains.ts, not taken from the daemon), `--follows`
-    targets are validated, and a new entry's id must be unique. The real CLI
+    targets are validated (each exists, is not the written entry, is not
+    newer than it and does not link back to it), a type-split entry whose
+    derived id is taken gets the type as a suffix, and a new entry's id must
+    be unique. The real CLI
     is run by test_outcome_cli_contract and
     test_memory_open_rule_cli_contract (skipped without a store checkout).
     """
@@ -456,6 +459,15 @@ class FakeStore:
         new_id = opt.get("--id") or "-".join(
             [date, re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60]])
         by_id = {e["id"]: e for e in entries}
+        if not target and matches and "--id" not in opt:
+            base, n = new_id, 1  # a type-split sibling: a taken id is suffixed
+            while new_id in by_id:
+                new_id = f"{base}-{etype}" if n == 1 else f"{base}-{etype}-{n}"
+                n += 1
+
+        def links(entry):
+            return [value for field in ("follows",) + self.OUTCOMES
+                    for value in entry.get(field) or []]
         for follow in follows:
             own_id, own_date = (target["id"], target["date"]) if target \
                 else (new_id, date)
@@ -467,6 +479,16 @@ class FakeStore:
                 return refusal(
                     f"✗ --follows: target '{follow}' ({by_id[follow]['date']})"
                     f" must not be newer than '{own_id}' ({own_date})\n")
+            seen, queue = set(), links(by_id[follow])
+            while queue:  # everything the target links to, transitively
+                value = queue.pop(0)
+                if value == own_id:
+                    return refusal(
+                        f"✗ --follows: linking '{own_id}' → '{follow}' "
+                        "would create a cycle\n")
+                if value not in seen:
+                    seen.add(value)
+                    queue.extend(links(by_id.get(value) or {}))
         if target:
             front = {k: v for k, v in target.items() if not k.startswith("_")}
             front.update(

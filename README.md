@@ -2640,15 +2640,19 @@ Not every follower closes a todo (see
 [When a todo counts as open](#when-a-todo-counts-as-open)): when the outcome
 entry is a `meeting`, an `incident` or a pending decision, say, the todo is
 still open in the store although the chain has moved on. The capture still
-goes down the chain, so the day stays one entry, and it also names every todo
-/ pending decision of the chain that later entries follow and that no entry
-closed (dated no later than the capture) in `--follows`. A capture of a
-closing type then settles it, as the outcome re-add does for a todo that
-nothing follows yet; a capture of another type leaves it open, which is what
-the store says about it. The log line reads `also following <id> (still open:
-no entry closed it)`. An open entry at the end of the chain is never named:
-the store refuses an add that would rewrite it, and the outcome re-add follows
-it.
+goes down the chain, so the day stays one entry, and it also names in
+`--follows` the todos / pending decisions of the chain that no entry closed
+and that sit **above** the entry it writes: the ones that entry already
+descends from. A capture of a closing type then settles them, as the outcome
+re-add does for a todo that nothing follows yet; a capture of another type
+leaves them open, which is what the store says about them. The log line reads
+`also following <id> (still open: no entry closed it)`. An open item beside or
+below the written entry is never named (a reply captured again must not
+follow a todo raised after it: the store refuses a link to an entry that
+follows the one being written, or that is dated after it), nor is any when an
+entry outside the chain carries the id the capture is sent under. An open
+entry at the end of the chain is never named either: the store refuses an add
+that would rewrite it, and the outcome re-add follows it.
 The ledger row's `memory_thread_source_id` stays the chat-day id. If
 the store refuses the outcome add as well, the candidate is parked (see
 `memory.max_error_attempts`) instead of retrying forever.

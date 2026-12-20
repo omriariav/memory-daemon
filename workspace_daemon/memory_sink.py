@@ -2694,7 +2694,8 @@ def capture(routine, item, summary, dry_run=False):
     # A chat-day (or Slack thread) whose todo later entries follow: the next
     # capture goes down the chain to its leaf, never to the todo or to
     # another entry the chain has moved past. A todo of the chain that no
-    # entry closed yet is followed as well, so a closing capture settles it.
+    # entry closed yet, and that the written entry already descends from, is
+    # followed as well, so a closing capture settles it (`_open_above`).
     routed_follow = None
     routed_open = ()
     routed_outcome = None
@@ -3302,9 +3303,14 @@ def _resolved_chat_day(store, source_id, rid=None, item_date="", cache=None):
     todo first) that later entries link to and that are STILL OPEN by the
     store's rule (`open_item_ids`): only a direct closer resolves an item, so
     one followed only by a meeting, say, stays open while the chain moves
-    on. A capture that continues the chain follows them as well (see
-    `_route_to_outcome`); a leaf is never listed (the store refuses an add
-    that would rewrite an open leaf, and the outcome re-add follows it).
+    on. A capture that continues the chain follows those ABOVE the entry it
+    writes as well (see `_route_to_outcome`); a leaf is never listed (the
+    store refuses an add that would rewrite an open leaf, and the outcome
+    re-add follows it). For that choice: `above` maps every entry of the
+    chain to the chain entries it links to, transitively (its ancestors, as
+    read from the files), `dates` to its date, and `carriers` maps each
+    source id seen on an entry that names the chat-day id (any type, in the
+    chain or not) to the ids of the entries that carry it.
 
     A Gmail Chat follow-up entry (a source id ending `:followup-open`) is the
     owner's own reminder: it is a todo, so it closes the todo it follows, but
@@ -3329,12 +3335,17 @@ def _resolved_chat_day(store, source_id, rid=None, item_date="", cache=None):
 
     try:
         todos = {anchor: {} for anchor in anchors}
+        carriers = {}
         for frontmatter, _ in _store_entries(
                 store, needles=anchors, cache=cache):
             entry_id = frontmatter.get("id")
             ids = frontmatter.get("source_ids") or []
-            if (frontmatter.get("type") in OPEN_ITEM_TYPES
-                    and isinstance(entry_id, str) and isinstance(ids, list)):
+            if not isinstance(entry_id, str) or not isinstance(ids, list):
+                continue
+            for value in ids:
+                if isinstance(value, str):
+                    carriers.setdefault(value, set()).add(entry_id)
+            if frontmatter.get("type") in OPEN_ITEM_TYPES:
                 for anchor in anchors:
                     if anchor in ids:
                         todos[anchor][entry_id] = frontmatter
@@ -3391,11 +3402,23 @@ def _resolved_chat_day(store, source_id, rid=None, item_date="", cache=None):
                         reached.append(entry_id)
             frontier = reached
         ids_in_chain = set(chain) | {todo}
+        links = {
+            entry_id: [value for value in _link_targets(frontmatter)
+                       if value in ids_in_chain]
+            for entry_id, frontmatter in [(todo, todos[todo]), *chain.items()]}
         followed = set()
-        for frontmatter in chain.values():
-            followed.update(
-                value for value in _link_targets(frontmatter)
-                if value in ids_in_chain)
+        for entry_id in chain:
+            followed.update(links[entry_id])
+        above = {}
+        for entry_id in links:  # the ancestors of each entry, in the chain
+            seen = set()
+            queue = list(links[entry_id])
+            while queue:
+                value = queue.pop()
+                if value not in seen:
+                    seen.add(value)
+                    queue.extend(links[value])
+            above[entry_id] = seen
         # The chain's todos / pending decisions that later entries link to:
         # which of them does the store still count open?
         passed = {todo: todos[todo]}
@@ -3441,6 +3464,11 @@ def _resolved_chat_day(store, source_id, rid=None, item_date="", cache=None):
         "truncated": truncated,
         # the anchored todo first, then by depth below it
         "open": sorted(still_open, key=lambda value: (depth[value], value)),
+        "above": above,
+        "dates": {entry_id: str(frontmatter.get("date") or "")[:10]
+                  for entry_id, frontmatter
+                  in [(todo, todos[todo]), *chain.items()]},
+        "carriers": carriers,
     }
 
 
@@ -3477,11 +3505,17 @@ def _route_to_outcome(store, item, source_id, rid=None, cache=None):
     Not every follower closes a todo (see `open_item_ids`): after a meeting
     entry, say, the todo is still open in the store although the chain has
     moved on. The capture still continues the chain (one entry per day, as
-    before), and `open ids` names those todos / pending decisions, dated no
-    later than the item: the caller adds them to `--follows`, so a capture
-    of a closing type settles them, exactly as the outcome re-add does for an
-    open todo that nothing follows yet. Without that direct link the todo
-    would stay open in the store for good.
+    before), and `open ids` names those todos / pending decisions: the
+    caller adds them to `--follows`, so a capture of a closing type settles
+    them, exactly as the outcome re-add does for an open todo that nothing
+    follows yet. Without that direct link the todo would stay open in the
+    store for good.
+
+    Only an open item ABOVE the entry the add writes is named (see
+    `_open_above`): one that this entry already descends from. An item
+    beside it or below it is left alone: the store refuses a link to an
+    entry that follows the one being written (a cycle) or that is dated
+    after it, and such a refusal would park a capture that needs no link.
 
     WhatsApp and Gmail: a leaf that carries `<chat-day>:<suffix>` (Gmail:
     `gmail:<thread>:<message id>`) is refreshed in place
@@ -3503,17 +3537,9 @@ def _route_to_outcome(store, item, source_id, rid=None, cache=None):
     if not found:
         return None
     versioned = _outcome_source_id(item, found["anchor"])
-    member = {row[2]: row for row in found["members"]}
 
-    def still_open(under, besides=None):
-        # Never an entry that carries the id the add is sent under: the
-        # store resolves the add to that entry, and naming it in --follows
-        # would turn an in-place refresh into a refusal.
-        return tuple(
-            value for value in found["open"]
-            if value != besides and SOURCE_FOLLOWS_RE.fullmatch(value)
-            and under not in member[value][4]
-            and (not item_date or member[value][1][:10] <= item_date))
+    def still_open(under, target=None):
+        return _open_above(found, source_id, under, target, item_date)
 
     if source_id.startswith(("whatsapp:", "gmail:")):
         if found["leaf_sid"]:
@@ -3543,7 +3569,60 @@ def _route_to_outcome(store, item, source_id, rid=None, cache=None):
     target = max(pool, key=lambda row: (row[3], row[:3]))[2]
     if not SOURCE_FOLLOWS_RE.fullmatch(target):
         return None
-    return versioned, target, True, still_open(versioned, besides=target)
+    return versioned, target, True, still_open(versioned, target)
+
+
+def _open_above(found, source_id, under, target, item_date):
+    """The open todos / pending decisions of a chain (`found`, from
+    `_resolved_chat_day` for `source_id`) that an add sent under the source
+    id `under` may name in `--follows` beside `target` (the chain entry it
+    follows, or None for a refresh in place): those the entry it writes
+    already descends from.
+
+    The extra link must never be the reason the store refuses the add. The
+    store validates each `--follows` target against the entry it writes
+    (src/chains.ts, `validateFollowsTargets`): the target exists, is not that
+    entry, is not dated after it, and does not link back to it (a cycle).
+    The add is resolved to an entry that carries `under`, or to a new entry
+    (src/cli.ts, the `add` target; a routed capture has no other source id).
+    So an open item O is named only when all of this holds:
+
+    - Every entry that carries `under` is in the chain, O is above each of
+      them (they link to O already, through the chain), none of them is O
+      or above O, and O is not dated after any of them. Whichever of them
+      the store rewrites, O is an entry it already descends from: no self
+      link, no cycle (the store holds none, and O links back to none of
+      them), not newer.
+    - With `target`: O is above `target` and not dated after it. The store
+      walks everything `target` links to when it checks `target`, and that
+      includes O and all O links to: an add that passes for `target` passes
+      for O too, whatever entry it writes (a NEW entry whose id equals O's
+      is refused for `target` already, as a cycle).
+    - O is not dated after the item: a new entry (also the sibling the
+      store splits off when no carrier can take the type) gets the item's
+      date, and nothing links to a new entry.
+
+    An item beside or below the written entry is therefore never named: it
+    stays open until a capture that is written below it closes it.
+    """
+    if source_id not in under:
+        # The scan that found the carriers read the files that name
+        # `source_id`: it knows every carrier only of an id built on it.
+        return ()
+    above, dates = found["above"], found["dates"]
+    below = set(found["carriers"].get(under, ()))
+    if target:
+        below.add(target)
+    if not below or any(entry_id not in above for entry_id in below):
+        return ()
+    return tuple(
+        value for value in found["open"]
+        if SOURCE_FOLLOWS_RE.fullmatch(value)
+        and (not item_date or dates[value] <= item_date)
+        and all(value != entry_id and value in above[entry_id]
+                and entry_id not in above[value]
+                and dates[value] <= dates[entry_id]
+                for entry_id in below))
 
 
 def _open_todo_outcome_retry(args, result, item, source_id):

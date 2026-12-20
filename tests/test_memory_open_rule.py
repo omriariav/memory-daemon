@@ -11,6 +11,7 @@ tests/test_memory_open_rule_cli_contract.py compares it with the real CLI.
 
 All data is synthetic: invented ids, titles and bodies.
 """
+import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -505,6 +506,133 @@ class RoutingTest(unittest.TestCase):
             CHAT_DAY)
         self.assertEqual(routed, (f"{CHAT_DAY}:{DIGEST}", None, False, ("todo",)))
 
+    # --- only an open item ABOVE the written entry is named ------------------
+    #
+    # The store validates every `--follows` target against the entry it
+    # writes: not that entry, not dated after it, not linking back to it.
+    # An extra link that fails that parks a capture that needed no link.
+
+    def thread_with_an_open_todo_below_the_first_reply(self):
+        # root (todo) <- first (meeting) <- second (todo) <- third (meeting)
+        self.store.seed("root", "todo", [self.SLACK], date="2026-07-20")
+        self.store.seed("first", "meeting", [f"{self.SLACK}:2.5"],
+                        follows=["root"])
+        self.store.seed("second", "todo", [f"{self.SLACK}:3.5"],
+                        follows=["first"])
+        self.store.seed("third", "meeting", [f"{self.SLACK}:4.5"],
+                        follows=["second"])
+        found = memory_sink._resolved_chat_day(self.tmp.name, self.SLACK)
+        self.assertEqual(found["open"], ["root", "second"])
+
+    def test_a_reply_captured_again_never_follows_an_open_todo_below_it(self):
+        # `second` follows `first`: the store refuses first -> second as a
+        # cycle, and the capture would be parked.
+        self.thread_with_an_open_todo_below_the_first_reply()
+        routed = memory_sink._route_to_outcome(
+            self.tmp.name, {"id": f"{self.SLACK}@2.5", "date": DAY},
+            self.SLACK)
+        self.assertEqual(routed, (f"{self.SLACK}:2.5", None, False, ("root",)))
+        again = self.slack("2.5", "meeting", "Kickoff, with the notes")
+        self.assertEqual((again["memory"], again["memory_entry_id"]),
+                         ("updated", "first"))
+        self.assertEqual(self.entry("first")["follows"], ["root"])
+        self.assertEqual(len(self.store.calls), 1)
+
+    def test_a_middle_reply_captured_again_follows_only_what_is_above_it(self):
+        self.thread_with_an_open_todo_below_the_first_reply()
+        self.store.seed("fourth", "pending-decision", [f"{self.SLACK}:5.5"],
+                        follows=["third"])
+        self.store.seed("fifth", "meeting", [f"{self.SLACK}:6.5"],
+                        follows=["fourth"])
+        again = self.slack("4.5", "meeting", "Review, with the notes")
+        self.assertEqual((again["memory"], again["memory_entry_id"]),
+                         ("updated", "third"))
+        # `root` and `second` are above it; `fourth` is open too, but below
+        self.assertEqual(sorted(self.entry("third")["follows"]),
+                         ["root", "second"])
+
+    def test_a_new_reply_follows_the_open_todos_above_the_leaf(self):
+        self.thread_with_an_open_todo_below_the_first_reply()
+        reply = self.slack("5.5", "note", "All of it is done")
+        self.assertEqual(reply["memory"], "created")
+        self.assertEqual(self.entry(reply["memory_entry_id"])["follows"],
+                         ["third", "root", "second"])
+        self.assertFalse(self.is_open("root"))
+        self.assertFalse(self.is_open("second"))
+
+    def test_an_open_item_beside_the_refreshed_leaf_is_not_named(self):
+        # todo <- outcome (the day's entry), and beside it
+        # todo <- hand-pending <- hand-meeting
+        self.store.seed("todo", "todo", [CHAT_DAY], date="2026-07-20")
+        self.store.seed("outcome", "meeting", [f"{CHAT_DAY}:{DIGEST}"],
+                        follows=["todo"], updated="2026-07-27T12:00:00")
+        self.store.seed("hand-pending", "pending-decision", ["manual:p"],
+                        follows=["todo"], tags=["manual"])
+        self.store.seed("hand-meeting", "meeting", ["manual:m"],
+                        follows=["hand-pending"], tags=["manual"])
+        found = memory_sink._resolved_chat_day(self.tmp.name, CHAT_DAY)
+        self.assertEqual(found["open"], ["todo", "hand-pending"])
+        again = self.capture(LATER, "meeting", "Call, part 2")
+        self.assertEqual((again["memory"], again["memory_entry_id"]),
+                         ("updated", "outcome"))
+        self.assertEqual(self.entry("outcome")["follows"], ["todo"])
+
+    def test_a_new_entry_follows_only_the_open_items_above_its_target(self):
+        # todo <- side (pending) <- side-end (meeting), and the deeper branch
+        # todo <- a (meeting) <- b (pending) <- c (meeting)
+        self.store.seed("todo", "todo", [self.SLACK], date="2026-07-20")
+        self.store.seed("side", "pending-decision", ["manual:s"],
+                        follows=["todo"])
+        self.store.seed("side-end", "meeting", ["manual:se"], follows=["side"])
+        self.store.seed("a", "meeting", ["manual:a"], follows=["todo"])
+        self.store.seed("b", "pending-decision", ["manual:b"], follows=["a"])
+        self.store.seed("c", "meeting", ["manual:c"], follows=["b"])
+        routed = memory_sink._route_to_outcome(
+            self.tmp.name, {"id": f"{self.SLACK}@2.5", "date": DAY},
+            self.SLACK)
+        self.assertEqual(
+            routed, (f"{self.SLACK}:2.5", "c", True, ("todo", "b")))
+
+    def test_an_entry_outside_the_chain_that_carries_the_id_stops_the_links(
+            self):
+        # The store would resolve the add to `stray`, and nothing here says
+        # what `stray` links to or what links to it.
+        self.store.seed("todo", "todo", [self.SLACK], date="2026-07-20")
+        self.store.seed("hand-meeting", "meeting", ["manual:m"],
+                        follows=["todo"])
+        self.store.seed("stray", "note", [f"{self.SLACK}:2.5"])
+        routed = memory_sink._route_to_outcome(
+            self.tmp.name, {"id": f"{self.SLACK}@2.5", "date": DAY},
+            self.SLACK)
+        self.assertEqual(
+            routed, (f"{self.SLACK}:2.5", "hand-meeting", True, ()))
+
+    def test_every_entry_that_carries_the_id_must_be_below_the_item(self):
+        # todo <- first <- mid (pending) <- hand (leaf, no id of its own):
+        # the day's version id is on `first`, which the store may rewrite.
+        self.store.seed("todo", "todo", [CHAT_DAY], date="2026-07-20")
+        self.store.seed("first", "meeting", [f"{CHAT_DAY}:{DIGEST}"],
+                        follows=["todo"])
+        self.store.seed("mid", "pending-decision", ["manual:p"],
+                        follows=["first"])
+        self.store.seed("hand", "meeting", ["manual:m"], follows=["mid"])
+        routed = memory_sink._route_to_outcome(
+            self.tmp.name, {"id": f"{CHAT_DAY}@{DIGEST}", "date": DAY},
+            CHAT_DAY)
+        self.assertEqual(
+            routed, (f"{CHAT_DAY}:{DIGEST}", "hand", True, ("todo",)))
+
+    def test_an_open_item_dated_after_the_refreshed_entry_is_not_named(self):
+        # Only a hand edit dates an entry before the todo it follows; the
+        # store compares the target with the entry it rewrites.
+        self.store.seed("root", "todo", [self.SLACK], date=DAY)
+        self.store.seed("first", "meeting", [f"{self.SLACK}:2.5"],
+                        follows=["root"], date="2026-07-26")
+        routed = memory_sink._route_to_outcome(
+            self.tmp.name, {"id": f"{self.SLACK}@2.5", "date": DAY},
+            self.SLACK)
+        self.assertEqual(routed, (f"{self.SLACK}:2.5", None, False, ()))
+
     def test_a_leaf_is_never_listed_as_open(self):
         # An open leaf is the store's to guard: it refuses an add that would
         # rewrite it, and the outcome re-add follows it.
@@ -533,6 +661,117 @@ class RoutingTest(unittest.TestCase):
         self.store.seed("call", "meeting", ["manual:c"], follows=["reminder"])
         found = memory_sink._resolved_chat_day(self.tmp.name, thread)
         self.assertEqual(found["open"], ["todo"])
+
+
+class ExtraLinksNeverRefuseTest(unittest.TestCase):
+    """The open items a routed capture also follows never change what the
+    store answers: over many invented chains (several branches, ids carried
+    twice or outside the chain, mixed dates, a title that collides with an
+    entry's id) the capture ends the same way with and without them."""
+
+    KINDS = ("todo", "pending-decision", "meeting", "note", "meeting")
+    DAYS = ("2026-07-25", "2026-07-26", "2026-07-27")
+
+    def scenario(self, rng):
+        slack = rng.random() < 0.5
+        anchor = "slack:c1:1.0" if slack else CHAT_DAY
+
+        def own(index):
+            return (f"{anchor}:{index}.5" if slack
+                    else f"{anchor}:{index:016x}")
+
+        first = rng.choice(self.DAYS)
+        entries = [{"id": f"{first}-e0", "type": "todo", "date": first,
+                    "sids": [anchor], "follows": []}]
+        for index in range(1, rng.randint(2, 7)):
+            targets = rng.sample(entries, k=min(len(entries),
+                                                rng.choice((1, 1, 1, 2))))
+            date = max(t["date"] for t in targets)
+            if rng.random() < 0.3:
+                date = rng.choice([d for d in self.DAYS if d >= date])
+            sids = rng.choice((
+                [f"manual:{index}"], [own(index)], [own(index)],
+                [own(rng.randint(1, index))]))
+            entries.append({
+                "id": f"{date}-e{index}", "type": rng.choice(self.KINDS),
+                "date": date, "sids": sids,
+                "follows": [t["id"] for t in targets]})
+        if rng.random() < 0.15:  # the id of a reply, outside the chain
+            date = rng.choice(self.DAYS)
+            entries.append({
+                "id": f"{date}-stray", "type": rng.choice(self.KINDS),
+                "date": date, "sids": [own(rng.randint(1, len(entries)))],
+                "follows": []})
+        index = rng.randint(1, len(entries))
+        title = (rng.choice(entries)["id"][11:] if rng.random() < 0.15
+                 else "A capture")
+        item = {"id": (f"{anchor}@{index}.5" if slack
+                       else f"{anchor}@{index:016x}"),
+                "source_id": anchor, "title": title,
+                "date": rng.choice(self.DAYS), "frontmatter": {}}
+        return entries, item, rng.choice(self.KINDS)
+
+    def run_capture(self, entries, item, etype, extra_links):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = FakeStore(tmp)
+            for entry in entries:
+                store.seed(entry["id"], entry["type"], entry["sids"],
+                           follows=entry["follows"], date=entry["date"],
+                           title=entry["id"][11:])
+            memory_sink._slug_cache[tmp] = set()
+            self.addCleanup(memory_sink._slug_cache.pop, tmp, None)
+            routine = {"id": "r", "memory": {
+                "store": tmp, "type": "note", "extract": True}}
+            extraction = {"worthy": True, "type": etype,
+                          "title": item["title"], "owner_attention": True,
+                          "people": [], "tags": ["x"], "follows": [],
+                          "body": "words"}
+            named = []
+            real = memory_sink._open_above
+
+            def open_above(*args):
+                named.append(real(*args))
+                return named[-1] if extra_links else ()
+
+            with mock.patch.object(memory_sink, "_extract",
+                                   return_value=extraction), \
+                    mock.patch.object(memory_sink, "_cli",
+                                      side_effect=store.cli), \
+                    mock.patch.object(
+                        memory_sink, "_authenticated_identity",
+                        return_value={"email": None, "person": None,
+                                      "safe": False}), \
+                    mock.patch.object(memory_sink.subprocess, "run",
+                                      return_value=FakeResult()), \
+                    mock.patch.object(memory_sink, "_open_above",
+                                      side_effect=open_above), \
+                    mock.patch.object(memory_sink, "log"):
+                try:
+                    result = memory_sink.capture(routine, dict(item), "s")
+                    ended = "written" if result.get("memory") in (
+                        "created", "updated", "unchanged") else str(result)
+                except memory_sink.MemoryRefused as exc:
+                    ended = f"refused: {exc}"
+                except RuntimeError as exc:
+                    ended = f"error: {exc}"
+            return ended.split(":")[0], ended, any(named)
+
+    def test_a_capture_ends_the_same_way_with_and_without_them(self):
+        rng = random.Random(217)
+        with_links = refreshes = 0
+        for number in range(400):
+            entries, item, etype = self.scenario(rng)
+            without, _, _ = self.run_capture(entries, item, etype, False)
+            ended, text, named = self.run_capture(entries, item, etype, True)
+            self.assertEqual(
+                ended, without,
+                f"scenario {number}: {text}\n{item} as {etype}\n"
+                + "\n".join(str(e) for e in entries))
+            with_links += named
+            refreshes += named and ended == "written"
+        # the scenarios do reach the code under test
+        self.assertGreater(with_links, 60)
+        self.assertGreater(refreshes, 40)
 
 
 class GoogleTasksResolvedTest(StoreCase):
