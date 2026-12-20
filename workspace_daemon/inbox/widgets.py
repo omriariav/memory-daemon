@@ -502,8 +502,10 @@ class ThreadView(VerticalScroll):
         if before is None:
             return
         delta = self.virtual_size.height - before
-        if delta or self._keep_waiting <= 0:
-            self._keep_from = None
+        # A correction still to come measures from here: a second reply
+        # drawn before this one ran is laid out after it.
+        self._keep_from = (
+            self.virtual_size.height if self._keep_waiting > 0 else None)
         if delta and self.scroll_y > 0:
             self.scroll_to(y=max(0, self.scroll_y + delta), animate=False,
                            immediate=True)
