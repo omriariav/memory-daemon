@@ -328,6 +328,8 @@ def reset_entry(entry, now=None):
     error = entry.get("memory_parked_error")
     record = {k: v for k, v in entry.items() if k not in _PARKED_FIELDS}
     runner._keep_attempts(record, _FRESH)
+    for field in runner._SINK_STOP_FIELDS:  # a fresh start in every counter
+        record.pop(field, None)
     record["memory_error"] = str(
         error or f"parked ({entry.get('memory_parked_reason') or 'unknown'}); "
                  "retry requested")[:300]

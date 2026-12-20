@@ -496,6 +496,23 @@ def routine_rows(
             and bool(entry.get("memory_retry_requested_at"))
             for entry in entries
         )
+        # A model call the CLI stopped on its own limit leaves an
+        # `analyze_error` row that the next run tries again (see
+        # runner._analyze_stop). Counted apart: one that waits for another
+        # try, and one no run has counted because every call of its runs
+        # stopped, which points at the setting and not at the item. A row
+        # with a counted stop is the first kind whatever else it carries: the
+        # runner counts its next stop too (_settle_analyze_stops).
+        def stopped(entry):
+            return "analyze_error" in entry and _within(
+                entry.get("processed_at"), now, MEMORY_ERROR_WINDOW_SECONDS)
+
+        stop_setting = sum(
+            stopped(entry) and bool(entry.get("analyze_exempt_runs"))
+            and not entry.get("analyze_attempts")
+            for entry in entries
+        )
+        stop_waiting = sum(stopped(entry) for entry in entries) - stop_setting
         # Seen-but-judged-non-durable is a distinct outcome from "never
         # fetched"; expose it here so the distinction does not require
         # reading raw daemon logs.
@@ -640,6 +657,8 @@ def routine_rows(
             "extract_failed": extract_failed,
             "near_duplicates": near_duplicates,
             "retry_pending": retry_pending,
+            "stop_waiting": stop_waiting,
+            "stop_setting": stop_setting,
         })
     return rows
 
@@ -839,6 +858,22 @@ def render(base_dir, routines, label=DEFAULT_LAUNCHD_LABEL, now=None):
                 f"Info: {row['routine']}: {row['retry_pending']} item(s) "
                 "retry pending (reset by `daemon.py retry-parked`, not "
                 "tried again yet)"
+            )
+    for row in rows:
+        if row.get("stop_waiting"):
+            lines.append(
+                f"Info: {row['routine']}: {row['stop_waiting']} item(s) "
+                "whose model call was stopped by its limit, tried again on "
+                "the next run (parked at its second counted stop)"
+            )
+        if row.get("stop_setting"):
+            lines.append(
+                f"Info: {row['routine']}: {row['stop_setting']} item(s) "
+                "not captured because every model call of the run was "
+                "stopped by its limit; check the limit the run's errors name "
+                "(usually analyze.max_budget_usd). Each is tried again on "
+                "every run and parked once its stops have cost about 1 USD "
+                "(two runs at least) or have gone on for a day"
             )
     for row in rows:
         if row.get("near_duplicates"):

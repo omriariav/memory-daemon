@@ -341,6 +341,18 @@ OPERATOR_CONFIRMED_SOURCE_ID_RE = re.compile(
 )
 
 
+# Forced summaries (_operator_confirmed_summary) that came back in this
+# process. It is the one model call of a capture whose stop on the CLI's limit
+# is raised out of `capture` (a stopped extraction is stored as a plain note),
+# so it is the only proof that this call's limit is workable: the runner
+# compares the count around a capture (runner._settle_sink_stops).
+_FORCED_SUMMARIES = [0]
+
+
+def forced_summary_count():
+    return _FORCED_SUMMARIES[0]
+
+
 def memory_cfg(routine):
     cfg = routine.get("memory")
     return cfg if isinstance(cfg, dict) else {}
@@ -1924,6 +1936,7 @@ def _operator_confirmed_summary(routine, item):
     if note:
         prompt += "\n" + note
     summary = llm.analyze(routine, prompt).strip()
+    _FORCED_SUMMARIES[0] += 1
     if not summary or summary == "NOT MEMORY-WORTHY":
         raise NoUsableSummary(
             "operator-confirmed source did not produce a usable summary"

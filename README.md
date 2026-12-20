@@ -3229,6 +3229,11 @@ model. Three config-driven guards, all safe by default:
       first. A candidate that already has a counted stop keeps counting. A
       handler that sets its own budget or model is judged by its own calls;
       handlers that share the routine's are judged together.
+    - **`status` shows the ones still waiting.** An `Info:` line counts
+      the items whose call was stopped and that get one more try, and
+      another the items no run has counted because every call stopped,
+      with the setting to check. Both look at the last 24 hours, so a
+      routine that has not run for a day shows neither.
     - **A run that ends early counts nothing.** A stop is counted at the
       end of its run. If the run is killed before that, the row keeps
       `analyze_unsettled: true` and that stop is later kept as an uncounted
@@ -3241,11 +3246,19 @@ model. Three config-driven guards, all safe by default:
       `slack_mcp`, `gmail_mcp`, ...) has moved its cursor past the item, and
       the log line says so in place of the `retry-parked` advice: such an
       item has to be re-captured by hand.
-    - The same stop in the memory sink's own model call parks at two
-      attempts as well (`model call stopped (...)`). Any other failure of a
-      model call is not counted by this rule and is retried as before. A
-      row parked at the analyze step never reached a `memory add`, so it is
-      not part of a `memory-adds:` streak.
+    - The same stop in the memory sink's own model call (the forced
+      summary of a saved or operator-confirmed item; a stopped extraction is
+      stored as a plain note) follows the same rules: it parks at two
+      counted stops (`model call stopped (...)`), and when every such call
+      of a run stops and none comes back, the stops are not counted. They
+      have counters of their own (`memory_stop_runs`, `memory_stop_first_at`,
+      `memory_stop_spend_usd`), apart from an outage's, and the same two
+      bounds park them as `repeated stop (...)`. A stop whose run ended
+      early keeps `memory_stop_unsettled: true` and counts nothing. A Slack
+      saved thread still gives up after its own three failed runs, which can
+      come first. Any other failure of a model call is not counted by this
+      rule and is retried as before. A row parked at the analyze step never
+      reached a `memory add`, so it is not part of a `memory-adds:` streak.
   - **Per version.** The count is kept per candidate id, so a source that puts
     a version in its candidate ids (WhatsApp chat-days, Slack replies, Chat
     batches) starts again at 0 for a new version, and a success clears it. A
