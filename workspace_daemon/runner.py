@@ -3234,7 +3234,7 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
             raise
         return _analyze_stop(
             routine, source, item, processed, exc, totals, handler_id)
-    _RUN_ANALYZE_OK.add((rid, handler_id))
+    _RUN_ANALYZE_OK.add((rid, _analyze_profile(routine)))
     summary, label = llm.split_label(content, label_catalog)
     if static:
         # A configured label still goes through the catalog so a typo in the YAML
@@ -3448,9 +3448,10 @@ PARKED_AT_ANALYZE = "analyze"
 
 # Stopped analyze calls of this run: one dict per stop, so
 # _settle_analyze_stops can tell one oversized candidate from a setting that
-# stops every call. _RUN_ANALYZE_OK holds the (routine id, handler id) pairs
-# that had at least one analyze call succeed in this run (a handler profile
-# may set its own budget). Both are reset by run().
+# stops every call. _RUN_ANALYZE_OK holds the (routine id, analyze settings)
+# pairs that had at least one analyze call succeed in this run (a handler
+# may set its own budget or model, see _analyze_profile). Both are reset by
+# run().
 _RUN_ANALYZE_STOPS = []
 _RUN_ANALYZE_OK = set()
 # The source kinds `retry-parked` can bring back (retry_parked._SOURCE_CHECKS
@@ -3523,12 +3524,12 @@ def _park_analyze_stop(processed, item_id, record, reason, stops, first):
     # tool: a larger budget does not change that.
     setting = ("Raise analyze.max_budget_usd or exclude the item"
                if "budget" in reason else
-               "Exclude the item, or change what the instruction asks for")
+               "Exclude the item or change the routine's instruction")
     remedy = (
         f"{setting}, then run `daemon.py retry-parked`"
         if kind in RETRYABLE_PARKED_KINDS else
         f"`retry-parked` cannot bring a {kind or 'cursor'} item back (its "
-        f"source has moved past it). {setting} for the next ones, and "
+        f"source has moved past it). {setting} so the next ones pass, and "
         "re-capture this one by hand"
     )
     log(f"routine={record.get('rule_id')} PARKED id={item_id} ({reason}, "
@@ -3598,10 +3599,23 @@ def _analyze_stop(routine, source, item, processed, exc, totals, handler_id):
     record["analyze_unsettled"] = True
     processed.record(item["id"], record)
     _RUN_ANALYZE_STOPS.append({
-        "id": item["id"], "key": (rid, handler_id), "routine": routine,
+        "id": item["id"], "key": (rid, _analyze_profile(routine)),
+        "routine": routine,
         "prior": prior, "subtype": subtype,
     })
     return record
+
+
+def _analyze_profile(routine):
+    """What decides whether a call of this (effective) routine hits its
+    limit, as a key: the provider, the model and the budget. A handler
+    usually overrides the instruction only and so shares its routine's key (a
+    routine-wide bad budget is seen across handlers); one with its own budget
+    or model is judged by its own calls."""
+    analyze = routine.get("analyze")
+    analyze = analyze if isinstance(analyze, dict) else {}
+    return (str(analyze.get("provider")), str(analyze.get("model")),
+            _analyze_budget(routine))
 
 
 def _analyze_budget(routine):
@@ -3616,8 +3630,8 @@ def _settle_analyze_stops(processed, dry_run):
     """End of run: count this run's stopped calls, and park the candidates
     that earned it, unless the run shows the cause is the setting.
 
-    When two or more candidates of a routine (of one handler profile, which
-    may have its own budget) stopped and not one analyze call of it
+    When two or more candidates of a routine (with the same analyze settings:
+    a handler may have its own budget) stopped and not one analyze call of it
     succeeded in this run, the limit itself is the likely cause (a budget
     set too low stops every call). The stop of a candidate that has no
     counted stop yet is then not counted and does not park: the row stays

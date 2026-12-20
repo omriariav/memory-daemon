@@ -3137,7 +3137,8 @@ model. Three config-driven guards, all safe by default:
       0.25, 100 at 0.01, and never fewer than 2 runs whatever the budget),
       or after `max_error_attempts` such runs over 24 hours, whichever comes
       first. A candidate that already has a counted stop keeps counting. A
-      handler with its own `analyze` settings is judged by its own calls.
+      handler that sets its own budget or model is judged by its own calls;
+      handlers that share the routine's are judged together.
     - **A run that ends early counts nothing.** A stop is counted at the
       end of its run. If the run is killed before that, the row keeps
       `analyze_unsettled: true` and that stop is later kept as an uncounted

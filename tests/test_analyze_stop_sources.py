@@ -292,25 +292,46 @@ class SettingWideStopTest(ManyCandidates, unittest.TestCase):
         self.assertIn("check the routine's instruction", self.log_text())
         self.assertNotIn("max_budget_usd", self.log_text())
 
-    def test_a_handler_profile_is_judged_by_its_own_calls(self):
-        # a handler may set its own budget: a success of the routine's
-        # default profile says nothing about it
-        ids = self.ids()[:2]
+    def stop_in_handlers(self, routines, ok):
+        """One stop per (candidate, routine) pair, a success for `ok`, then
+        the end of the run; the rows."""
         store = state.Store(self.base)
-        routine = dict(self.routine(), _handler_id="digest")
-        for item_id in ids:
+        for item_id, routine in zip(self.ids(), routines):
             runner._analyze_stop(
                 routine, {"kind": "gchat"}, {"id": item_id}, store,
                 claude_bridge.BridgeLimitStop(BUDGET), {"errors": 0},
-                "digest")
-        runner._RUN_ANALYZE_OK.add(("sweep", None))
+                routine.get("_handler_id"))
+        for routine in ok:
+            runner._RUN_ANALYZE_OK.add(
+                ("sweep", runner._analyze_profile(routine)))
         with mock.patch.object(runner, "log"):
             runner._settle_analyze_stops(store, False)
         runner._RUN_ANALYZE_OK.clear()
-        for item_id in ids:
-            row = store.get(item_id)
+        return [store.get(item_id) for item_id in self.ids()[:len(routines)]]
+
+    def test_a_handler_with_its_own_budget_is_judged_by_its_own_calls(self):
+        # a success of the routine's default settings says nothing about it
+        own = dict(self.routine(), _handler_id="digest")
+        own["analyze"] = dict(own["analyze"], max_budget_usd=0.02)
+        for row in self.stop_in_handlers([own, own], ok=[self.routine()]):
             self.assertNotIn("analyze_attempts", row)
             self.assertEqual(row["analyze_exempt_runs"], 1)
+
+    def test_handlers_sharing_the_routines_settings_are_one_group(self):
+        # one stopping item in each of three handlers, under one bad budget
+        # (each with its own instruction, as a handler usually has)
+        routines = []
+        for name in ("one", "two", "three"):
+            routine = dict(self.routine(), _handler_id=name)
+            routine["analyze"] = dict(routine["analyze"],
+                                      instruction=f"Summarise {name}.")
+            routines.append(routine)
+        for row in self.stop_in_handlers(routines, ok=[]):
+            self.assertNotIn("analyze_attempts", row)
+            self.assertEqual(row["analyze_exempt_runs"], 1)
+        # and a success in any of them makes the stops the candidates' own
+        for row in self.stop_in_handlers(routines[:2], ok=[routines[2]]):
+            self.assertEqual(row["analyze_attempts"], 1)
 
     def test_stops_beside_a_call_that_worked_are_the_candidates_own(self):
         self.names = ("big-one", "big-two", "small")
@@ -411,7 +432,8 @@ class ParkedRemedyTest(ManyCandidates, unittest.TestCase):
         self.run_once()
         text = self.log_text()
         self.assertIn("PARKED id=" + self.ids()[0], text)
-        self.assertIn("change what the instruction asks for", text)
+        self.assertIn("change the routine's instruction so the next ones "
+                      "pass", text)
         self.assertNotIn("max_budget_usd", text)
 
     def test_a_row_an_earlier_run_could_not_settle_parks_at_the_next_stop(self):
