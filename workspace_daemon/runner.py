@@ -17,7 +17,7 @@ from email.utils import getaddresses
 
 from . import actions, chat_text, claude_bridge, config, contacts, drive, gchat_source, gmail, identity, labels, llm, local_triage, maintenance, memory_sink, mi_source, mila_source, notes, person_briefs, slack_source, state, time_utils, triviality, whatsapp_source, whisper_source
 from .count_only import report as count_report
-from . import gmail_mcp, person_resolver, slack_mcp, sleepclock, zoom_source
+from . import gmail_mcp, person_resolver, replay, slack_mcp, sleepclock, zoom_source
 from .shell import MissingBinary, log, utc_now_iso
 
 MAX_GMAIL_SOURCE_PEOPLE = 20
@@ -488,6 +488,7 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
                 source_overrides[(routine["id"], source_index)] = {
                     "_since_map": since_map,
                     "_gmail_mcp_runtime": runtime,
+                    "_routine_id": routine["id"],
                 }
                 if routine_active:
                     gmail_mcp_sources.append(
@@ -1577,6 +1578,27 @@ TRANSCRIPT_SOURCES = {
     "mila": mila_source,
     "whisper": whisper_source,
 }
+
+
+# Cursor sources whose retried captures are offered from the ledger
+# (replay.py): the failing or parked row of one keeps how its item was listed.
+REPLAY_SOURCES = {
+    "slack_mcp": slack_mcp,
+    "gmail_mcp": gmail_mcp,
+}
+
+
+def _keep_replay(record, source, candidate):
+    """Onto the failing or parked `record` of a REPLAY_SOURCES candidate: how
+    it was listed, and the mark of a retry `retry-parked` asked for, which a
+    row keeps for as long as it fails (a parked row loses it)."""
+    module = REPLAY_SOURCES.get(source.get("kind"))
+    if module is None or not isinstance(candidate, dict):
+        return record
+    if not replay.failing(record) and record.get("memory") != MEMORY_PARKED:
+        return record
+    return replay.keep(
+        record, candidate, module.replay_snapshot(source, candidate))
 
 
 # A source kind that fully handles some of its items after fetch (no analysis,
@@ -3241,7 +3263,8 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
         if processed is None:
             raise
         return _analyze_stop(
-            routine, source, item, processed, exc, totals, handler_id)
+            routine, source, item, processed, exc, totals, handler_id,
+            candidate)
     _RUN_ANALYZE_OK.add((rid, _analyze_profile(routine)))
     summary, label = llm.split_label(content, label_catalog)
     if static:
@@ -3401,6 +3424,8 @@ def _process(routine, source, candidate, fetch, processed, label_catalog,
                 "until source expansion succeeds"
             )
 
+    _keep_replay(record, source, candidate)
+
     # Two-phase. The note on disk is the expensive, irreversible half, so it is
     # ledgered immediately — with the whole action list marked pending, so that
     # dying here leaves the triage recoverable rather than lost. Recording only
@@ -3476,7 +3501,9 @@ _RUN_ANALYZE_STOPS = []
 _RUN_ANALYZE_OK = set()
 # The source kinds `retry-parked` can bring back (retry_parked._SOURCE_CHECKS
 # must list the same ones): every other source moves a cursor past the item.
-RETRYABLE_PARKED_KINDS = ("gmail", "mila", "whatsapp", "mi")
+# The REPLAY_SOURCES do too, and are offered from the ledger instead.
+RETRYABLE_PARKED_KINDS = (
+    "gmail", "mila", "whatsapp", "mi", "slack_mcp", "gmail_mcp")
 # What the uncounted stops of one candidate may cost before it parks anyway
 # (see _settle_analyze_stops): each stopped call costs about its budget.
 ANALYZE_EXEMPT_SPEND_USD = 1.0
@@ -3549,14 +3576,16 @@ def _park_analyze_stop(processed, item_id, record, reason, stops, first):
         f"{setting}, then run `daemon.py retry-parked`"
         if kind in RETRYABLE_PARKED_KINDS else
         f"`retry-parked` cannot bring a {kind or 'cursor'} item back (its "
-        f"source has moved past it). {setting} so the next ones pass, and "
-        "re-capture this one by hand"
+        f"source has moved past it). {setting} so the next ones pass; "
+        "this one is captured again only when its source lists new activity "
+        "for it"
     )
     log(f"routine={record.get('rule_id')} PARKED id={item_id} ({reason}, "
         f"{stops} stop(s)); not retried. {remedy}")
 
 
-def _analyze_stop(routine, source, item, processed, exc, totals, handler_id):
+def _analyze_stop(routine, source, item, processed, exc, totals, handler_id,
+                  candidate=None):
     """The ledger record of a candidate whose analyze call the CLI stopped on
     its own limit (claude_bridge.BridgeLimitStop), written to the ledger.
 
@@ -3609,6 +3638,7 @@ def _analyze_stop(routine, source, item, processed, exc, totals, handler_id):
     if handler_id:
         record["handler_id"] = handler_id
     _keep_analyze_stops(record, exc, prior)
+    _keep_replay(record, source, candidate)
     totals["errors"] += 1
     log(f"routine={rid} ERROR id={item['id']}: {exc}")
     if spent_out:  # only ever after runs that did not reach their settle
@@ -4008,6 +4038,7 @@ def _park_record(record, reason, attempts, first, error):
     record.pop("memory_error", None)
     for field in _SINK_STOP_FIELDS:
         record.pop(field, None)
+    record.pop(replay.MARK, None)  # a retry asked for (replay.py) ends here
     record.update({
         "memory": MEMORY_PARKED,
         "memory_attempts": attempts,

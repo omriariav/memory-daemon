@@ -36,7 +36,7 @@ from time import time as current_epoch
 
 import yaml
 
-from workspace_daemon import alerts, claude_bridge, config, gmail_mcp, identity, invalid_routines, llm, memory_sink, mila_source, preflight, retry_parked, runner, slack_watch, state, status, tui, watch_joins
+from workspace_daemon import alerts, claude_bridge, config, gmail_mcp, identity, invalid_routines, llm, memory_sink, mila_source, preflight, replay, retry_parked, runner, slack_watch, state, status, tui, watch_joins
 from workspace_daemon.actions import VALID_ACTIONS
 from workspace_daemon.shell import MissingBinary, log, set_log_file
 
@@ -334,7 +334,8 @@ def cmd_retry_parked(args):
         checker = retry_parked.Checker(BASE_DIR, routines)
         print(retry_parked.render(
             retry_parked.parked_rows(entries, args.routine, checker),
-            retry_parked.pending_rows(entries, args.routine), checked=True))
+            retry_parked.pending_rows(entries, args.routine), checked=True,
+            replaying=retry_parked.replaying_rows(entries, args.routine)))
         return 0
 
     def show_skipped(skipped, stream):
@@ -378,6 +379,11 @@ def cmd_retry_parked(args):
               "counting from 0:")
         for item_id in ids:
             print(f"  {item_id}")
+        entries = state.Store(BASE_DIR, dry_run=True).entries
+        if retry_parked.paced(entries, ids) > replay.MAX_PER_RUN:
+            print(f"slack_mcp and gmail_mcp captures are offered from the "
+                  f"ledger {replay.MAX_PER_RUN} a run per source, oldest "
+                  "first: the rest wait for the runs after")
     else:
         print("no parked capture can be retried; nothing changed")
     show_skipped(skipped, sys.stdout)
