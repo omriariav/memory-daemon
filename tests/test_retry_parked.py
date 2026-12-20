@@ -209,8 +209,7 @@ class RetryOneTest(Case):
         row = processed.get(OUTAGE)
         self.assertEqual(
             runner._prior_memory_attempts(processed, OUTAGE),
-            {"count": 0, "first": None, "outage": 0, "outage_first": None,
-             "spend": 0.0})
+            {"count": 0, "first": None, "outage": 0, "outage_first": None})
         self.assertNotIn("memory_outage_runs", row)
         self.assertNotIn("memory_outage_first_at", row)
         self.assertFalse(slack_mcp._already_done(processed, OUTAGE))
