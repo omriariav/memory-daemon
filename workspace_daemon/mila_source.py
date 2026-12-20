@@ -699,14 +699,16 @@ def _settled(entry):
     """True when a ledger row means the runner would skip the candidate.
 
     Mirrors the retry conditions in ``runner._run_owned``: a memory error or
-    hold, an incomplete expansion, or a non-final calendar rejection all get
-    reprocessed, so they still count as pending work.
+    hold, a model call stopped once, an incomplete expansion, or a non-final
+    calendar rejection all get reprocessed, so they still count as pending
+    work.
     """
     if entry is None:
         return False
     return not (
         "memory_error" in entry
         or entry.get("memory_held")
+        or "analyze_error" in entry
         or "expand_fallback" in entry
         or (entry.get("calendar_match_rejected") is True
             and not entry.get("calendar_match_final"))
@@ -1927,7 +1929,8 @@ def confirm(item, record):
     mine = next((p for p in pending if p["source_id"] == source_id), None)
     if mine is None:
         return
-    if record.get("memory_error") or record.get("memory_held"):
+    if (record.get("memory_error") or record.get("memory_held")
+            or record.get("analyze_error")):
         return
     pending.remove(mine)
     if record.get("memory") == "memory_error_parked":

@@ -1,0 +1,310 @@
+"""A stopped model call is really tried again, and a setting that stops every
+call parks nothing (follow-up to #213).
+
+Two faults in the first version:
+- the `analyze_error` row a first stop leaves was read as "done" by the
+  sources that decide from the ledger (slack_mcp, gmail_mcp, zoom, mi,
+  whatsapp, mila), so the promised second try never came and nothing parked;
+- a budget set too low stopped every call, parked the whole backlog in two
+  runs, and `retry-parked` cannot bring a cursor source's rows back.
+"""
+import datetime
+import json
+import unittest
+from unittest import mock
+
+import test_analyze_stop as base
+import test_gmail_mcp as g
+from workspace_daemon import (
+    claude_bridge, config, count_only, local_triage, memory_sink, mi_source,
+    mila_source, retry_parked, runner, slack_mcp, state, whatsapp_source,
+)
+
+BUDGET = base.BUDGET
+STOP_ROW = {
+    "rule_id": "r", "source_kind": "x", "source_id": "s",
+    "processed_at": "2026-07-28T10:15:00Z",
+    "analyze_error": "claude run failed: result subtype " + BUDGET,
+    "analyze_attempts": 1,
+    "analyze_first_attempt_at": "2026-07-28T10:15:00Z"}
+
+
+class StopRowIsNotDoneTest(unittest.TestCase):
+    """Every reader of the ledger agrees with the runner: the row is retried."""
+
+    def setUp(self):
+        self.ledger = mock.Mock(get=lambda item_id: dict(STOP_ROW))
+
+    def test_the_shared_check_of_the_connector_sources(self):
+        # slack_mcp, gmail_mcp and zoom list from this one
+        self.assertFalse(slack_mcp._already_done(self.ledger, "id"))
+        self.assertFalse(slack_mcp._saved_done(self.ledger, "id"))
+
+    def test_mi_keeps_the_session_open(self):
+        self.assertFalse(mi_source._done(self.ledger, "id"))
+
+    def test_whatsapp_lists_the_chat_day_again_and_keeps_its_archive(self):
+        self.assertFalse(whatsapp_source._settled(dict(STOP_ROW)))
+
+    def test_mila_still_has_pending_work(self):
+        self.assertFalse(mila_source._settled(dict(STOP_ROW)))
+
+    def test_a_preview_counts_it_as_work_to_do(self):
+        self.assertTrue(count_only._is_new(self.ledger, "id"))
+
+    def test_the_triage_report_calls_it_an_error(self):
+        self.assertEqual(local_triage.outcome_of(dict(STOP_ROW)), "error")
+
+    def test_a_settled_row_is_still_done(self):
+        done = mock.Mock(get=lambda item_id: {
+            "rule_id": "r", "memory": "created", "processed_at": "t"})
+        self.assertTrue(slack_mcp._already_done(done, "id"))
+        self.assertTrue(mi_source._done(done, "id"))
+        self.assertTrue(whatsapp_source._settled(done.get("id")))
+        self.assertTrue(mila_source._settled(done.get("id")))
+        self.assertFalse(count_only._is_new(done, "id"))
+
+    def test_retry_parked_says_what_the_row_is_waiting_for(self):
+        self.assertIn("tried again on the next run",
+                      retry_parked.row_state(dict(STOP_ROW)))
+
+
+class GmailMcpSecondTryTest(unittest.TestCase):
+    """The real runner and the real gmail_mcp listing, with a fake connector:
+    this source lists from the ledger, and used to skip the thread for good
+    after one stop."""
+
+    setUp = g.RunnerTest.setUp
+    utc_now = g.RunnerTest.utc_now
+    stop = True
+
+    def analyze(self, routine_, prompt):
+        self.prompts.append(prompt)
+        if self.stop:
+            raise claude_bridge.BridgeLimitStop(BUDGET)
+        return "A compact summary."
+
+    def ledger(self):
+        return json.loads(
+            (self.base / "state" / "processed.json").read_text())
+
+    def test_the_second_run_tries_again_and_the_second_stop_parks(self):
+        spec = g.routine(self.base / "vault")
+        key = f"gmail:{g.hexid(1)}@{g.hexid(3)}"
+        first = runner.run(self.base, [spec])
+        self.assertEqual(first["errors"], 1)
+        self.assertEqual(self.ledger()[key]["analyze_attempts"], 1)
+        self.clock[0] += 900
+        second = runner.run(self.base, [spec])
+        self.assertEqual(second["errors"], 1)
+        self.assertEqual(len(self.prompts), 2)  # tried again
+        row = self.ledger()[key]
+        self.assertEqual(row["memory"], runner.MEMORY_PARKED)
+        self.assertEqual(row["memory_parked_stage"], "analyze")
+        self.assertNotIn("analyze_error", row)
+        self.clock[0] += 900
+        third = runner.run(self.base, [spec])
+        self.assertEqual(third["errors"], 0)
+        self.assertEqual(len(self.prompts), 2)  # parked: no third call
+
+    def test_a_second_try_that_works_is_an_ordinary_capture(self):
+        spec = g.routine(self.base / "vault")
+        key = f"gmail:{g.hexid(1)}@{g.hexid(3)}"
+        runner.run(self.base, [spec])
+        self.stop = False
+        self.clock[0] += 900
+        with mock.patch.object(
+                memory_sink, "capture",
+                return_value={"memory": "created", "memory_entry_id": "e1"}):
+            totals = runner.run(self.base, [spec])
+        self.assertEqual(totals["errors"], 0)
+        self.assertEqual(len(self.prompts), 2)
+        row = self.ledger()[key]
+        self.assertNotIn("analyze_error", row)
+        self.assertNotIn("analyze_attempts", row)
+
+
+class ManyCandidates:
+    """The gchat harness of test_analyze_stop with several candidates; a
+    candidate whose name starts with `big` is the one the model stops on."""
+
+    setUp = base.AnalyzeStopTest.setUp
+    log_text = base.AnalyzeStopTest.log_text
+    names = ("big-one", "big-two", "big-three")
+    stop_all = False
+    budget = None
+
+    def routine(self):
+        routine = base.AnalyzeStopTest.routine(self)
+        if self.budget is not None:
+            routine["analyze"]["max_budget_usd"] = self.budget
+        return routine
+
+    def ids(self):
+        return [f"gchat:example-{name}:daily:2026-07-28@v1"
+                for name in self.names]
+
+    def run_once(self, after=datetime.timedelta(minutes=15)):
+        def candidates(source):
+            return [{"id": item_id, "title": item_id.split(":")[1],
+                     "raw": {"source_id": item_id.split("@")[0]}}
+                    for item_id in self.ids()]
+
+        def fetch(routine_, source, value):
+            return {"id": value["id"], "source_id": value["raw"]["source_id"],
+                    "source_kind": "gchat", "title": value["title"],
+                    "date": "2026-07-28",
+                    "body": f"Complete daily context of {value['title']}.",
+                    "frontmatter": {}}
+
+        def analyze(routine_, prompt):
+            self.calls += 1
+            if self.stop_all or "example-big" in prompt:
+                raise claude_bridge.BridgeLimitStop(BUDGET)
+            return "A compact summary."
+
+        def capture(routine, item, summary, dry_run=False):
+            self.captured.append(item["id"])
+            return {"memory": "created", "memory_entry_id": "e1"}
+
+        runner.SOURCES["gchat"] = (candidates, fetch)
+        self.clock += after
+        stamp = self.clock.strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.logs = []
+        with mock.patch.object(memory_sink, "capture", side_effect=capture), \
+                mock.patch.object(config, "validate", return_value=[]), \
+                mock.patch.object(runner.llm, "analyze", analyze), \
+                mock.patch.object(runner, "utc_now_iso", return_value=stamp), \
+                mock.patch.object(runner, "log", side_effect=self.logs.append):
+            return runner.run(self.base, [self.routine()])
+
+    def rows(self):
+        return state.load(self.base)
+
+    def parked(self):
+        return sorted(item_id for item_id, row in self.rows().items()
+                      if row.get("memory") == runner.MEMORY_PARKED)
+
+
+class SettingWideStopTest(ManyCandidates, unittest.TestCase):
+    def test_when_every_call_stops_nothing_is_counted_or_parked(self):
+        for _run in range(3):
+            totals = self.run_once()
+            self.assertEqual(totals["errors"], 3)
+            self.assertEqual(self.parked(), [])
+            self.assertIn("catch-up cursor held", self.log_text())
+        self.assertEqual(self.calls, 9)  # still tried on every run
+        for item_id in self.ids():
+            row = self.rows()[item_id]
+            self.assertIn("analyze_error", row)
+            self.assertNotIn("analyze_attempts", row)
+            self.assertEqual(row["analyze_exempt_runs"], 3)
+        self.assertIn("treated as a setting problem", self.log_text())
+        self.assertIn("analyze.max_budget_usd", self.log_text())
+
+    def test_once_the_setting_is_fixed_the_whole_backlog_is_captured(self):
+        self.stop_all = True
+        self.names = ("one", "two", "three")
+        self.run_once()
+        self.run_once()
+        self.assertEqual(self.parked(), [])
+        self.stop_all = False
+        totals = self.run_once()
+        self.assertEqual(totals["errors"], 0)
+        self.assertEqual(sorted(self.captured), sorted(self.ids()))
+        for item_id in self.ids():
+            row = self.rows()[item_id]
+            for key in runner._ANALYZE_STOP_FIELDS:
+                self.assertNotIn(key, row)
+
+    def test_it_is_bounded_by_what_the_stops_have_cost(self):
+        # each stop costs about the budget: 4 at the default 0.25 is 1 USD
+        for _run in range(3):
+            self.run_once()
+        self.assertEqual(self.parked(), [])
+        self.run_once()
+        self.assertEqual(self.parked(), sorted(self.ids()))
+        row = self.rows()[self.ids()[0]]
+        self.assertEqual(row["memory_parked_reason"],
+                         "repeated stop (error_max_budget_usd)")
+
+    def test_a_low_budget_buys_many_more_runs(self):
+        self.budget = 0.01
+        for _run in range(12):
+            self.run_once()
+        self.assertEqual(self.parked(), [])
+        self.assertEqual(
+            self.rows()[self.ids()[0]]["analyze_exempt_runs"], 12)
+
+    def test_it_is_bounded_in_time_like_an_outage(self):
+        # memory.max_error_attempts runs (5 by default) over 24 hours or more
+        self.budget = 0.01
+        self.run_once()
+        for _run in range(3):
+            self.run_once(after=datetime.timedelta(hours=6))
+        self.assertEqual(self.parked(), [])
+        self.run_once(after=datetime.timedelta(hours=6, minutes=1))
+        self.assertEqual(self.parked(), sorted(self.ids()))
+        row = self.rows()[self.ids()[0]]
+        self.assertEqual(row["memory_parked_reason"],
+                         "repeated stop (error_max_budget_usd)")
+        self.assertEqual(row["memory_parked_stage"], "analyze")
+        for key in runner._ANALYZE_STOP_FIELDS:
+            self.assertNotIn(key, row)
+        calls = self.calls
+        self.run_once()
+        self.assertEqual(self.calls, calls)  # parked: not paid for again
+
+    def test_stops_beside_a_call_that_worked_are_the_candidates_own(self):
+        self.names = ("big-one", "big-two", "small")
+        self.run_once()
+        self.assertEqual(self.parked(), [])
+        for item_id in self.ids()[:2]:
+            self.assertEqual(self.rows()[item_id]["analyze_attempts"], 1)
+        self.run_once()
+        self.assertEqual(self.parked(), sorted(self.ids()[:2]))
+        self.assertEqual(self.captured, [self.ids()[2]])
+
+    def test_one_stop_alone_is_the_candidates_own(self):
+        self.names = ("big-one",)
+        self.run_once()
+        self.assertEqual(self.rows()[self.ids()[0]]["analyze_attempts"], 1)
+        self.run_once()
+        self.assertEqual(self.parked(), self.ids())
+
+
+class ParkedRemedyTest(ManyCandidates, unittest.TestCase):
+    names = ("big-one",)
+
+    def test_the_two_lists_of_retryable_sources_agree(self):
+        self.assertEqual(set(runner.RETRYABLE_PARKED_KINDS),
+                         set(retry_parked._SOURCE_CHECKS))
+
+    def test_a_cursor_source_is_not_told_to_run_retry_parked(self):
+        self.run_once()
+        self.run_once()
+        text = self.log_text()
+        self.assertIn("PARKED id=" + self.ids()[0], text)
+        self.assertIn("`retry-parked` cannot bring a gchat item back", text)
+        self.assertIn("analyze.max_budget_usd", text)
+        with self.assertRaises(retry_parked.RetryRefused):
+            retry_parked.retry(self.base, self.ids()[0],
+                               routines={"sweep": self.routine()})
+
+    def test_a_row_an_earlier_run_could_not_settle_parks_at_the_next_stop(self):
+        item_id = self.ids()[0]
+        state.save(self.base, {item_id: {
+            "rule_id": "sweep", "source_kind": "gchat",
+            "source_id": item_id.split("@")[0],
+            "processed_at": "2026-07-28T08:30:00Z",
+            "analyze_error": "claude run failed: result subtype " + BUDGET,
+            "analyze_attempts": 2,
+            "analyze_first_attempt_at": "2026-07-28T08:15:00Z"}})
+        self.run_once()
+        row = self.rows()[item_id]
+        self.assertEqual(row["memory"], runner.MEMORY_PARKED)
+        self.assertEqual(row["memory_attempts"], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

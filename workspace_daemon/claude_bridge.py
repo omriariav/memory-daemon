@@ -960,7 +960,9 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
         # limit, with a result event that says which. Read that first: the
         # exit code alone hides the reason, and it would turn a partial
         # result the caller accepts into a failure.
-        limit_stop = parsed_ok and subtype in PARTIAL_SUBTYPES
+        # (a subtype that is not a string is never one of them)
+        partial = isinstance(subtype, str) and subtype in PARTIAL_SUBTYPES
+        limit_stop = parsed_ok and partial
         if returncode != 0 and not limit_stop:
             named = (f" (result subtype {subtype})"
                      if isinstance(subtype, str)
@@ -971,7 +973,7 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
             raise BridgeError("unparseable stream line from claude")
         if result_event is None:
             raise BridgeError("claude stream had no final result event")
-        stopped = accept_partial and subtype in PARTIAL_SUBTYPES
+        stopped = accept_partial and partial
         if limit_stop and not stopped:
             raise BridgeLimitStop(subtype)
         if not stopped and (subtype != "success" or result_event.get("is_error")):

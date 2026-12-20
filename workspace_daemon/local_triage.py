@@ -261,7 +261,7 @@ def outcome_of(entry):
     """Paid-side outcome of a ledger row."""
     if str(entry.get("trivial_reason", "")).startswith("local-triage:"):
         return "skipped-by-local-triage"
-    if entry.get("memory_error"):
+    if entry.get("memory_error") or entry.get("analyze_error"):
         return "error"
     return str(entry.get("memory") or "no-memory")
 
