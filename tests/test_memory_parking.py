@@ -351,13 +351,37 @@ class FakeStore:
     Mirrors the store's src/cli.ts: the target is picked among the entries
     carrying any of the given source ids (same type; else an open item; else
     notes among notes; else a new sibling is split off), an OPEN item (a todo
-    or pending decision that no entry follows) is never rewritten, a todo
-    that some entry follows is RESOLVED, `--follows` targets are validated,
-    and a new entry's id must be unique. The real CLI is run by
-    test_outcome_cli_contract (skipped without a store checkout).
+    or pending decision that no entry closes) is never rewritten, a todo
+    that a direct follower closes is RESOLVED (`is_open`, written out here
+    from the store's src/chains.ts, not taken from the daemon), `--follows`
+    targets are validated, and a new entry's id must be unique. The real CLI
+    is run by test_outcome_cli_contract and
+    test_memory_open_rule_cli_contract (skipped without a store checkout).
     """
 
     OPEN = ("todo", "pending-decision")
+    CLOSING = ("decision", "todo", "note", "event", "achievement")
+    OUTCOMES = ("closes", "drops", "replaces")
+
+    @classmethod
+    def is_open(cls, entry, entries):
+        """Open: a todo / pending decision that no direct follower closes. A
+        follower closes it by naming it in closes / drops / replaces, or, when
+        it states no outcome at all, by following it with the item's own type
+        or a closing type. A meeting after a todo leaves it open."""
+        if entry["type"] not in cls.OPEN:
+            return False
+        for other in entries:
+            if other["id"] == entry["id"]:
+                continue
+            stated = [other.get(field) or [] for field in cls.OUTCOMES]
+            if any(entry["id"] in ids for ids in stated):
+                return False
+            if (not any(stated) and entry["id"] in (other.get("follows") or [])
+                    and (other["type"] == entry["type"]
+                         or other["type"] in cls.CLOSING)):
+                return False
+        return True
 
     def __init__(self, root):
         self.root = Path(root)
@@ -405,10 +429,9 @@ class FakeStore:
         follows = [s for s in opt.get("--follows", "").split(",") if s]
         etype, date, title = opt["--type"], opt["--date"], opt["--title"]
         entries = self.entries()
-        followed = {t for e in entries for t in e.get("follows") or []}
 
         def is_open(e):
-            return e["type"] in self.OPEN and e["id"] not in followed
+            return self.is_open(e, entries)
 
         matches = sorted(
             (e for e in entries if set(e.get("source_ids") or []) & set(sids)),
@@ -892,7 +915,7 @@ class ChatDayRoutingTest(unittest.TestCase):
             self.tmp.name, {"id": f"{self.SLACK}@3.5", "date": "2026-07-25"},
             self.SLACK)
         self.assertEqual(
-            found, (f"{self.SLACK}:3.5", "2026-07-20-open-todo", True))
+            found, (f"{self.SLACK}:3.5", "2026-07-20-open-todo", True, ()))
 
 
 THREAD = "a1b2c3d4e5f60718"
@@ -1332,15 +1355,18 @@ class ChainWalkCostTest(unittest.TestCase):
         found, scan = self.scans(
             memory_sink._resolved_chat_day, self.tmp.name, ROOT,
             item_date=DAY)
-        self.assertLessEqual(scan.call_count, 2)
+        # the anchored todos, their followers, and which of the chain's
+        # todos are still open: three scans however long the chain is
+        self.assertLessEqual(scan.call_count, 3)
         # Recorded as followers (the todo is resolved) but not walked past,
         # and never a leaf: the capture follows the todo itself.
         self.assertEqual(found["todo"], TODO)
         self.assertIsNone(found["leaf"])
+        self.assertEqual(found["open"], [])
         routed, scan = self.scans(
             memory_sink._route_to_outcome, self.tmp.name, self.ITEM, ROOT)
-        self.assertLessEqual(scan.call_count, 2)
-        self.assertEqual(routed, (f"{ROOT}:{DIGEST}", TODO, True))
+        self.assertLessEqual(scan.call_count, 3)
+        self.assertEqual(routed, (f"{ROOT}:{DIGEST}", TODO, True, ()))
 
     def test_an_entry_dated_after_the_item_still_settles_the_one_it_follows(
             self):
@@ -1353,7 +1379,7 @@ class ChainWalkCostTest(unittest.TestCase):
         self.assertIsNone(found["leaf"])  # entry-a is followed
         self.assertEqual(
             memory_sink._route_to_outcome(self.tmp.name, self.ITEM, ROOT),
-            (f"{ROOT}:{DIGEST}", "entry-a", True))
+            (f"{ROOT}:{DIGEST}", "entry-a", True, ()))
 
     def test_the_walk_is_cut_at_the_depth_cap(self):
         depth = memory_sink.MAX_CHAIN_DEPTH
@@ -1364,7 +1390,7 @@ class ChainWalkCostTest(unittest.TestCase):
                 memory_sink._resolved_chat_day, self.tmp.name, ROOT,
                 item_date=DAY)
         self.assertTrue(found["truncated"])
-        self.assertLessEqual(scan.call_count, 2 + depth)
+        self.assertLessEqual(scan.call_count, 3 + depth)
         self.assertEqual(len(found["members"]), depth + 1)  # todo + 10 levels
         self.assertIsNone(found["leaf"])
         self.assertTrue(any("deeper than" in line for line in logged))
@@ -1373,7 +1399,7 @@ class ChainWalkCostTest(unittest.TestCase):
         routed = memory_sink._route_to_outcome(
             self.tmp.name, self.ITEM, ROOT)
         self.assertEqual(
-            routed, (f"{ROOT}:{DIGEST}", f"entry-{depth - 1:03d}", True))
+            routed, (f"{ROOT}:{DIGEST}", f"entry-{depth - 1:03d}", True, ()))
 
     def test_a_chain_just_inside_the_cap_still_finds_its_leaf(self):
         depth = memory_sink.MAX_CHAIN_DEPTH

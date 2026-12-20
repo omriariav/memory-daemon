@@ -510,36 +510,43 @@ def _head_and_tail(output, limit=300):
     return f"{text[:limit]} … {text[-limit:]}"
 
 
-def _store_entries(store, needles=(), cache=None):
+def _store_entries(store, needles=(), cache=None, summaries=False):
     """Yield (frontmatter, body) for every entry file in the default store and
     every graph store. Files without a readable frontmatter mapping are skipped.
     With `needles`, a file whose raw text contains none of them is skipped
     before YAML parsing (callers match the exact value afterwards, so the
     result is the same, only cheaper).
+    With `summaries`, the summary entries of every store (its `summaries/`
+    folder, which the store's chain index reads as well) come after the
+    entries.
     With a `cache` dict (one per capture, before its own write), the file
     list, each file's text and each parsed entry are read at most once across
     the calls that share it.
     Raises OSError, UnicodeError or yaml.YAMLError on an unreadable file."""
-    paths = cache.get("paths") if cache is not None else None
-    if paths is None:
-        root = Path(store)
-        entry_roots = [root / "memory" / "entries"]
-        graphs = root / "memory-graphs"
-        if graphs.is_dir():
-            entry_roots.extend(
-                path / "entries"
-                for path in graphs.iterdir()
-                if path.is_dir()
-            )
-        paths = [
-            path
-            for entry_root in entry_roots
-            if entry_root.is_dir()
-            for path in entry_root.rglob("*.md")
-            if path.is_file()
-        ]
-        if cache is not None:
-            cache["paths"] = paths
+    root = Path(store)
+
+    def listed(folder):
+        # One listing per folder kind and cache: the entries are not listed
+        # again for a scan that adds the summaries.
+        found = cache.get(folder) if cache is not None else None
+        if found is None:
+            stores = [root / "memory"]
+            graphs = root / "memory-graphs"
+            if graphs.is_dir():
+                stores.extend(
+                    path for path in graphs.iterdir() if path.is_dir())
+            found = [
+                path
+                for store_dir in stores
+                if (store_dir / folder).is_dir()
+                for path in (store_dir / folder).rglob("*.md")
+                if path.is_file()
+            ]
+            if cache is not None:
+                cache[folder] = found
+        return found
+
+    paths = listed("entries") + (listed("summaries") if summaries else [])
     texts = cache.setdefault("raw", {}) if cache is not None else {}
     parsed = cache.setdefault("parsed", {}) if cache is not None else {}
     for path in paths:
@@ -604,21 +611,103 @@ def entries_with_source_ids(store, source_ids, prefix=False):
     return found
 
 
-def _followed_ids(store, entry_ids, cache=None):
-    """The subset of `entry_ids` that some entry lists in its `follows`.
+# --- which todos and pending decisions are open -------------------------------
+#
+# The status of a todo / pending decision is not stored in its frontmatter:
+# the store derives it from the entries that link to the item, and so does the
+# daemon, by the SAME rule, in one place (`_settles`, read by
+# `open_item_ids`). The rule is the store's, in src/chains.ts:
+#
+# - A link is an id in `follows`, `closes`, `drops` or `replaces`
+#   (`linkTargets`): the CLI writes an explicit outcome into `follows` too, a
+#   hand edit may not, and it still counts. An entry never links to itself.
+# - An item is resolved only by an entry that links to it DIRECTLY
+#   (`buildChainIndex`, the status block): nothing reached through another
+#   entry settles it, and a closer that was itself closed or superseded later
+#   still counts. A follower that was removed, or an id that no entry carries,
+#   is no link.
+# - A direct follower closes the item when it names it in `closes`, `drops`
+#   or `replaces` (`resolutionFor`), whatever the follower's type. A follower
+#   that states outcomes has said which items it settles, so its plain
+#   `follows` to any other open item closes nothing (`linkRelation`).
+# - Otherwise the types decide (`relationOf`): the follower closes the item
+#   when it has the item's own type (a newer todo replaces a todo, a newer
+#   pending decision a pending decision) or one of CLOSING_TYPES. A meeting,
+#   1on1, hiring, incident, feedback or summary entry after the item, and a
+#   pending decision after a todo, only extend it: it stays open.
+# - The store reads the entries and the summaries of every graph (one entry
+#   per id), so a follower that lives in a shared graph or under `summaries/`
+#   counts like any other.
+#
+# tests/test_memory_open_rule_cli_contract.py asks the real CLI which items
+# are open and compares. The store applied "any follower resolves the item"
+# until its "Open items resolve only from a direct closer" change (see
+# docs/upgrading.md there); the daemon cannot tell which rule a checkout
+# applies without running it, so it always applies the current one (see
+# "When a todo counts as open" in README.md for what an older checkout does).
+CLOSING_TYPES = frozenset({"decision", "todo", "note", "event", "achievement"})
+OUTCOME_FIELDS = ("closes", "drops", "replaces")
+LINK_FIELDS = ("follows",) + OUTCOME_FIELDS
+# Above this many items the link field names are the scan's needles: every
+# linking entry spells one of them, and the cost no longer grows with the
+# number of items.
+_ID_NEEDLE_LIMIT = 32
 
-    The CLI's chain index calls an open todo / pending decision resolved once
-    any entry follows it, so that is what "open" means here too (the status
-    is not stored in the frontmatter).
+
+def _link_ids(frontmatter, field):
+    value = frontmatter.get(field)
+    if not isinstance(value, list):
+        return []
+    return [entry_id for entry_id in value if isinstance(entry_id, str)]
+
+
+def _link_targets(frontmatter):
+    """Ids of the earlier entries this one links to: `follows` plus the
+    explicit outcome fields, without the entry's own id."""
+    own = frontmatter.get("id")
+    return list(dict.fromkeys(
+        entry_id for field in LINK_FIELDS
+        for entry_id in _link_ids(frontmatter, field) if entry_id != own))
+
+
+def _settles(follower, item_id, item_type):
+    """Whether the entry with frontmatter `follower` closes the todo or
+    pending decision `item_id` of type `item_type`, by the store's rule (see
+    the comment above). False for an entry that does not link to the item."""
+    if item_id not in _link_targets(follower):
+        return False
+    stated = [_link_ids(follower, field) for field in OUTCOME_FIELDS]
+    if any(item_id in ids for ids in stated):
+        return True
+    if any(stated):
+        return False
+    kind = follower.get("type")
+    return kind == item_type or kind in CLOSING_TYPES
+
+
+def open_item_ids(store, items, cache=None):
+    """The ids among `items` ({entry id: type}) that are OPEN: a todo or
+    pending decision that no entry closes, by the store's rule (`_settles`).
+    Ids of any other type are never in the result.
+
+    One scan of the store (entries and summaries of every graph). Raises
+    OSError, UnicodeError or yaml.YAMLError on an unreadable file, so a
+    caller never mistakes an unreadable store for "nothing is closed".
     """
-    wanted = set(entry_ids)
-    followed = set()
-    for frontmatter, _ in _store_entries(store, needles=wanted, cache=cache):
-        follows = frontmatter.get("follows") or []
-        if isinstance(follows, list):
-            followed.update(wanted.intersection(
-                value for value in follows if isinstance(value, str)))
-    return followed
+    wanted = {entry_id: kind for entry_id, kind in dict(items).items()
+              if isinstance(entry_id, str) and kind in OPEN_ITEM_TYPES}
+    if not wanted:
+        return set()
+    needles = (tuple(wanted) if len(wanted) <= _ID_NEEDLE_LIMIT
+               else LINK_FIELDS)
+    closed = set()
+    for frontmatter, _ in _store_entries(
+            store, needles=needles, cache=cache, summaries=True):
+        for item_id in _link_targets(frontmatter):
+            if (item_id in wanted and item_id not in closed
+                    and _settles(frontmatter, item_id, wanted[item_id])):
+                closed.add(item_id)
+    return set(wanted) - closed
 
 
 def capture_guard(store, source_id, etype, rid=None, cache=None):
@@ -643,7 +732,7 @@ def capture_guard(store, source_id, etype, rid=None, cache=None):
     d. Otherwise, when every match is a note, one is hand-logged and the type
        differs, the CLI would retype that note in place: use `:auto`.
     e. Otherwise the plain id (the CLI splits off a new entry).
-    "Open" means no entry follows the item, as in the CLI's chain index.
+    "Open" is the store's rule (`open_item_ids`): no entry closes the item.
     The hand-logged ids come back whenever the result is `:auto`.
     An unreadable store fails open (the CLI stays the authority).
     """
@@ -663,13 +752,9 @@ def capture_guard(store, source_id, etype, rid=None, cache=None):
                 entry_id = frontmatter.get("id")
                 if isinstance(entry_id, str):
                     plain.append((entry_id, frontmatter.get("type"), tagged))
-        candidates = [
-            entry_id for entry_id, kind, _ in plain
-            if kind in OPEN_ITEM_TYPES
-        ]
-        open_ids = (set(candidates) - _followed_ids(
-                        store, candidates, cache=cache)
-                    if candidates else set())
+        open_ids = open_item_ids(
+            store, {entry_id: kind for entry_id, kind, _ in plain},
+            cache=cache)
     except (OSError, UnicodeError, yaml.YAMLError, TypeError):
         log(f"routine={rid} memory WARN: could not read the store to check "
             f"for hand-logged entries on source_id={source_id}; "
@@ -749,9 +834,8 @@ def linkable_extra_source_ids(store, source_id, extra_ids, etype, rid=None):
     retype a note, or refuse on an open item. Each extra id is kept only when
     the simulated target (see `_simulated_target`) equals the one for
     `[source_id]` alone, re-simulated with the ids accepted so far. "Open"
-    is decided as in `capture_guard`: no entry follows the todo / pending
-    decision. Malformed ids are dropped. An unreadable store fails closed:
-    no extras.
+    is decided as in `capture_guard`, by the store's rule (`open_item_ids`).
+    Malformed ids are dropped. An unreadable store fails closed: no extras.
 
     The check is still needed for the Mila `mila-gcal:<event id>` link: no
     hand-logged entry carries that scheme, but a second, non-overlapping Mila
@@ -779,10 +863,8 @@ def linkable_extra_source_ids(store, source_id, extra_ids, etype, rid=None):
             carriers.append(
                 (str(frontmatter.get("date") or ""), entry_id,
                  kind if isinstance(kind, str) else "", set(ids)))
-        candidates = [entry_id for _, entry_id, kind, _ in carriers
-                      if kind in OPEN_ITEM_TYPES]
-        open_ids = (set(candidates) - _followed_ids(store, candidates)
-                    if candidates else set())
+        open_ids = open_item_ids(
+            store, {entry_id: kind for _, entry_id, kind, _ in carriers})
     except (OSError, UnicodeError, yaml.YAMLError, TypeError):
         log(f"routine={rid} memory WARN: could not read the store to check "
             f"extra source ids {wanted} for source_id={source_id}; "
@@ -830,11 +912,9 @@ def _refreshed_entry_ids(store, source_ids, etype, cache=None):
             carriers.append(
                 (str(frontmatter.get("date") or ""), entry_id,
                  kind if isinstance(kind, str) else "", set(ids)))
-        candidates = [entry_id for _, entry_id, kind, _ in carriers
-                      if kind in OPEN_ITEM_TYPES]
-        open_ids = (set(candidates) - _followed_ids(
-                        store, candidates, cache=cache)
-                    if candidates else set())
+        open_ids = open_item_ids(
+            store, {entry_id: kind for _, entry_id, kind, _ in carriers},
+            cache=cache)
     except (OSError, UnicodeError, yaml.YAMLError, TypeError):
         return set()
     target = _simulated_target(carriers, open_ids, etype)
@@ -951,8 +1031,9 @@ def recent_entries_for_prefix(store, prefix, exclude_source_id=None,
     Only the default graph is scanned — every capture lands there, and shared
     graphs must not leak extra context into prompts. Empty on any failure.
 
-    With `open_only`, only open todos and pending decisions count (open as in
-    the CLI's chain index: no entry in any graph follows them), an entry is
+    With `open_only`, only open todos and pending decisions count (open by
+    the store's rule, see `open_item_ids`: no entry in any graph closes them;
+    one that is followed only by a meeting, say, is still listed), an entry is
     recent when it was created or last updated within `days`, the rows also
     carry `due` and a one-line body `excerpt`, and entries that carry
     `exclude_source_id` or its derived `:auto` id are left out, as are
@@ -1025,9 +1106,10 @@ def recent_entries_for_prefix(store, prefix, exclude_source_id=None,
                 row["excerpt"] = _one_line(parts[2], OPEN_EXCERPT_CHARS)
             found[entry_id] = row
         if open_only and found:
-            closed = _followed_ids(store, list(found))
+            still_open = open_item_ids(
+                store, {key: row["type"] for key, row in found.items()})
             found = {key: row for key, row in found.items()
-                     if key not in closed}
+                     if key in still_open}
     except (OSError, UnicodeError, yaml.YAMLError, TypeError):
         return []
     sort_key = "seen" if open_only else "date"
@@ -2609,10 +2691,12 @@ def capture(routine, item, summary, dry_run=False):
                   if hand_logged else "an earlier capture used the derived id")
         log(f"routine={rid} memory: {reason}; capturing under a derived id")
 
-    # A chat-day (or Slack thread) whose open todo an outcome already settled:
-    # the next capture goes down the chain to its leaf, never to the
-    # (resolved) todo or to another resolved entry.
+    # A chat-day (or Slack thread) whose todo later entries follow: the next
+    # capture goes down the chain to its leaf, never to the todo or to
+    # another entry the chain has moved past. A todo of the chain that no
+    # entry closed yet is followed as well, so a closing capture settles it.
     routed_follow = None
+    routed_open = ()
     routed_outcome = None
     creates = False
     routed = (
@@ -2622,12 +2706,14 @@ def capture(routine, item, summary, dry_run=False):
             cache=scan_cache))
     if routed:
         original_source_id = original_source_id or source_id
-        source_id, routed_follow, creates = routed
+        source_id, routed_follow, creates, routed_open = routed
         routed_outcome = source_id
-        log(f"routine={rid} memory: {original_source_id} anchors a settled "
-            f"todo; capturing under {source_id}"
+        log(f"routine={rid} memory: {original_source_id} anchors a todo "
+            f"that later entries follow; capturing under {source_id}"
             + (f" following {routed_follow}" if creates
-               else f" (refreshing the current outcome entry, as {etype})"))
+               else f" (refreshing the current outcome entry, as {etype})")
+            + (f"; also following {', '.join(routed_open)} (still open: "
+               "no entry closed it)" if routed_open else ""))
 
     args = ["add", "--type", etype, "--title", title, "--date", item.get("date", "")]
     if people:
@@ -2696,8 +2782,10 @@ def capture(routine, item, summary, dry_run=False):
                 f"routine={rid} memory: dropped follows targets dated "
                 f"after the item {dropped_newer}"
             )
-        if routed_follow and routed_follow not in follows:
-            follows.append(routed_follow)
+        for value in ([routed_follow] if routed_follow else []) + list(
+                routed_open):
+            if value not in follows:
+                follows.append(value)
         if follows:
             # The add rewrites an existing entry in place when one carries the
             # source id (a refresh of the current outcome entry, say): that
@@ -3015,10 +3103,9 @@ def _accepted_duplicate_of(entry, meta, etype, extraction_succeeded,
                 for fm, _ in entries_with_source_ids(
                     store, [source_id, auto_source_id_for(source_id)])
             ]
-            candidates = [eid for eid, kind in own
-                          if isinstance(eid, str) and kind in OPEN_ITEM_TYPES]
-            open_ids = (set(candidates) - _followed_ids(store, candidates)
-                        if candidates else set())
+            open_ids = open_item_ids(store, {
+                eid: kind for eid, kind in own
+                if isinstance(eid, str) and isinstance(kind, str)})
         except (OSError, UnicodeError, yaml.YAMLError, TypeError):
             log(f"routine={rid} memory: ignored duplicate_of={claimed}; "
                 f"could not read the store for source={source_id}")
@@ -3184,39 +3271,54 @@ def _outcome_entry_id(args, outcome_source_id):
     return "-".join(part for part in (date, slug, digest) if part)
 
 
-# The follows chain below a settled todo is walked at most this many levels.
+# The follows chain below an anchored todo is walked at most this many levels.
 MAX_CHAIN_DEPTH = 10
 
 
 def _resolved_chat_day(store, source_id, rid=None, item_date="", cache=None):
-    """The settled chain under a chat-day id, or None.
+    """The chain of later entries under a chat-day id, or None.
 
     A chat-day id (or its derived `:auto` id) can anchor a todo / pending
-    decision that an entry now follows: the store counts it resolved, and an
-    add under the same id would refresh it in place (same type) or write a
-    sibling that does not follow it. Returns None when nothing like that
-    exists or the store cannot be read (the CLI stays the authority).
+    decision that later entries link to (`follows`, or an explicit `closes` /
+    `drops` / `replaces`). Once one of them closes it, the store counts it
+    resolved, and an add under the same id would refresh it in place (same
+    type) or write a sibling that does not follow it; so the next capture
+    goes down the chain instead (see `_route_to_outcome`). Returns None when
+    no entry links to an anchored todo or the store cannot be read (the CLI
+    stays the authority).
 
-    Otherwise a dict: `anchor`, `todo` (the newest resolved todo), `members`
-    (every entry that follows the todo, transitively, plus the todo itself:
-    (updated, date, id, own source ids) rows, own ids being the
-    `<anchor>:<suffix>` ones) and the chain's LEAF. A leaf is an entry that
-    nothing follows: the chain's current end, never an entry that is itself
-    resolved (a retyped outcome that a later capture followed). `leaf_sid` is
-    the own source id of the newest leaf that carries one (None when the
-    chain ends in an entry logged some other way); `leaf` is the newest leaf.
-    "Newest" is by `updated`, then `date`; the id only breaks a full tie.
+    Otherwise a dict: `anchor`, `todo` (the newest anchored todo that an
+    entry links to), `members` (every entry that links to the todo,
+    transitively, plus the todo itself: (updated, date, id, depth below the
+    todo, own source ids) rows, own ids being the `<anchor>:<suffix>` ones)
+    and the chain's LEAF. A leaf is an entry that nothing links to: the
+    chain's current end, never an entry the chain has moved past (a retyped
+    outcome that a later capture followed). `leaf_sid` is the own source id
+    of the newest leaf that carries one (None when the chain ends in an entry
+    logged some other way); `leaf` is the newest leaf. "Newest" is by
+    `updated`, then `date`; the id only breaks a full tie.
+
+    `open` lists the todos / pending decisions of the chain (the anchored
+    todo first) that later entries link to and that are STILL OPEN by the
+    store's rule (`open_item_ids`): only a direct closer resolves an item, so
+    one followed only by a meeting, say, stays open while the chain moves
+    on. A capture that continues the chain follows them as well (see
+    `_route_to_outcome`); a leaf is never listed (the store refuses an add
+    that would rewrite an open leaf, and the outcome re-add follows it).
+
     A Gmail Chat follow-up entry (a source id ending `:followup-open`) is the
-    owner's own reminder: it still settles the todo it follows, but it is
-    neither a member nor a leaf, so no capture refreshes or follows it.
+    owner's own reminder: it is a todo, so it closes the todo it follows, but
+    it is neither a member nor a leaf nor listed in `open`, so no capture
+    refreshes or follows it.
 
     Cost: ONE scan finds the anchored todos (the plain and the `:auto` id
-    together), one more finds their followers, and each further level of the
-    chain costs one scan. An entry dated after `item_date` is recorded as a
-    follower (so the entry it follows is not a leaf) but not walked past, and
-    is never a leaf itself: its own followers are unknown. A chain deeper than
-    MAX_CHAIN_DEPTH fails open: no leaf (`truncated`), so the caller creates a
-    versioned entry following the deepest entry seen.
+    together), one more finds their followers, each further level of the
+    chain costs one scan, and one more decides `open`. An entry dated after
+    `item_date` is recorded as a follower (so the entry it follows is not a
+    leaf) but not walked past, and is never a leaf itself: its own followers
+    are unknown. A chain deeper than MAX_CHAIN_DEPTH fails open: no leaf
+    (`truncated`), so the caller creates a versioned entry following the
+    deepest entry seen.
     """
     anchors = (source_id, auto_source_id_for(source_id))
     item_date = str(item_date or "")[:10]
@@ -3242,11 +3344,10 @@ def _resolved_chat_day(store, source_id, rid=None, item_date="", cache=None):
         followers = [  # level 1 of every anchored todo, in one scan
             frontmatter for frontmatter, _ in _store_entries(
                 store, needles=tuple(every_todo), cache=cache)
-            if isinstance(frontmatter.get("follows"), list)
-            and every_todo.intersection(frontmatter["follows"])]
+            if every_todo.intersection(_link_targets(frontmatter))]
         followed_todos = {
             value for frontmatter in followers
-            for value in frontmatter["follows"] if value in every_todo}
+            for value in _link_targets(frontmatter) if value in every_todo}
         anchor = next((a for a in anchors if followed_todos & set(todos[a])),
                       None)
         if anchor is None:
@@ -3265,8 +3366,7 @@ def _resolved_chat_day(store, source_id, rid=None, item_date="", cache=None):
                 # One look past the cap: a chain that ends exactly here is
                 # still whole; one that goes on is cut.
                 truncated = any(
-                    isinstance(f.get("follows"), list)
-                    and set(f["follows"]).intersection(frontier)
+                    set(_link_targets(f)).intersection(frontier)
                     for f, _ in _store_entries(
                         store, needles=tuple(frontier), cache=cache))
                 if truncated:
@@ -3281,26 +3381,37 @@ def _resolved_chat_day(store, source_id, rid=None, item_date="", cache=None):
             reached = []
             for frontmatter in candidates:
                 entry_id = frontmatter.get("id")
-                follows = frontmatter.get("follows") or []
                 if (isinstance(entry_id, str) and entry_id != todo
                         and entry_id not in chain
-                        and isinstance(follows, list)
-                        and set(follows).intersection(frontier)):
+                        and set(_link_targets(frontmatter)).intersection(
+                            frontier)):
                     chain[entry_id] = frontmatter
                     depth[entry_id] = level
                     if not after_item(frontmatter):
                         reached.append(entry_id)
             frontier = reached
+        ids_in_chain = set(chain) | {todo}
+        followed = set()
+        for frontmatter in chain.values():
+            followed.update(
+                value for value in _link_targets(frontmatter)
+                if value in ids_in_chain)
+        # The chain's todos / pending decisions that later entries link to:
+        # which of them does the store still count open?
+        passed = {todo: todos[todo]}
+        passed.update(
+            (entry_id, frontmatter) for entry_id, frontmatter in chain.items()
+            if entry_id in followed and not after_item(frontmatter)
+            and not _follow_up_entry(frontmatter))
+        still_open = open_item_ids(
+            store, {entry_id: frontmatter.get("type")
+                    for entry_id, frontmatter in passed.items()},
+            cache=cache)
     except (OSError, UnicodeError, yaml.YAMLError, TypeError):
         log(f"routine={rid} memory WARN: could not read the store to "
-            f"check whether {source_id} anchors a settled todo")
+            f"check whether {source_id} anchors a todo that later entries "
+            "follow")
         return None
-    ids_in_chain = set(chain) | {todo}
-    followed = set()
-    for frontmatter in chain.values():
-        followed.update(
-            value for value in frontmatter.get("follows") or []
-            if value in ids_in_chain)
 
     def own_ids(frontmatter):
         return [value for value in frontmatter.get("source_ids") or []
@@ -3310,13 +3421,7 @@ def _resolved_chat_day(store, source_id, rid=None, item_date="", cache=None):
                          or value.startswith(f"{anchor}:auto")
                          or value == f"{anchor}:followup-open")]
 
-    def follow_up(frontmatter):
-        # The owner's own Chat follow-up reminder (`<anchor>:followup-open`):
-        # it settles the todo it follows, but an ordinary capture never
-        # becomes its leaf, refreshes it or follows it (that would close it).
-        return any(isinstance(value, str) and value.endswith(":followup-open")
-                   for value in frontmatter.get("source_ids") or [])
-
+    follow_up = _follow_up_entry
     # (updated, date, id, depth below the todo, own source ids)
     members = [_recency(todos[todo]) + (0, own_ids(todos[todo]))]
     members += [_recency(f) + (depth[f["id"]], own_ids(f))
@@ -3334,7 +3439,18 @@ def _resolved_chat_day(store, source_id, rid=None, item_date="", cache=None):
         "leaf": newest["id"] if newest else None,
         "leaf_sid": own_ids(newest_own)[0] if newest_own else None,
         "truncated": truncated,
+        # the anchored todo first, then by depth below it
+        "open": sorted(still_open, key=lambda value: (depth[value], value)),
     }
+
+
+def _follow_up_entry(frontmatter):
+    """Whether the entry is the owner's own Chat follow-up reminder (a source
+    id ending `:followup-open`). It is a todo, so it closes the todo it
+    follows, but an ordinary capture never becomes its leaf, refreshes it or
+    follows it (a closing capture would settle the reminder)."""
+    return any(isinstance(value, str) and value.endswith(":followup-open")
+               for value in frontmatter.get("source_ids") or [])
 
 
 def _recency(frontmatter):
@@ -3346,20 +3462,31 @@ def _recency(frontmatter):
 
 
 def _route_to_outcome(store, item, source_id, rid=None, cache=None):
-    """(source id, follows target or None, creates) for a settled chat-day.
+    """(source id, follows target or None, creates, open ids) for a chat-day
+    whose todo later entries follow, or None.
 
-    Once an outcome entry follows the chat-day's open todo, the todo is
+    Once an outcome entry closes the chat-day's open todo, the todo is
     resolved, so the next add under the chat-day id (a later version of the
     day, a later Slack reply, or a retry after a crash) would update that todo
     in place. The capture is routed down the chain instead (see
-    _resolved_chat_day), to its LEAF, never to an entry that is itself
-    resolved. The chain is found in the STORE, not the ledger: a ledger row
+    _resolved_chat_day), to its LEAF, never to an entry the chain has moved
+    past. The chain is found in the STORE, not the ledger: a ledger row
     can be missing (a crash between the write and the ledger, or an operator
     deleting a row), the store cannot.
 
+    Not every follower closes a todo (see `open_item_ids`): after a meeting
+    entry, say, the todo is still open in the store although the chain has
+    moved on. The capture still continues the chain (one entry per day, as
+    before), and `open ids` names those todos / pending decisions, dated no
+    later than the item: the caller adds them to `--follows`, so a capture
+    of a closing type settles them, exactly as the outcome re-add does for an
+    open todo that nothing follows yet. Without that direct link the todo
+    would stay open in the store for good.
+
     WhatsApp and Gmail: a leaf that carries `<chat-day>:<suffix>` (Gmail:
     `gmail:<thread>:<message id>`) is refreshed in place
-    under its own source id (one entry per day, no `--follows` needed). With
+    under its own source id (one entry per day, no `--follows` needed but
+    for the open ids). With
     no such leaf (the chain ends in an entry logged some other way) the
     capture is created under the candidate's versioned id, following the
     newest leaf dated no later than the item (`creates`).
@@ -3376,12 +3503,26 @@ def _route_to_outcome(store, item, source_id, rid=None, cache=None):
     if not found:
         return None
     versioned = _outcome_source_id(item, found["anchor"])
+    member = {row[2]: row for row in found["members"]}
+
+    def still_open(under, besides=None):
+        # Never an entry that carries the id the add is sent under: the
+        # store resolves the add to that entry, and naming it in --follows
+        # would turn an in-place refresh into a refusal.
+        return tuple(
+            value for value in found["open"]
+            if value != besides and SOURCE_FOLLOWS_RE.fullmatch(value)
+            and under not in member[value][4]
+            and (not item_date or member[value][1][:10] <= item_date))
+
     if source_id.startswith(("whatsapp:", "gmail:")):
         if found["leaf_sid"]:
-            return found["leaf_sid"], None, False
+            leaf_sid = found["leaf_sid"]
+            return leaf_sid, None, False, still_open(leaf_sid)
     elif versioned and any(versioned in own
                            for *_, own in found["members"]):
-        return versioned, None, False  # this very reply, written already
+        # this very reply, written already
+        return versioned, None, False, still_open(versioned)
     if not versioned:
         return None
     # The store refuses a `--follows` target dated after the entry, so follow
@@ -3402,7 +3543,7 @@ def _route_to_outcome(store, item, source_id, rid=None, cache=None):
     target = max(pool, key=lambda row: (row[3], row[:3]))[2]
     if not SOURCE_FOLLOWS_RE.fullmatch(target):
         return None
-    return versioned, target, True
+    return versioned, target, True, still_open(versioned, besides=target)
 
 
 def _open_todo_outcome_retry(args, result, item, source_id):
