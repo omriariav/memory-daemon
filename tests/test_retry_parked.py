@@ -632,7 +632,8 @@ class StoppedCallStatusTest(StatusTest):
         self.assertEqual(row["issues"], "-")  # the run's errors alert already
         self.assertIn(
             "Info: routine-a: 2 item(s) whose model call was stopped by its "
-            "limit, tried once more on the next run and then parked",
+            "limit, tried again on the next run (parked at its second "
+            "counted stop)",
             self.text({"a": counted, "b": unsettled}))
 
     def test_stops_a_run_did_not_count_point_at_the_setting(self):
@@ -645,8 +646,21 @@ class StoppedCallStatusTest(StatusTest):
         text = self.text(rows)
         self.assertIn("Info: routine-a: 3 item(s) not captured because every "
                       "model call of the run was stopped by its limit; check "
-                      "analyze.max_budget_usd", text)
+                      "the limit the run's errors name (usually "
+                      "analyze.max_budget_usd)", text)
         self.assertNotIn("whose model call was stopped", text)
+
+    def test_a_row_with_a_counted_stop_is_waiting_whatever_else_it_has(self):
+        # an uncounted run (or a run cut short) and then a counted stop: the
+        # last run showed the setting works, and the next stop parks it
+        both = dict(self.STOP, analyze_attempts=1,
+                    analyze_first_attempt_at="2026-01-05T11:00:00Z",
+                    analyze_exempt_runs=1,
+                    analyze_exempt_first_at="2026-01-05T10:45:00Z",
+                    analyze_exempt_spend_usd=0.25)
+        row = self.rows({"a": both})
+        self.assertEqual((row["stop_waiting"], row["stop_setting"]), (1, 0))
+        self.assertNotIn("every model call", self.text({"a": both}))
 
     def test_an_old_row_and_a_settled_row_are_not_counted(self):
         old = dict(self.STOP, processed_at="2025-12-01T00:00:00Z")
