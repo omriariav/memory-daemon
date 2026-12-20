@@ -2848,7 +2848,12 @@ Security model, least privilege by construction:
 - Errors name only kinds, exit codes and known tool names (anything else is `<invalid>`); prompts and tool
   inputs/results are never logged. `state/claude-usage.jsonl` (0600) records
   per-attempt model, tool names, denial count, duration, cost, token counts and the
-  attributed routine id only.
+  attributed routine id only, plus how the CLI was started and what it showed:
+  `cli` (8 hex digits of a hash of the CLI's path, never the path), `mcp`
+  (`default` for the user's connectors, `config` for the servers of an MCP
+  config, `none` for a strict run without servers) and `init` (`ok` when the
+  init event listed its tools and no built-in outside the allowlist; left out
+  otherwise). The built-in alert reads these three (see "Alerts").
 
 ### Pausing
 
