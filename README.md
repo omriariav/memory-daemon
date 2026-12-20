@@ -3151,6 +3151,11 @@ model. Three config-driven guards, all safe by default:
       first. A candidate that already has a counted stop keeps counting. A
       handler that sets its own budget or model is judged by its own calls;
       handlers that share the routine's are judged together.
+    - **`status` shows the ones still waiting.** An `Info:` line counts
+      the items whose call was stopped and that get one more try, and
+      another the items no run has counted because every call stopped,
+      with the setting to check. Both look at the last 24 hours, so a
+      routine that has not run for a day shows neither.
     - **A run that ends early counts nothing.** A stop is counted at the
       end of its run. If the run is killed before that, the row keeps
       `analyze_unsettled: true` and that stop is later kept as an uncounted

@@ -600,5 +600,78 @@ class StatusTest(Case):
         self.assertIn("Info: routine-a: 1 item(s) retry pending", text)
 
 
+class StoppedCallStatusTest(StatusTest):
+    """A model call stopped by its limit is waiting for another try: status
+    says so, and tells a setting that stops every call from one large item."""
+
+    test_counts_retry_pending_whatever_the_age_and_not_as_a_failure = None
+    test_a_plain_recent_failure_still_counts_as_one = None
+    test_alert_facts_do_not_re_raise_the_old_error = None
+    test_status_text_names_them = None
+
+    STOP = {"rule_id": "routine-a", "source_kind": "gmail",
+            "analyze_error": "claude run failed: result subtype "
+                             "error_max_budget_usd",
+            "processed_at": "2026-01-05T11:00:00Z"}
+
+    def text(self, ledger_rows):
+        state.save(self.base, ledger_rows)
+        with mock.patch.object(status, "probe_launchd",
+                               return_value={"loaded": False,
+                                             "detail": "test"}):
+            return status.render(
+                self.base, [{"id": "routine-a", "enabled": True,
+                             "source": {"kind": "gmail"}}], now=self.NOW)[0]
+
+    def test_a_stop_waiting_for_its_second_try(self):
+        counted = dict(self.STOP, analyze_attempts=1,
+                       analyze_first_attempt_at="2026-01-05T11:00:00Z")
+        unsettled = dict(self.STOP, analyze_unsettled=True)
+        row = self.rows({"a": counted, "b": unsettled})
+        self.assertEqual((row["stop_waiting"], row["stop_setting"]), (2, 0))
+        self.assertEqual(row["issues"], "-")  # the run's errors alert already
+        self.assertIn(
+            "Info: routine-a: 2 item(s) whose model call was stopped by its "
+            "limit, tried again on the next run (parked at its second "
+            "counted stop)",
+            self.text({"a": counted, "b": unsettled}))
+
+    def test_stops_a_run_did_not_count_point_at_the_setting(self):
+        exempt = dict(self.STOP, analyze_exempt_runs=2,
+                      analyze_exempt_first_at="2026-01-05T10:45:00Z",
+                      analyze_exempt_spend_usd=0.5)
+        rows = {"a": exempt, "b": dict(exempt), "c": dict(exempt)}
+        row = self.rows(rows)
+        self.assertEqual((row["stop_waiting"], row["stop_setting"]), (0, 3))
+        text = self.text(rows)
+        self.assertIn("Info: routine-a: 3 item(s) not captured because every "
+                      "model call of the run was stopped by its limit; check "
+                      "the limit the run's errors name (usually "
+                      "analyze.max_budget_usd)", text)
+        self.assertNotIn("whose model call was stopped", text)
+
+    def test_a_row_with_a_counted_stop_is_waiting_whatever_else_it_has(self):
+        # an uncounted run (or a run cut short) and then a counted stop: the
+        # last run showed the setting works, and the next stop parks it
+        both = dict(self.STOP, analyze_attempts=1,
+                    analyze_first_attempt_at="2026-01-05T11:00:00Z",
+                    analyze_exempt_runs=1,
+                    analyze_exempt_first_at="2026-01-05T10:45:00Z",
+                    analyze_exempt_spend_usd=0.25)
+        row = self.rows({"a": both})
+        self.assertEqual((row["stop_waiting"], row["stop_setting"]), (1, 0))
+        self.assertNotIn("every model call", self.text({"a": both}))
+
+    def test_an_old_row_and_a_settled_row_are_not_counted(self):
+        old = dict(self.STOP, processed_at="2025-12-01T00:00:00Z")
+        parked = {"rule_id": "routine-a", "source_kind": "gmail",
+                  "memory": "memory_error_parked",
+                  "memory_parked_stage": "analyze",
+                  "processed_at": "2026-01-05T11:00:00Z"}
+        row = self.rows({"a": old, "b": parked})
+        self.assertEqual((row["stop_waiting"], row["stop_setting"]), (0, 0))
+        self.assertEqual(row["issues"], "1 memory parked")
+
+
 if __name__ == "__main__":
     unittest.main()
