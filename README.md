@@ -2927,7 +2927,7 @@ only after it clears.
 | `interrupted:<routine>` | safety net for outages: at least 3 ticks in a row were interrupted (no clean or error tick between) and 2 hours of awake time passed since the first. A routine that is merely off schedule does not trigger it. It has its own key, so a change from outages to errors alerts again |
 | `memory-adds:<store>-<hash>` | the newest 5 or more `memory add`s of the routines writing to one store (grouped by real path) all failed or were parked, with no successful add between them, and the newest failure is under a day old. Rows that never reached an add (not worthy, skipped, a benign near-duplicate) neither extend nor end the streak. `status` prints the same `ATTENTION: memory sink: N consecutive add failures since <time>` line and exits non-zero. The key carries the store folder's name plus 6 hex digits of a hash of its real path (two stores with one folder name stay two alerts); the path itself is never shown |
 | `connector:<server>` | a connector's last error has been newer than its last success for over an hour, counted from the first error since that success |
-| `new-builtin:<tool>` | the bridge refused a run because the CLI shows a built-in tool outside its allowlist (a Claude Code update added one and `--tools` did not hide it) and no Claude call has succeeded since. It alerts at the first refusal: `Claude Code added built-in <tool>; Claude routines are paused until it is reviewed`. It is the one alert for that outage: while it is active, a routine whose only issue is its run of failures with this cause gets no `attention:` alert. Several tools are joined by `+` |
+| `new-builtin:cli` | the bridge refused a run because the CLI shows a built-in tool outside its allowlist (a Claude Code update added one and `--tools` did not hide it), and no call of the same kind has passed that check since. It alerts at the first refusal: `Claude Code added built-in <tool>; Claude routines are paused until it is reviewed`. See "The built-in alert" below |
 
 Every alert's `details` may also say why. All of these fields are optional:
 
@@ -2962,6 +2962,44 @@ alert_remedies:
   "connector:": "Re-run the team's connector sign-in, then wait one run"
   "attention:zoom": "Sign in to {server} again, then ping the channel"
 ```
+
+#### The built-in alert
+
+`new-builtin:cli` is one alert under one key for the whole outage, read from
+`state/claude-usage.jsonl`:
+
+- **When it clears.** Callers do not all see the same tools: a tool-using run
+  loads the user's connectors, a strict-MCP completion loads no server, and
+  the inbox is another process that may find another `claude` on its `PATH`.
+  So a refusal is cleared only by a later call that passed the init check and
+  is either the same kind of call (the same CLI path and the same MCP servers:
+  the log's `cli` and `mcp` fields) or the same call made again (the same
+  routine and tool list, with the same `mcp`; this is what clears the alert
+  after you pin another CLI with `WORKSPACE_DAEMON_CLAUDE_BIN`, as each
+  refused routine runs again). The alert is active while any refusal is open,
+  whichever row of the log is the newest. A refusal that nothing clears leaves
+  with its row, after the log's 7 days.
+- **What counts as passing.** The log's `init: "ok"`, whatever the call's
+  outcome: a run that ended in a tool error, in `missing_results` or on its
+  turn limit still got past the check. A call that timed out, or whose init
+  event did not list its tools, proves nothing.
+- **Rows from before these fields.** A row without `cli` and `mcp` is read as
+  it was when it was written: its `ok` or `partial` clears an older refusal
+  that also lacks them, and never one that carries them. A refusal without
+  them is also cleared by the same call (routine and tool list) passing later.
+- **The tools are in the text.** A later refusal that names another tool
+  sends nothing: the run log gets `alert new-builtin:cli now: ...` and
+  `state/alerts-builtin.json` (0600) holds the current text and tools, which
+  the inbox shows on the alert's row. An `alerts.json` from an earlier
+  version, whose key named the tools, is moved to the one key without sending
+  again.
+- **It covers the routines it stops.** While it is active, a routine whose
+  only issue is its run of failures with this cause gets no `attention:`
+  alert. Once it has been sent, those failures stay covered after it clears:
+  the routine raises `attention:` only when it fails again after that (its
+  newest error line in `logs/run.log` is newer than the covered one), for
+  whatever reason. An alert that was never delivered covers nothing, and a
+  routine with another issue beside the streak always alerts.
 
 Who is held comes from the same check the runner uses, and budget alerts
 carry spend by routine. Dedupe state is `state/alerts.json`, and

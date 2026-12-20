@@ -55,14 +55,19 @@ Conditions (`key` in the event's details):
 - `connector:<server>`: an MCP connector's last error has been newer than
   its last success for more than CONNECTOR_GRACE_SECONDS (counted from the
   first error since that success).
-- `new-builtin:<tool>`: the bridge refused a run because the CLI shows a
+- `new-builtin:cli`: the bridge refused a run because the CLI shows a
   built-in tool outside `claude_bridge.ALLOWED_BUILTINS` (a Claude Code update
-  added one and `--tools` did not hide it), and no Claude call has succeeded
-  since. Every Claude routine fails the same way, so it alerts at the first
-  refusal, with no grace period, and it is one alert: while it is active, an
-  `attention:` whose only issue is a run of failures with this cause is
-  covered by it and not sent (see `builtin_conditions`). Several tools are
-  joined by `+` in the key.
+  added one and `--tools` did not hide it), and no call of the same kind has
+  passed that check since (see `builtin_conditions` for "the same kind": the
+  usage log mixes callers that do not see the same tools). It alerts at the
+  first refusal, with no grace period, and it is one alert under one key:
+  the tools are named in its text, not in the key, and a later refusal that
+  names another tool changes the text without sending again (the run log gets
+  an `alert new-builtin:cli now: ...` line, and `state/alerts-builtin.json`
+  holds the current text for the inbox). While it is active, an `attention:`
+  whose only issue is a run of failures with this cause is covered by it and
+  not sent; after it clears, those failures still raise no `attention:` until
+  the routine fails again (see `_check_locked`).
 
 Every alert's details may also say why (all optional; see `cause_of`):
 
@@ -87,7 +92,9 @@ does raise it ("N meeting not captured").
 
 Budget conditions carry spend by routine. Deduplication state lives in
 `state/alerts.json`; `state/alerts.lock` keeps concurrent ticks (capture,
-maintenance, calendar) from alerting twice.
+maintenance, calendar) from alerting twice. `state/alerts-builtin.json` is
+the built-in alert's own record (see `_load_builtin`): `alerts.json` maps a
+key to a time and nothing else, and the inbox reads it as such.
 """
 import datetime
 import fcntl
@@ -192,9 +199,15 @@ _TOOL_MARKERS = ("tool returned", "tool results unclear", "tool call",
 _BUDGET_MARKERS = ("budget exhausted", "daily budget", "budget cap")
 _BUILTIN_MARKER = claude_bridge.UNEXPECTED_BUILTIN_ERROR.casefold()
 BUILTIN_KEY = "new-builtin:"
+# The one key of the alert. The tool names are in its text: a key that named
+# them would alert again when a later refusal names one more.
+BUILTIN_ALERT = BUILTIN_KEY + "cli"
+# What `alerts.json` cannot hold (its shape is read by the inbox): the alert's
+# current text while it is active, and the failures it covered.
+BUILTIN_FILE = "alerts-builtin.json"
 # A tool name as the CLI spells its built-ins. The names come from the CLI's
-# init event by way of the usage log, so anything else is left out of the key
-# and the alert text.
+# init event by way of the usage log, so anything else is left out of the
+# alert text and of `details.tools`.
 _BUILTIN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
 MAX_BUILTIN_NAMES = 5
 _MCP_SERVER = re.compile(r"\bmcp__([A-Za-z0-9][A-Za-z0-9_-]*?)__")
@@ -732,38 +745,105 @@ def health_conditions(base_dir, routines, entries, now):
     return found
 
 
-def builtin_conditions(entries):
-    """`new-builtin:<tools>`: the bridge is refusing runs because the CLI
-    shows a built-in tool it has not reviewed.
+def _call_kind(entry):
+    """(cli, mcp) of a usage row: the CLI binary and the MCP servers it was
+    started with, which decide the built-ins it shows. None for a row written
+    before the bridge logged them."""
+    cli, mcp = entry.get("cli"), entry.get("mcp")
+    if isinstance(cli, str) and cli and isinstance(mcp, str) and mcp:
+        return cli, mcp
+    return None
 
-    Active from the first refused call (a usage outcome that carries
-    `claude_bridge.UNEXPECTED_BUILTIN_ERROR`) until a call succeeds after it.
-    A success means the tool is hidden again, since every call passes the
-    same check; a failure of another kind says nothing either way. Within one
-    second a success counts as the later event, as in status.connector_times.
-    The tools named since that last success share one key, so one alert.
+
+def _caller(entry):
+    """(routine tag, tool list) of a usage row: one call site, as far as the
+    log can tell. None for a call made outside any usage scope."""
+    routine, tools = entry.get("routine"), entry.get("tools")
+    if isinstance(routine, str) and routine and isinstance(tools, list):
+        return routine, tuple(sorted(str(t) for t in tools))
+    return None
+
+
+def _clears(kind, caller, refused_kind, refused_caller):
+    """Whether a call that passed the init check (`kind`, `caller`) shows
+    that a refused one would pass now.
+
+    - The same kind of call: the same CLI started with the same MCP servers.
+      It would have been refused under the same conditions.
+    - The same call made again: the same routine and tool list, with the same
+      MCP servers when the refusal says which. This is the one case where the
+      CLI may differ, so that pinning another CLI (the remedy) clears the
+      alert as the refused routines run again.
+    - A success from before the fields existed (`kind` None) clears only
+      refusals as old as itself, the rule both were written under. It says
+      nothing about a refusal whose kind is known.
     """
-    names, first = set(), None
+    if kind is None:
+        return refused_kind is None
+    if kind == refused_kind:
+        return True
+    return (caller is not None and caller == refused_caller
+            and (refused_kind is None or kind[1] == refused_kind[1]))
+
+
+def _builtin_refusals(entries):
+    """(open refusals, when the last was cleared) from the usage log.
+
+    A refusal is a usage row whose outcome carries
+    `claude_bridge.UNEXPECTED_BUILTIN_ERROR`. It stays open until a later row
+    proves that the init check passes for it (see `_clears`). So the state
+    is decided per kind of call, never by which row of the mixed log happens
+    to be the newest: a strict-MCP completion or an inbox call that passes
+    says nothing about a tool-using run that was refused.
+
+    The proof is the row's `init` field (`claude_bridge.INIT_OK`), whatever
+    the row's outcome: a run that ended in a tool error or without results
+    still got past the check. A row without the `cli` and `mcp` fields was
+    written before they existed: its `ok` or `partial` outcome is the only
+    proof it can give, and it counts for refusals of that age only.
+
+    Rows are read in time order, and within one second in file order (the log
+    is appended as calls end). Open refusals are returned as
+    `{(kind, caller): [first refusal, tool names]}`; the second value is the
+    time of the row that cleared the last one, or None while any is open (or
+    none was ever cleared).
+    """
     marker = claude_bridge.UNEXPECTED_BUILTIN_ERROR
-
-    def outcome_of(entry):
-        return str(entry.get("outcome", ""))
-
-    for epoch, entry in sorted(
-        entries,
-        key=lambda pair: (pair[0], outcome_of(pair[1]) in ("ok", "partial")),
-    ):
-        outcome = outcome_of(entry)
-        if outcome in ("ok", "partial"):
-            names, first = set(), None
-        elif marker in outcome:
-            listed = outcome.split(marker, 1)[1].split(",")
+    refused, cleared = {}, None
+    for epoch, entry in sorted(entries, key=lambda pair: pair[0]):
+        outcome = str(entry.get("outcome", ""))
+        kind, caller = _call_kind(entry), _caller(entry)
+        if marker in outcome:
+            _first, names = refused.setdefault(
+                (kind, caller), [epoch, set()])
             names.update(
-                name.strip() for name in listed
+                name.strip()
+                for name in outcome.split(marker, 1)[1].split(",")
                 if _BUILTIN_NAME.match(name.strip()))
-            first = epoch if first is None else first
-    if first is None:
+        elif (entry.get("init") == claude_bridge.INIT_OK if kind is not None
+              else outcome in ("ok", "partial")):
+            gone = [key for key in refused if _clears(kind, caller, *key)]
+            for key in gone:
+                del refused[key]
+            if gone and not refused:
+                cleared = epoch
+    return refused, None if refused else cleared
+
+
+def builtin_conditions(entries, refused=None):
+    """`new-builtin:cli`: the bridge is refusing runs because the CLI shows a
+    built-in tool it has not reviewed.
+
+    Active while any refusal is open (see `_builtin_refusals`, whose first
+    value `refused` may be passed in). The tools the open refusals name go in
+    the text and in `details.tools`; the key is always BUILTIN_ALERT.
+    """
+    if refused is None:
+        refused = _builtin_refusals(entries)[0]
+    if not refused:
         return {}
+    first = min(first for first, _names in refused.values())
+    names = set().union(*(names for _first, names in refused.values()))
     shown = sorted(names)[:MAX_BUILTIN_NAMES]
     more = len(names) - len(shown)
     label = ", ".join(shown) + (f" and {more} more" if more else "")
@@ -771,21 +851,95 @@ def builtin_conditions(entries):
                "remedy": remedy_for("new_builtin")}
     if shown:
         details["tools"] = shown
-    return {BUILTIN_KEY + ("+".join(shown) or "unknown"): (
+    return {BUILTIN_ALERT: (
         f"Claude Code added built-in {label or 'tool (name unreadable)'}; "
         "Claude routines are paused until it is reviewed", details)}
 
 
 def _covered_by_builtin(active):
-    """`attention:` keys the active `new-builtin:` alert already explains: a
-    routine whose only issue is its run of failures, failing for that cause.
-    A routine with another issue beside it still alerts."""
+    """`attention:` keys the `new-builtin:` alert explains: a routine whose
+    only issue is its run of failures, failing for that cause. A routine
+    with another issue beside it still alerts."""
     return {
         key for key, (_message, details) in active.items()
         if key.startswith("attention:")
         and details.get("cause") == "new_builtin"
         and len(details.get("issues") or []) == 1
     }
+
+
+def _error_marks(base_dir, active, keys):
+    """{routine: stamp of its newest error line} for these `attention:` keys,
+    read from the run log since each streak began. A routine with no such
+    line (or no streak start) gets none."""
+    if not keys:
+        return {}
+    lines = read_log_tail(Path(base_dir) / "logs" / "run.log")
+    marks = {}
+    for key in keys:
+        rid = _key_routine(key)
+        since = active[key][1].get("since")
+        errors = routine_errors(lines, rid, since) if since else []
+        if errors:
+            marks[rid] = errors[0][0]
+    return marks
+
+
+def _load_builtin(path):
+    """state/alerts-builtin.json as {"active": dict or None, "covered": {}}.
+
+    `active` is the alert as last evaluated: `{"key", "message", "details"}`,
+    the current text for a reader of `alerts.json` (which holds only the
+    time). `covered` maps a routine to the stamp of its newest error line
+    that the sent alert covered. Anything malformed is dropped.
+    """
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        data = None
+    data = data if isinstance(data, dict) else {}
+    live = data.get("active")
+    if not (isinstance(live, dict) and isinstance(live.get("key"), str)
+            and isinstance(live.get("message"), str)
+            and isinstance(live.get("details"), dict)):
+        live = None
+    covered = data.get("covered")
+    return {"active": live, "covered": {
+        rid: at for rid, at in (
+            covered.items() if isinstance(covered, dict) else ())
+        if isinstance(rid, str) and isinstance(at, str) and at}}
+
+
+def _save_builtin(path, side):
+    if side["active"] is None and not side["covered"]:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    _save(path, {key: value for key, value in side.items() if value})
+
+
+def _one_builtin_key(seen, active):
+    """`seen` with the alert under its one key.
+
+    Earlier versions put the tool names in the key (`new-builtin:<tools>`).
+    While the alert is active, the time such a key was sent moves to
+    BUILTIN_ALERT, so the change of key sends nothing again; the old keys are
+    dropped either way.
+    """
+    old = sorted(key for key in seen
+                 if key.startswith(BUILTIN_KEY) and key != BUILTIN_ALERT)
+    if not old:
+        return seen
+    kept = {key: value for key, value in seen.items() if key not in old}
+    if active and BUILTIN_ALERT not in kept:
+        # A sent one before a pending one, then the earliest.
+        kept[BUILTIN_ALERT] = min(
+            (seen[key] for key in old),
+            key=lambda value: (isinstance(value, dict), str(
+                value.get("pending") if isinstance(value, dict) else value)))
+    return kept
 
 
 def _load(path):
@@ -854,21 +1008,57 @@ def _check_locked(base_dir, routines, now, path, invalid=None):
     budget = _read(lambda: claude_bridge.load_budget(base_dir))
     active, quiet = budget_conditions(routines, entries, budget, now)
     active.update(health_conditions(base_dir, routines, entries, now))
-    builtin = ({} if isinstance(entries, Exception)
-               else builtin_conditions(entries))
-    if builtin:
-        # One alert for the outage, not one per routine: quiet keys are
-        # neither sent nor recorded, so one still failing after the built-in
-        # alert clears alerts then.
-        quiet = set(quiet) | _covered_by_builtin(active)
-        active.update(builtin)
+    usage_unknown = isinstance(entries, Exception)
+    refused, cleared_at = (({}, None) if usage_unknown
+                           else _builtin_refusals(entries))
+    builtin = builtin_conditions(entries, refused)
+    stored = _load(path)
+    # While the usage log cannot be read the alert is not evaluated: its
+    # saved keys stay as they are (USAGE_KEYS), the old spelling included.
+    seen = stored if usage_unknown else _one_builtin_key(stored, builtin)
+    side_path = path.with_name(BUILTIN_FILE)
+    side = _load_builtin(side_path)
+    # One alert for the outage, not one per routine. While the built-in alert
+    # holds (active, or it was when the usage log could last be read), an
+    # `attention:` it explains is quiet: neither sent nor recorded. Once the
+    # alert has been sent, the newest error line of such a routine is noted
+    # as covered (on every tick, and on the tick that finds the alert cleared
+    # for the lines written up to the call that cleared it). After the alert
+    # clears, the routine stays quiet for as long as that line is still its
+    # newest error: those failures were announced by the one alert, and
+    # their cause is fixed. A newer error line means the routine failed again
+    # after the recovery, and its `attention:` is sent (naming the new cause;
+    # or this one, if a refusal never reached the usage log, so a refusal
+    # cannot go unannounced). An alert that was never delivered covers
+    # nothing.
+    holding = bool(builtin) or (
+        usage_unknown and any(key.startswith(BUILTIN_KEY) for key in seen))
+    explained = _covered_by_builtin(active)
+    marks = _error_marks(base_dir, active, explained)
+    was_covered = side["covered"]
+    # The newest covered line per routine as of this tick.
+    covered_until = dict(was_covered)
+    if (not holding and cleared_at is not None and any(
+            isinstance(value, str) for key, value in stored.items()
+            if key.startswith(BUILTIN_KEY))):
+        # Sent, and cleared since the last tick.
+        for rid, at in marks.items():
+            if at <= _stamp(cleared_at):
+                covered_until[rid] = max(at, covered_until.get(rid, ""))
+    still_covered = set() if holding else {
+        key for key in explained
+        if _key_routine(key) in marks
+        and marks[_key_routine(key)] <= covered_until.get(
+            _key_routine(key), "")
+    }
+    quiet = set(quiet) | (explained if holding else still_covered)
+    active.update(builtin)
     if invalid is None:
         invalid = invalid_routines.read(base_dir)
     active.update(invalid_conditions(base_dir, invalid))
     remedies = load_remedies(base_dir)
     for key, (_message, details) in active.items():
         override_remedy(key, details, remedies)
-    seen = _load(path)
     stamp = datetime.datetime.fromtimestamp(
         now, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     # alerts.json maps key -> time first sent, or {"pending": time} while a
@@ -879,7 +1069,7 @@ def _check_locked(base_dir, routines, now, path, invalid=None):
         key for key in active
         if key not in quiet and (key not in seen or isinstance(seen[key], dict))
     )
-    unknown = (USAGE_KEYS if isinstance(entries, Exception) else ()) + (
+    unknown = (USAGE_KEYS if usage_unknown else ()) + (
         BUDGET_KEYS if isinstance(budget, Exception) else ())
     remembered = {
         key: value for key, value in seen.items()
@@ -896,7 +1086,7 @@ def _check_locked(base_dir, routines, now, path, invalid=None):
         key: value for key, value in seen.items()
         if key not in remembered and _key_routine(key) in skipped
     })
-    if due or remembered != seen:
+    if due or remembered != stored:
         # Saved on every tick with something to send: if saving fails, nothing
         # is sent, so a broken alerts.json cannot cause a resend per tick.
         _save(path, remembered)
@@ -914,6 +1104,30 @@ def _check_locked(base_dir, routines, now, path, invalid=None):
             sent.append(key)
             # Saved per send, so a later failure cannot resend this one.
             _save(path, remembered)
+    # The built-in alert's own record, written last: it describes what was
+    # sent above.
+    live = side["active"] if usage_unknown else None
+    if builtin:
+        message, details = builtin[BUILTIN_ALERT]
+        live = {"key": BUILTIN_ALERT, "message": message, "details": details}
+        before = side["active"]
+        if (BUILTIN_ALERT in seen and before is not None
+                and before["message"] != message):
+            # Announced earlier with other tool names: the text is brought up
+            # to date here and in the file, and nothing is sent again.
+            log(f"alert {BUILTIN_ALERT} now: {message}")
+    told = any(isinstance(value, str) for key, value in remembered.items()
+               if key.startswith(BUILTIN_KEY))
+    covered = {rid: at for rid, at in was_covered.items() if rid in skipped}
+    for key in explained:
+        rid = _key_routine(key)
+        if holding and told and rid in marks:
+            covered[rid] = marks[rid]
+        elif (holding or key in still_covered) and rid in covered_until:
+            covered[rid] = covered_until[rid]
+    now_side = {"active": live, "covered": covered}
+    if now_side != side:
+        _save_builtin(side_path, now_side)
     return sent
 
 

@@ -2039,6 +2039,22 @@ class UsageConditionsTest(BridgeBase):
             self.call()
         self.assertFalse((self.base / "state" / "claude-usage.jsonl").exists())
 
+    def test_the_log_and_the_alert_agree(self):
+        """Rows the bridge writes, read back by the alert: refused, then a
+        run that fails after the check."""
+        from workspace_daemon import alerts
+        self.stream(good_stream().replace('"Grep"]', '"Grep", "NewTool"]', 1))
+        with self.assertRaises(claude_bridge.BridgeError):
+            self.call()
+        usage = lambda: claude_bridge.recent_usage(self.base)  # noqa: E731
+        self.assertEqual(list(alerts.builtin_conditions(usage())),
+                         [alerts.BUILTIN_ALERT])
+        self.stream(init() + result())
+        with self.assertRaises(claude_bridge.BridgeError):
+            self.call()
+        self.assertEqual(self.last()["outcome"], "missing_results")
+        self.assertEqual(alerts.builtin_conditions(usage()), {})
+
 
 if __name__ == "__main__":
     unittest.main()
