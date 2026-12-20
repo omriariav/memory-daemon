@@ -14,6 +14,10 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 ### Fixed
 
 - **A reply landing on top of a thread no longer moves the reader twice as far.** In newest-first order the thread pane keeps your place when a message arrives by shifting the scroll position by the added height. One redraw draws the pane twice, and when the second drawing came before the first one's layout, both shifted it: the view jumped down by one extra message height. The two drawings now share one correction. This was also the cause of the CI failure of `test_a_new_message_on_top_keeps_the_readers_place` (#215).
+- **The thread pane keeps your place in three more cases (#223).** The pane moves the scroll position when the pane itself is laid out with more content, instead of after the next refresh of the screen:
+  - with a dialog open (the help, a confirmation), a reply landing on top left the reader where they were, under a pane that had grown: the correction ran before the layout of the screen below the dialog and saw no growth;
+  - a thread in fixed order (an alert's labelled entries, `meta.thread_fixed`) is drawn top-down in either thread order, so a new entry lands at the bottom: it was shifted as if the entry had landed on top;
+  - a resize of the terminal re-wraps the thread, and the whole change in height was added to the scroll position as if it were a new message (row 10 became row 132 in one case). A change of width no longer counts as growth: the reader stays on the same row.
 
 ### Changed
 

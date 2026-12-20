@@ -21,8 +21,9 @@ if HAVE_TEXTUAL:
     from workspace_daemon.inbox import items as itm, sources
     from workspace_daemon.inbox.actions import FakeActions
     from workspace_daemon.inbox.app import InboxApp
+    from workspace_daemon.inbox.screens import HelpScreen
     from workspace_daemon.inbox.store import InboxStore
-    from workspace_daemon.inbox.widgets import ITEM_PREFIX, Queue
+    from workspace_daemon.inbox.widgets import ITEM_PREFIX, Queue, ThreadView
 
 try:
     from test_inbox_draft import wait_for
@@ -440,8 +441,171 @@ class ViewportTest(ScrollBase):
                 await pilot.pause(0.05)
             growth = pane.virtual_size.height - before
             self.assertEqual(pane.scroll_y, 10 + growth)
-            self.assertIsNone(pane._keep_from)
-            self.assertEqual(pane._keep_waiting, 0)
+            # and a later drawing with nothing new does not move the reader
+            app.redraw()
+            for _ in range(5):
+                await pilot.pause(0.05)
+            self.assertEqual(pane.scroll_y, 10 + growth)
+
+
+def thread_row(text="line " * 40, meta=None):
+    """One item with a thread of 30 messages of `text`."""
+    return itm.make_item(
+        id="t:1", source="slack", section="urgent", urgency="urgent",
+        sender="Person", where="#room", gist="gist", ts=1893492000.0,
+        link=None, draft=None, actions=["ack"], meta=meta,
+        thread=[{"who": f"P{n}", "ts": 1893490000.0 + n, "text": text}
+                for n in range(30)])
+
+
+class KeepPlaceTest(ScrollBase):
+    """The thread pane keeps the reader's place when a reply lands on top of
+    a newest-first thread, and only then (#223)."""
+
+    def one(self, row):
+        return self.app(lambda: [sources.SourceResult("t", [row], False, None,
+                                                      None)], "inbox")
+
+    async def scrolled(self, pilot, app):
+        """The thread pane, with the reader at row 10."""
+        await self.settle(pilot, app)
+        pane = app.query_one("#thread", ThreadView)
+        self.assertTrue(await wait_for(pilot, lambda: pane.max_scroll_y > 10,
+                                       tries=300))
+        pane.scroll_to(y=10, animate=False)
+        self.assertTrue(await wait_for(pilot, lambda: pane.scroll_y == 10,
+                                       tries=300))
+        return pane
+
+    def reply(self, app):
+        app.current.messages.append(type(app.current.messages[0])(
+            "Late", 1893499000.0, "a new reply\n" * 6))
+        app.redraw()
+
+    async def quiet(self, pilot):
+        """Let every queued drawing, layout and correction run."""
+        for _ in range(5):
+            await pilot.pause(0.05)
+
+    async def kept(self, pilot, pane, row, before):
+        """True once the pane grew from `before` rows and the reader, who
+        was at `row`, moved down by the growth."""
+        return await wait_for(
+            pilot, lambda: pane.virtual_size.height > before
+            and pane.scroll_y == row + pane.virtual_size.height - before,
+            tries=300)
+
+    async def test_a_reply_behind_a_modal_keeps_the_readers_place(self):
+        # The correction used to run after the next refresh of the screen on
+        # top (the modal), before the layout of the screen below it, and saw
+        # no growth: the reader stayed at row 10 under a pane 9 rows taller.
+        app = self.one(thread_row())
+        async with app.run_test(size=SIZE) as pilot:
+            pane = await self.scrolled(pilot, app)
+            before = pane.virtual_size.height
+            await pilot.press("question_mark")
+            self.assertTrue(await wait_for(
+                pilot, lambda: isinstance(app.screen, HelpScreen)))
+            self.reply(app)
+            self.assertTrue(
+                await self.kept(pilot, pane, 10, before),
+                f"scroll_y={pane.scroll_y} height={pane.virtual_size.height} "
+                f"before={before}")
+            await pilot.press("escape")
+            self.assertTrue(await wait_for(
+                pilot, lambda: not isinstance(app.screen, HelpScreen)))
+            await self.quiet(pilot)
+            self.assertEqual(pane.scroll_y,
+                             10 + pane.virtual_size.height - before)
+
+    async def test_a_thread_in_fixed_order_is_not_shifted(self):
+        # meta.thread_fixed: drawn top-down in either thread order, so a new
+        # entry lands at the bottom and the rows above it do not move.
+        app = self.one(thread_row(meta={"thread_fixed": True}))
+        async with app.run_test(size=SIZE) as pilot:
+            pane = await self.scrolled(pilot, app)
+            self.assertEqual(app.thread_order, "newest")
+            before = pane.virtual_size.height
+            self.reply(app)
+            self.assertTrue(await wait_for(
+                pilot, lambda: pane.virtual_size.height > before, tries=300))
+            await self.quiet(pilot)
+            self.assertEqual(pane.scroll_y, 10)
+
+    async def test_a_resize_is_not_counted_as_a_reply(self):
+        # A change of width re-wraps the thread: the pane's height changes,
+        # and nothing landed on top. The whole change used to be added to
+        # the scroll position (from row 10 to row 41 at 84 columns, to row
+        # 132 at 70).
+        #   pending  a drawing right before the resize, its layout not seen
+        #   steady   True: nothing wraps at either width, so the drawing at
+        #            the new width changes no height, and a reply must still
+        #            be kept after it; False: the height changes
+        drawn = []      # the pane width at each drawing
+        real = ThreadView.show
+
+        def spy(pane, *a, **kw):
+            drawn.append(pane.size.width)
+            return real(pane, *a, **kw)
+        long = "line " * 40
+        cases = [(long, 84, False, False), (long, 84, True, False),
+                 (long, 70, True, False), (long, 140, True, False),
+                 ("short", 84, True, None),
+                 ("short", 124, False, True), ("short", 124, True, True)]
+        for text, cols, pending, steady in cases:
+            with self.subTest(text=text[:10], cols=cols, pending=pending), \
+                    unittest.mock.patch.object(ThreadView, "show", spy):
+                app = self.one(thread_row(text))
+                async with app.run_test(size=SIZE) as pilot:
+                    pane = await self.scrolled(pilot, app)
+                    before = pane.virtual_size
+                    if pending:
+                        app.redraw()
+                    await pilot.resize_terminal(cols, SIZE[1])
+                    self.assertTrue(await wait_for(
+                        pilot, lambda: pane.virtual_size.width != before.width,
+                        tries=300))
+                    await self.quiet(pilot)
+                    mid = pane.virtual_size
+                    self.assertEqual(pane.scroll_y, 10, (before, mid))
+                    # The next drawings are at the new width (the app's own
+                    # drawing after a resize can come before the layout):
+                    # two of them before one layout, as one redraw can do.
+                    app.redraw()
+                    app.redraw()
+                    self.assertTrue(await wait_for(
+                        pilot, lambda: drawn[-1] == pane.size.width,
+                        tries=300))
+                    await self.quiet(pilot)
+                    after = pane.virtual_size
+                    heights = {before.height, mid.height, after.height}
+                    if steady is not None:  # the case is what it says it is
+                        self.assertEqual(len(heights) == 1, steady,
+                                         (before, mid, after))
+                    self.assertEqual(pane.scroll_y, 10, (before, mid, after))
+                    # the pane still keeps the place at its new width
+                    self.reply(app)
+                    self.assertTrue(
+                        await self.kept(pilot, pane, 10, after.height),
+                        f"scroll_y={pane.scroll_y} now={pane.virtual_size} "
+                        f"after the resize={after}")
+
+    async def test_each_reply_moves_the_reader_once(self):
+        # Two replies, each drawn after the layout of the one before.
+        app = self.one(thread_row())
+        async with app.run_test(size=SIZE) as pilot:
+            pane = await self.scrolled(pilot, app)
+            before = pane.virtual_size.height
+            self.reply(app)
+            self.assertTrue(await self.kept(pilot, pane, 10, before))
+            await self.quiet(pilot)
+            first = pane.virtual_size.height
+            self.reply(app)
+            self.assertTrue(await self.kept(pilot, pane, 10 + first - before,
+                                            first))
+            await self.quiet(pilot)
+            self.assertEqual(pane.scroll_y,
+                             10 + pane.virtual_size.height - before)
 
 
 class HintsTest(ScrollBase):

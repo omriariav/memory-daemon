@@ -480,35 +480,40 @@ class Queue(OptionList):
 class ThreadView(VerticalScroll):
     can_focus = True
     _shown = None      # (item key, newest_first) of the last drawing
+    _drawn_width = None    # the text width of the last drawing
     # Keeping the reader's place when a message lands on top (see `show`):
-    # the content height before a drawing whose layout has not been seen
-    # yet, and how many scheduled corrections have not run.
+    # the content size at the last drawing that found the pane laid out.
+    # The next layout with another content size uses it up.
     _keep_from = None
-    _keep_waiting = 0
 
-    def _keep_place(self):
-        """Move the scroll position by what the content grew since
-        `_keep_from`, once.
+    def watch_virtual_size(self, _old, new):
+        """The pane was laid out and its content has another size (Textual
+        calls this when `virtual_size` changes): move the scroll position by
+        what the content grew since `_keep_from`, once.
 
-        One redraw of the app draws this pane more than once (the queue list
-        re-announces its highlighted row), and a second drawing can come
-        before the first one's layout. Each drawing schedules this, but they
-        share one baseline, and the first call that sees the new height uses
-        it up: two calls do not move the reader twice. A call that sees no
-        growth leaves the baseline for the calls still to come, and the last
-        one clears it."""
-        self._keep_waiting -= 1
-        before = self._keep_from
-        if before is None:
+        This runs at the pane's own layout, whenever that comes (a callback
+        after the next refresh ran before it when a modal screen was open,
+        and saw no growth). One redraw of the app draws this pane more than
+        once (the queue list re-announces its highlighted row), and a second
+        drawing can come before the first one's layout: the drawings share
+        one baseline, and the layout uses it up, so they do not move the
+        reader twice. A layout at another width is a re-wrap, not a message:
+        it uses the baseline up and moves nothing."""
+        kept, self._keep_from = self._keep_from, None
+        if kept is None or new.width != kept.width:
             return
-        delta = self.virtual_size.height - before
-        # A correction still to come measures from here: a second reply
-        # drawn before this one ran is laid out after it.
-        self._keep_from = (
-            self.virtual_size.height if self._keep_waiting > 0 else None)
+        delta = new.height - kept.height
         if delta and self.scroll_y > 0:
             self.scroll_to(y=max(0, self.scroll_y + delta), animate=False,
                            immediate=True)
+
+    @staticmethod
+    def _laid_out(body):
+        """True when the layout has caught up with the last drawing: the
+        body is as tall as its text needs at the width it has."""
+        have = body.content_size
+        return have.height == body.get_content_height(
+            body.container_size, body.app.size, have.width)
 
     def compose(self) -> ComposeResult:
         yield SelectableText("", id="thread-body")
@@ -528,17 +533,22 @@ class ThreadView(VerticalScroll):
                  remind is not None)
         fresh = shown != self._shown
         self._shown = shown
-        if not fresh and newest_first and self.scroll_y > 0:
+        rewrap = width != self._drawn_width
+        self._drawn_width = width
+        # The order the thread is drawn in: a fixed list stays top-down.
+        newest_first = (newest_first and item is not None
+                        and not thread_fixed(item))
+        if fresh or rewrap or not newest_first or self.scroll_y <= 0:
+            # Another item, a thread drawn top-down, or another width (the
+            # change in height is a re-wrap then): nothing to keep.
+            self._keep_from = None
+        elif self._laid_out(body):
             # Same item, newest message first: a new message lands on top.
-            # Keep the reader's place by the change in content height,
-            # measured from the first drawing that is still waiting for its
-            # layout (see _keep_place).
-            if self._keep_from is None:
-                self._keep_from = self.virtual_size.height
-            if self.call_after_refresh(self._keep_place):
-                self._keep_waiting += 1
-        else:
-            self._keep_from = None  # another item, or nothing to keep
+            # Keep the reader's place by the change in content height at
+            # the pane's next layout (see watch_virtual_size).
+            self._keep_from = self.virtual_size
+        # Else an earlier drawing still waits for its layout: what it left
+        # stands (its baseline, or none after a re-wrap).
         if item is None:
             body.update(Text("Nothing selected.", Style(color=pal["muted"], italic=True)))
             return
@@ -585,7 +595,6 @@ class ThreadView(VerticalScroll):
                 out.append("\n")
         elif not item.messages:
             out.append(vis(item.gist, visual) + "\n", Style(color=pal["fg"]))
-        newest_first = newest_first and not thread_fixed(item)
         messages = list(reversed(item.messages)) if newest_first \
             else item.messages
         if owing and messages:
