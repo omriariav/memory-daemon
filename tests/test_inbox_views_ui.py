@@ -4,6 +4,7 @@ import json
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HAVE_TEXTUAL = importlib.util.find_spec("textual") is not None
@@ -33,6 +34,22 @@ def item(i, section="needs_reply", source="slack", actions=("reply",),
         draft=None, actions=list(actions), meta={})
     base.update(kw)
     return itm.make_item(**base)
+
+
+def at_noon():
+    """A patch of `time.time`, for the rows a test makes and for the app
+    alike: the real clock, moved to noon of the local day.
+
+    A digest folds the rows of one routine and day, and the rows here are
+    made a minute or two apart, counted back from now: in the first minutes
+    after midnight they fell on two days, and a test that expects one digest
+    of them failed (#224)."""
+    real = time.time
+    day = time.localtime(real())
+    noon = time.mktime((day.tm_year, day.tm_mon, day.tm_mday, 12, 0, 0,
+                        0, 0, -1))
+    shift = noon - real()
+    return unittest.mock.patch("time.time", lambda: real() + shift)
 
 
 def feed_item(i, routine="cal", kind="update", ago_min=None, who=None,
@@ -414,6 +431,7 @@ class FeedUiTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(app.feed_routine)
             self.assertEqual(len(app.visible()), 2)
 
+    @at_noon()
     async def test_config_rules_hide_digest_and_promote(self):
         rules = [{"routine": "cal", "kind": "rsvp", "action": "hide"},
                  {"routine": "sheet-watch", "action": "digest"},
@@ -488,6 +506,7 @@ class FeedUiTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(doc["prefs"]["feed_rules"]), 1)
                 self.assertFalse((Path(base) / "inbox.yaml").exists())
 
+    @at_noon()
     async def test_less_like_this_digests_instead_of_hiding(self):
         rows = [feed_item(1, "cal", "update", ago_min=1),
                 feed_item(2, "cal", "update", ago_min=2),
@@ -632,6 +651,11 @@ class FeedPinningTest(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(HAVE_TEXTUAL, "Textual not installed")
 class DigestFilterTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        clock = at_noon()       # the three rows of `rows` on one day
+        clock.start()
+        self.addCleanup(clock.stop)
+
     def rows(self):
         return [feed_item(1, "sheet-watch", "change", ago_min=1, who="Alpha One"),
                 feed_item(2, "sheet-watch", "change", ago_min=2, who="Beta Two"),
@@ -742,6 +766,7 @@ class SyntheticRowTest(unittest.IsolatedAsyncioTestCase):
                 c[0] == "open" for c in acts.calls)))
             self.assertEqual([c[0] for c in acts.calls if c[0] == "open"], ["open"])
 
+    @at_noon()
     async def test_digest_rows(self):
         store = InboxStore(None)
         acts = self.actions(store)
@@ -754,6 +779,7 @@ class SyntheticRowTest(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, app)
             self.assertTrue(app.current.key.startswith("digest:"))
+            self.assertEqual(len(app.current.members), 2)
             keys = [k for k in self.KEYS if k not in ("x", "minus")]
             for key in keys:
                 await pilot.press(key)
@@ -767,6 +793,7 @@ class SyntheticRowTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await until(
                 pilot, lambda: type(app.screen).__name__ == "ChoicePicker"))
 
+    @at_noon()
     async def test_a_digest_opens_the_one_link_its_rows_share(self):
         cfg = dict(DEFAULTS, feed={"window_h": 48.0, "rules": [
             {"routine": "sheet-watch", "action": "digest"}]})
@@ -777,6 +804,7 @@ class SyntheticRowTest(unittest.IsolatedAsyncioTestCase):
         app, _ = make_app(rows, view="feed", settings=cfg)
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, app)
+            self.assertEqual(len(app.current.members), 2)
             self.assertEqual(app.current.link, "https://example.com/shared")
             self.assertIn(("o", "open"), app.hints())
 

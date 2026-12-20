@@ -1011,13 +1011,18 @@ class DraftFlowTest(WorkerCleanup, unittest.IsolatedAsyncioTestCase):
         acts = acts_for(store, good_call(calls), send=cfg(mode="both"),
                         opened=opened, team=TEAM,
                         slack_open={"url_template": WEB_URL})
-        app = make_app([reply_item(1), reply_item(2)], acts, store, undo_s=0.4)
+        # 2 s, not 0.4: on a slow CI runner a short window closed before the
+        # "still pending" checks ran (the later waits poll, so this costs
+        # about 2 s) (#224).
+        app = make_app([reply_item(1), reply_item(2)], acts, store, undo_s=2.0)
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, app)
             first = app.current_key
             await open_confirm(pilot, app)
             await pilot.press("d")
-            await pilot.pause(0.1)
+            # Wait for the queued draft instead of a fixed pause: the modal
+            # closes and the pending entry appears a moment after the key.
+            self.assertTrue(await wait_for(pilot, lambda: app.pending))
             [p] = app.pending
             self.assertEqual((p.kind, p.text, p.hide),
                              ("draft", "Thanks, on it.", False))
@@ -1074,7 +1079,8 @@ class DraftFlowTest(WorkerCleanup, unittest.IsolatedAsyncioTestCase):
             await settle(pilot, app)
             await open_confirm(pilot, app)
             await pilot.press("d")
-            await pilot.pause(0.1)
+            # the draft is queued a moment after the key, not at a fixed time
+            self.assertTrue(await wait_for(pilot, lambda: app.pending))
             await pilot.press("q")
             self.assertTrue(await wait_for(pilot, lambda: app._exit))
         self.assertEqual(calls, [])
