@@ -36,7 +36,11 @@ ANCHOR = (f"✗ {ROOT} already anchors the open todo {TODO} — log the "
           "source id (the outcome message's own id)\n")
 NEWER = ("✗ --follows: target '2026-07-27-outcome' (2026-07-27) must not be "
          "newer than '2026-07-20-open-todo' (2026-07-20)\n")
-SELF = "✗ --follows: '2026-07-27-outcome' cannot follow itself\n"
+# The refusal alone is what a NEW entry gets when its derived id equals a
+# --follows target; with the line before it the store resolved the add to
+# that stored entry.
+SELF_NEW_ID = "✗ --follows: '2026-07-27-outcome' cannot follow itself\n"
+SELF = "↻ matches existing 2026-07-27-outcome via x\n" + SELF_NEW_ID
 LOOP = ("✗ --follows: linking '2026-07-27-outcome' → '2026-07-20-open-todo' "
         "would create a cycle\n")
 MISSING = "✗ --follows: no entry with id '2026-07-01-gone'\n"
@@ -91,6 +95,15 @@ class SelfLinkRetryTest(unittest.TestCase):
         self.assertIsNone(retry(self.ARGS[:-1] + ["older"], refusal(SELF)))
         # the success text of another run quoting the refusal is not one
         self.assertIsNone(retry(self.ARGS, FakeResult(SELF)))
+
+    def test_a_new_entry_whose_id_equals_its_target_keeps_the_link(self):
+        # The store resolved nothing: the id it names is the one it derived
+        # for the new entry. Dropping the link would drop the point of the add.
+        retry = memory_sink._self_link_retry
+        self.assertIsNone(retry(self.ARGS, refusal(SELF_NEW_ID)))
+        # a match line about another entry does not count
+        self.assertIsNone(retry(self.ARGS, refusal(
+            "↻ matches existing older via x\n" + SELF_NEW_ID)))
 
     def test_a_second_self_link_refusal_is_the_named_refusal(self):
         # One retry only: the store naming another target of the same add
@@ -399,6 +412,11 @@ class FakeStore:
             key=lambda e: (e["date"], e["id"]))
         target = self.pick_target(matches, etype, is_open)
         out = ""
+
+        def refusal(text):
+            # like the CLI: what it printed before the error stays on stdout
+            return FakeResult(out, returncode=1, stderr=text)
+
         if target:
             via = next(s for s in sids if s in target["source_ids"])
             out += f"↻ matches existing {target['id']} via {via}\n"

@@ -3456,17 +3456,27 @@ def _self_link_retry(args, result):
     written, so the same add without that one link is what the guard would
     have sent. Tried once: a second self link refusal is the named refusal
     it always was.
+
+    Only when the store says it resolved the add to that stored entry
+    (`↻ matches existing <id> via ...`). It prints the same refusal for a
+    NEW entry whose derived id (date and title) happens to equal a
+    `--follows` target; there the link is the point of the add (a reply
+    that settles a todo of the same title, say), and without it the add
+    would fail on the taken id or be dropped as a near duplicate. That
+    case stays the named refusal.
     """
     if result.returncode == 0 or "--follows" not in args:
         return None
-    refused = _FOLLOWS_SELF_RE.search(
-        (result.stdout or "") + (result.stderr or ""))
+    output = (result.stdout or "") + (result.stderr or "")
+    refused = _FOLLOWS_SELF_RE.search(output)
     at = args.index("--follows") + 1
     if not refused or at >= len(args):
         return None
     own_id = refused.group(1)
     follows = args[at].split(",")
     if own_id not in follows:
+        return None
+    if f"↻ matches existing {own_id} via " not in output:
         return None
     kept = [value for value in follows if value != own_id]
     retry = list(args)
