@@ -55,6 +55,10 @@ class KeptTest(Base):
         self.hidden("pin: PROJ-4821", "PROJ-4821")
         self.hidden("PIN A1B2C3D4", "A1B2C3D4")
         self.hidden("PIN X7K9-2MQ4", "2MQ4")
+        # the noun, by its capitals or by the word before it
+        self.hidden("bank PIN TAN-482913", "482913")
+        self.hidden("wifi pin WPS-4821", "4821")
+        self.hidden("my pin AB-482913", "482913")
         self.hidden("lock combo R24-L16-R08", "L16")
 
     def test_a_standards_name_is_not_a_code(self):
@@ -62,6 +66,8 @@ class KeptTest(Base):
         self.hidden("security code X7K9-2MQ4", "2MQ4")
         self.hidden("access code EN482913", "482913")
         self.hidden("access code PCI482913", "482913")
+        self.hidden("gift card code RFC48213", "48213")
+        self.hidden("voucher code ISO4821", "ISO4821")
 
     def test_clave_as_an_adjective_keeps_the_line(self):
         self.kept("Palabra clave: marketing digital")
@@ -84,6 +90,21 @@ class KeptTest(Base):
         self.hidden("Clave: mi perro Toby", "Toby")
         self.hidden("usuario admin clave: girasol", "girasol")
         self.hidden("4821 - clave: girasol", "girasol")
+        # a noun a credential belongs to, or one on the line above
+        self.hidden("Wifi clientes clave: bienvenido", "bienvenido")
+        self.hidden("Wifi sala de reuniones clave: girasol", "girasol")
+        self.hidden("Te mando los datos\nclave: Girasol2024", "Girasol2024")
+        self.hidden("Zoom de la reunión\nClave: 482913", "482913")
+        self.hidden("Estas son las fechas\nClave: girasol", "girasol")
+        self.hidden("Mira este punto\tClave: girasol", "girasol")
+
+    def test_another_label_on_an_adjective_line_is_still_read(self):
+        self.assertEqual(
+            redact_secrets("Palabra clave: oferta. Contraseña: girasol"),
+            "Palabra clave: oferta. Contraseña: " + MARK)
+        self.assertEqual(
+            redact_secrets("Fecha clave: lunes, senha: girassol"),
+            "Fecha clave: lunes, senha: " + MARK)
 
     def test_kennwort_takes_its_line(self):
         # also a payment reference ("Kennwort: Spende ..."), which is lost:
@@ -110,6 +131,11 @@ class KeptTest(Base):
         self.assertEqual(redact_secrets("is the password Abcd1234?"),
                          "is the password " + MARK + "?")
 
+    def test_a_run_too_long_for_a_value_still_gives_up_its_first_piece(self):
+        tail = "_this_is_the_wifi_password_for_the_office_upstairs"
+        self.assertEqual(redact_secrets("password Xk7Qp29m" + tail),
+                         "password " + MARK + tail)
+
     def test_a_year_or_a_room_before_the_keyword_stays(self):
         self.kept("Seit 2023 ist das Passwort für das WLAN geändert")
         self.kept("En 2024 la contraseña del wifi cambió")
@@ -118,6 +144,8 @@ class KeptTest(Base):
         self.kept("482913 es tu código de descuento")
         self.kept("404 es el código de error")
         self.kept("7891 est le code du cours")
+        self.kept("Seit 2023 ist Ihr Passwort abgelaufen")
+        self.kept("Zimmer 4120 ist Ihr Passwort für das WLAN")
 
     def test_a_range_is_not_a_split_code(self):
         self.kept("Code 10\u201312 Uhr")
@@ -151,6 +179,7 @@ class HiddenTest(Base):
         self.hidden("482913 es tu código de verificación", "482913")
         self.hidden("482913 é o seu código de verificação", "482913")
         self.hidden("482913 ist Ihr Bestätigungscode", "482913")
+        self.hidden("Hola! 482913 es tu código de verificación", "482913")
         self.hidden("G-482913 é seu código de verificação do Google",
                     "482913")
 

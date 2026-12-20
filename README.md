@@ -2652,9 +2652,10 @@ groups joined by one dash or one space (`קוד גישה 1234-5678-9012`, 9 to 2
 digits; groups of different sizes are a phone number or an id and stay), a
 value of letters and digits after a keyword that names a secret by itself
 (`access code X7K9-2MQ4`, `password Xk7Qp29m`, `senha é Abc#1234!`; never
-after a bare `code`; a ticket key after `pin` is what gets pinned, so `pin
-PROJ-4821 in the channel` stays, and so does a standard's name such as
-`security code ISO27001`), and
+after a bare `code`; a ticket key after the verb `pin` is what gets pinned,
+so `pin PROJ-4821 in the channel` stays (not after `PIN` in capitals or `my
+pin`, `wifi pin`, ...), and so does a standard's name after `security code`
+(`security code ISO27001`)), and
 card numbers (card-shaped, brand-prefixed, Luhn-valid, never inside a URL or
 id) with an expiry or CVV next to them; reference, booking, order, zip, area,
 QR, product, coupon and discount codes, times, dates and amounts are left
@@ -2664,9 +2665,10 @@ words of Portuguese, Spanish, French and German (`senha`, `código de acesso`,
 `Passwort`, `Kennwort`, `Zugangscode`), with or without their accents. After
 the number they count only in the form a service sends (`482913 es tu código
 de verificación`, `482913 ist Ihr Bestätigungscode`), so a year before
-`la contraseña` stays. `clave` is an adjective too: right after a noun it
-usually qualifies, or after `es`, it is left alone (`Palabra clave: marketing
-digital`, `Fecha clave: 15 de marzo`); anywhere else it takes its value.
+`la contraseña` stays. `clave` is an adjective too: right after one of a short
+list of nouns (`palabra`, `fecha`, `punto`, `tema`, ...) or after `es` /
+`son`, on the same line, it is left alone (`Palabra clave: marketing digital`,
+`Fecha clave: 15 de marzo`); anywhere else it takes its value.
 `Kennwort:` always takes its line, a payment reference included. Digit groups
 may also be joined by a no-break or thin space or a hyphen variant (not an en
 dash, which writes a range). The archive keeps the text as sent.

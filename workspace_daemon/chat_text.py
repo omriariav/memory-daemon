@@ -57,16 +57,17 @@ _INTL_CREDENTIAL_RE = re.compile(
 )
 # "clave" is an adjective as well ("palabra clave: marketing digital",
 # "fecha clave: 15 de marzo", "es clave: ..."). Only right after one of the
-# nouns it usually qualifies, or after "es" / "son", is it left alone; in
-# every other place it is a secret's label and takes its value.
+# nouns below or after "es" / "son", on the same line and with nothing but
+# spaces (and at most a number) between, is it left alone; in every other
+# place it is a secret's label and takes its value. The nouns are ones no
+# credential belongs to: not "datos", "clientes", "reunión" or "proyecto"
+# ("wifi clientes clave: ...", "te mando los datos" above a "Clave:" line).
 _CLAVE_ADJECTIVE = re.compile(
     r"(?i)(?<![^\W\d_])(?:palabras?|fechas?|puntos?|factor(?:es)?|piezas?"
-    r"|elementos?|momentos?|temas?|objetivos?|personas?|figuras?|conceptos?"
-    r"|datos?|aspectos?|ideas?|preguntas?|clientes?|sector(?:es)?|años?"
-    r"|mes(?:es)?|semanas?|d[ií]as?|reuni[oó]n(?:es)?|proyectos?|hitos?"
-    r"|cuesti[oó]n(?:es)?|indicador(?:es)?|t[eé]rminos?|cifras?|papel"
-    r"|mensajes?|lecci[oó]n(?:es)?|es|son|fue|ser[aá]|sido)"
-    r"(?:\s+\d{1,4})?\s+$")
+    r"|elementos?|momentos?|temas?|objetivos?|figuras?|conceptos?|aspectos?"
+    r"|ideas?|preguntas?|años?|semanas?|hitos?|indicador(?:es)?"
+    r"|t[eé]rminos?|cifras?|lecci[oó]n(?:es)?|es|son)"
+    r"(?: {1,2}\d{1,4})? {1,2}$")
 
 
 def _adjective_clave(text, start, end):
@@ -78,7 +79,10 @@ def _adjective_clave(text, start, end):
 def _intl_credential(match):
     """The replacement for one _INTL_CREDENTIAL_RE match."""
     if _adjective_clave(match.string, match.start("kw"), match.end("kw")):
-        return match.group(0)
+        # Not a label: the rest of its line is read for one of its own
+        # ("palabra clave: oferta. Contraseña: ...").
+        return match.group(1) + _INTL_CREDENTIAL_RE.sub(
+            _intl_credential, match.group(3))
     return match.group(1) + "[REDACTED]"
 
 
@@ -292,11 +296,45 @@ _MIXED_SEPARATOR = re.compile(_MIXED_SYMBOL)
 # "pin" is a verb too: a ticket key or a quarter after it is what gets
 # pinned ("please pin PROJ-4821 in the channel", "pin the Q4-2026 roadmap").
 # Any other value after it is still taken ("PIN A1B2C3D4").
-_PIN_KEYWORD = re.compile(r"(?i)pin")
+# Not in capitals and not after a word that makes it the noun ("bank PIN
+# TAN-482913", "wifi pin WPS-4821").
+_PIN_VERB = re.compile(r"[Pp]in")
+_PIN_NOUN_BEFORE = re.compile(
+    rf"(?i){_LETTER_BEFORE}(?:the|my|your|our|his|her|their|its|a|an|this"
+    r"|that|bank|wi-?fi|wlan|router|card|sim|phone|door|gate|atm|debit"
+    r"|credit|account|new|old|temporary|default|same|is|was)\s+$")
 _PINNED_ID = re.compile(r"[A-Za-z]{1,10}\d{0,2}-\d{1,6}")
-# A standard's name after "security code" / "access code" is not a value.
+# A standard's name after "security code" is not a value ("security code
+# ISO27001"); after any other kind of code it still is one.
 _STANDARD_NAME = re.compile(
     r"(?i)(?:iso|iec|rfc|ieee)[-/ ]?\d{3,5}")
+_SECURITY_BEFORE = re.compile(rf"(?i){_LETTER_BEFORE}security[\s-]*$")
+# The value as it was read before symbols were allowed in it: dash-joined
+# groups only. It is the second try, so a run of symbol-joined words too long
+# to be a value still gives up its first piece ("password Xk7Qp29m_for_the_
+# office_upstairs_...").
+_MIXED_VALUE_PLAIN = re.compile(
+    r"(?=[A-Za-z0-9-]*\d)(?=[A-Za-z0-9-]*[A-Za-z])"
+    r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?![A-Za-z0-9])")
+
+
+def _mixed_value(text, start):
+    """The letter-and-digit value at text[start], or None: 6 to 40 letters
+    and digits, in one piece or joined by symbols."""
+    # Bounded: the value is looked for in a short window, so a long run of
+    # keyword-like text costs each keyword a constant, not the rest of it.
+    # The window is a little wider than the longest value, so a run that goes
+    # on past it is seen as too long and not cut into a value.
+    limit = start + _MIXED_WINDOW + 4
+    for pattern in (_MIXED_VALUE, _MIXED_VALUE_PLAIN):
+        value = pattern.match(text, start, limit)
+        if not value or len(value.group(0)) > _MIXED_WINDOW:
+            continue
+        if _HEX_LITERAL.fullmatch(value.group(0)):
+            continue
+        if 6 <= len(_MIXED_SEPARATOR.sub("", value.group(0))) <= 40:
+            return value
+    return None
 _HEX_LITERAL = re.compile(r"(?i)0x[0-9a-f]+")
 _PUBLIC_WINDOW = 40  # characters before a keyword checked for a qualifier
 _STATUS_AFTER = re.compile(r"(?i)\s+from\s+(?:the\s+)?(?:server|api|backend)")
@@ -455,22 +493,15 @@ def _mixed_end(text, match):
             return None
         if _WIFI_IN_GAP.search(gap) and not _LINKED_GAP_END.search(gap):
             return None
-    # Bounded: the value is looked for in a short window, so a long run of
-    # keyword-like text costs each keyword a constant, not the rest of it.
-    # The window is a little wider than the longest value, so a run that goes
-    # on past it is seen as too long and not cut into a value.
-    value = _MIXED_VALUE.match(
-        text, match.end(), match.end() + _MIXED_WINDOW + 4)
-    if not value or len(value.group(0)) > _MIXED_WINDOW:
+    value = _mixed_value(text, match.end())
+    if value is None:
         return None
-    if _HEX_LITERAL.fullmatch(value.group(0)):
+    if (_PIN_VERB.fullmatch(keyword) and _PINNED_ID.fullmatch(value.group(0))
+            and not _PIN_NOUN_BEFORE.search(text, max(0, start - 16), start)):
         return None
-    if not 6 <= len(_MIXED_SEPARATOR.sub("", value.group(0))) <= 40:
-        return None
-    if _PIN_KEYWORD.fullmatch(keyword) and _PINNED_ID.fullmatch(
-            value.group(0)):
-        return None
-    if bare and _STANDARD_NAME.fullmatch(value.group(0)):
+    if (bare and _STANDARD_NAME.fullmatch(value.group(0))
+            and _SECURITY_BEFORE.search(
+                text, max(0, start - _PUBLIC_WINDOW), start)):
         return None
     return value.end()
 
@@ -519,10 +550,12 @@ _CLAUSE_END = re.compile(
 # verb, then "your" ("482913 es tu código de verificación", "482913 é o seu
 # código", "482913 ist Ihr Bestätigungscode"). An article is not enough
 # ("seit 2023 ist das Passwort geändert", "en 2024 la contraseña cambió"),
-# and a bare "código" / "code" must end its clause there ("482913 es tu
-# código de reserva" is a booking).
+# a number that follows a word is not the subject ("seit 2023 ist Ihr
+# Passwort abgelaufen", "Zimmer 4120 ist Ihr ..."), and a bare "código" /
+# "code" must end its clause there ("482913 es tu código de reserva" is a
+# booking).
 _INTL_TRAILING_RE = re.compile(
-    r"(?i)(?<![\w$₪€£.:/\-,])"
+    r"(?i)(?<![\w$₪€£.:/\-,])(?<![^\W_]\s)"
     r"(?P<code>\d(?:[ -]?\d){3,7})(?![ -]?\d)(?!\s*[:/.,]\d)"
     rf"\s+{_INTL_LINK}\s+(?:(?:o|a|el|la|le)\s+)?"
     r"(?:tu|su|seu|sua|teu|tua|votre|ton|ihr|deine?)\s+"
