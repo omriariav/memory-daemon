@@ -34,6 +34,13 @@ class CostTest(Base):
             redact_secrets(text)
             self.assertLess(time.monotonic() - started, 5, unit)
 
+    def test_a_line_of_adjective_uses_is_read_once(self):
+        text = "es clave: " * 20000 + "la clave: girasol"
+        started = time.monotonic()
+        out = redact_secrets(text)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertTrue(out.endswith("la clave: " + MARK))
+
     def test_the_window_changes_nothing_a_value_could_be(self):
         # 40 letters and digits is the most a value has, however it is split
         run = "a1-" * 40

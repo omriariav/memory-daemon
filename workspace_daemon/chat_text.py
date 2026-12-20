@@ -45,7 +45,9 @@ _CREDENTIAL_RE = re.compile(
 # "est" / "ist" the keyword pass below takes a number or a mixed value, and
 # an ordinary sentence keeps its words.) Accents are optional everywhere:
 # the keyword pass matches on text without combining marks.
-_INTL_CREDENTIAL_RE = re.compile(
+# The label only: what follows it up to the end of the line is the value
+# (see _redact_intl_labels).
+_INTL_LABEL_RE = re.compile(
     r"(?im)(?<![^\W\d_])("
     r"(?P<kw>senha(?:\s+de\s+acesso)?|palavra[\s-]passe"
     r"|contrase(?:ñ|n\u0303?)a"
@@ -53,7 +55,7 @@ _INTL_CREDENTIAL_RE = re.compile(
     r"|kennwort"
     r"|c[oó]digo\s+de\s+ac(?:ess|ces)o|code\s+d['’]acc[eè]s|zugangs-?code)"
     r"\s*[:=]\s*"
-    r")([^\r\n]+)"
+    r")(?=[^\r\n])"
 )
 # "clave" is an adjective as well ("palabra clave: marketing digital",
 # "fecha clave: 15 de marzo", "es clave: ..."). Only right after one of the
@@ -76,14 +78,28 @@ def _adjective_clave(text, start, end):
         _CLAVE_ADJECTIVE.search(text, max(0, start - 40), start))
 
 
-def _intl_credential(match):
-    """The replacement for one _INTL_CREDENTIAL_RE match."""
-    if _adjective_clave(match.string, match.start("kw"), match.end("kw")):
-        # Not a label: the rest of its line is read for one of its own
-        # ("palabra clave: oferta. Contraseña: ...").
-        return match.group(1) + _INTL_CREDENTIAL_RE.sub(
-            _intl_credential, match.group(3))
-    return match.group(1) + "[REDACTED]"
+_LINE_END = re.compile(r"[\r\n]")
+
+
+def _redact_intl_labels(value):
+    """`value` with what follows each _INTL_LABEL_RE label, up to the end of
+    its line, redacted."""
+    out, pos = [], 0
+    while True:
+        match = _INTL_LABEL_RE.search(value, pos)
+        if match is None:
+            break
+        out.append(value[pos:match.end()])
+        pos = match.end()
+        if _adjective_clave(value, match.start("kw"), match.end("kw")):
+            # Not a label: the rest of its line is still read for one of
+            # its own ("palabra clave: oferta. Contraseña: ...").
+            continue
+        end = _LINE_END.search(value, pos)
+        pos = end.start() if end else len(value)
+        out.append("[REDACTED]")
+    out.append(value[pos:])
+    return "".join(out)
 
 
 _TOKEN_RE = re.compile(
@@ -730,7 +746,7 @@ def redact_secrets(text):
     value = str(text or "")
     value = _CODE_RE.sub(r"\1[REDACTED]", value)
     value = _CREDENTIAL_RE.sub(r"\1[REDACTED]", value)
-    value = _INTL_CREDENTIAL_RE.sub(_intl_credential, value)
+    value = _redact_intl_labels(value)
     value = _redact_codes(value)
     return _TOKEN_RE.sub("[REDACTED]", value)
 
