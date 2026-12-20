@@ -1929,8 +1929,7 @@ def confirm(item, record):
     mine = next((p for p in pending if p["source_id"] == source_id), None)
     if mine is None:
         return
-    if (record.get("memory_error") or record.get("memory_held")
-            or record.get("analyze_error")):
+    if record.get("memory_error") or record.get("memory_held"):
         return
     pending.remove(mine)
     if record.get("memory") == "memory_error_parked":

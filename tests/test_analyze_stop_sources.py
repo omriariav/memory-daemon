@@ -133,6 +133,8 @@ class ManyCandidates:
     names = ("big-one", "big-two", "big-three")
     stop_all = False
     budget = None
+    subtype = BUDGET
+    settle_fails = False
 
     def routine(self):
         routine = base.AnalyzeStopTest.routine(self)
@@ -160,7 +162,7 @@ class ManyCandidates:
         def analyze(routine_, prompt):
             self.calls += 1
             if self.stop_all or "example-big" in prompt:
-                raise claude_bridge.BridgeLimitStop(BUDGET)
+                raise claude_bridge.BridgeLimitStop(self.subtype)
             return "A compact summary."
 
         def capture(routine, item, summary, dry_run=False):
@@ -171,9 +173,13 @@ class ManyCandidates:
         self.clock += after
         stamp = self.clock.strftime("%Y-%m-%dT%H:%M:%SZ")
         self.logs = []
+        settle = runner._settle_analyze_stops
+        if self.settle_fails:  # the run ends before its last step
+            settle = mock.Mock(side_effect=RuntimeError("run cut short"))
         with mock.patch.object(memory_sink, "capture", side_effect=capture), \
                 mock.patch.object(config, "validate", return_value=[]), \
                 mock.patch.object(runner.llm, "analyze", analyze), \
+                mock.patch.object(runner, "_settle_analyze_stops", settle), \
                 mock.patch.object(runner, "utc_now_iso", return_value=stamp), \
                 mock.patch.object(runner, "log", side_effect=self.logs.append):
             return runner.run(self.base, [self.routine()])
@@ -255,6 +261,57 @@ class SettingWideStopTest(ManyCandidates, unittest.TestCase):
         self.run_once()
         self.assertEqual(self.calls, calls)  # parked: not paid for again
 
+    def test_a_budget_of_a_dollar_or_more_still_gets_its_second_run(self):
+        # the money bound never parks before the runs a counted stop gets
+        self.budget = 1.5
+        self.run_once()
+        self.assertEqual(self.parked(), [])
+        self.assertIn("not counted", self.log_text())
+        self.assertNotIn("PARKED", self.log_text())
+        self.run_once()
+        self.assertEqual(self.parked(), sorted(self.ids()))
+        row = self.rows()[self.ids()[0]]
+        self.assertEqual(row["memory_attempts"], 2)
+        self.assertEqual(row["memory_parked_reason"],
+                         "repeated stop (error_max_budget_usd)")
+
+    def test_raising_a_budget_does_not_reprice_the_earlier_runs(self):
+        self.budget = 0.01
+        for _run in range(20):
+            self.run_once(after=datetime.timedelta(minutes=1))
+        self.budget = 0.05  # raised, still too low
+        self.run_once(after=datetime.timedelta(minutes=1))
+        self.assertEqual(self.parked(), [])
+        row = self.rows()[self.ids()[0]]
+        self.assertEqual(row["analyze_exempt_runs"], 21)
+        self.assertAlmostEqual(row["analyze_exempt_spend_usd"], 0.25)
+
+    def test_a_turn_limit_stop_is_not_blamed_on_the_budget(self):
+        self.subtype = "error_max_turns"
+        self.run_once()
+        self.assertIn("check the routine's instruction", self.log_text())
+        self.assertNotIn("max_budget_usd", self.log_text())
+
+    def test_a_handler_profile_is_judged_by_its_own_calls(self):
+        # a handler may set its own budget: a success of the routine's
+        # default profile says nothing about it
+        ids = self.ids()[:2]
+        store = state.Store(self.base)
+        routine = dict(self.routine(), _handler_id="digest")
+        for item_id in ids:
+            runner._analyze_stop(
+                routine, {"kind": "gchat"}, {"id": item_id}, store,
+                claude_bridge.BridgeLimitStop(BUDGET), {"errors": 0},
+                "digest")
+        runner._RUN_ANALYZE_OK.add(("sweep", None))
+        with mock.patch.object(runner, "log"):
+            runner._settle_analyze_stops(store, False)
+        runner._RUN_ANALYZE_OK.clear()
+        for item_id in ids:
+            row = store.get(item_id)
+            self.assertNotIn("analyze_attempts", row)
+            self.assertEqual(row["analyze_exempt_runs"], 1)
+
     def test_stops_beside_a_call_that_worked_are_the_candidates_own(self):
         self.names = ("big-one", "big-two", "small")
         self.run_once()
@@ -271,6 +328,63 @@ class SettingWideStopTest(ManyCandidates, unittest.TestCase):
         self.assertEqual(self.rows()[self.ids()[0]]["analyze_attempts"], 1)
         self.run_once()
         self.assertEqual(self.parked(), self.ids())
+
+
+class RunCutShortTest(ManyCandidates, unittest.TestCase):
+    """A run that ends before its settle step (killed, or the step failed)."""
+
+    def test_its_stops_are_not_counted_so_the_next_run_parks_nothing(self):
+        self.settle_fails = True
+        self.run_once()
+        for item_id in self.ids():
+            row = self.rows()[item_id]
+            self.assertIn("analyze_error", row)
+            self.assertTrue(row["analyze_unsettled"])
+            self.assertNotIn("analyze_attempts", row)
+        self.settle_fails = False
+        self.run_once()  # every call stops again
+        self.assertEqual(self.parked(), [])
+        for item_id in self.ids():
+            row = self.rows()[item_id]
+            self.assertNotIn("analyze_attempts", row)
+            self.assertNotIn("analyze_unsettled", row)
+            self.assertEqual(row["analyze_exempt_runs"], 2)
+            self.assertAlmostEqual(row["analyze_exempt_spend_usd"], 0.5)
+
+    def test_the_same_candidate_twice_in_one_run_is_not_a_run_cut_short(self):
+        store = state.Store(self.base)
+        item_id = self.ids()[0]
+        for _time in range(2):
+            runner._analyze_stop(
+                self.routine(), {"kind": "gchat"}, {"id": item_id}, store,
+                claude_bridge.BridgeLimitStop(BUDGET), {"errors": 0}, None)
+        with mock.patch.object(runner, "log"):
+            runner._settle_analyze_stops(store, False)
+        row = store.get(item_id)
+        self.assertEqual(row["analyze_attempts"], 1)
+        self.assertNotIn("analyze_exempt_runs", row)
+
+    def test_one_candidate_still_parks_after_two_settled_stops(self):
+        self.names = ("big-one",)
+        self.settle_fails = True
+        self.run_once()
+        self.settle_fails = False
+        self.run_once()
+        self.assertEqual(self.parked(), [])
+        self.assertEqual(self.rows()[self.ids()[0]]["analyze_attempts"], 1)
+        self.run_once()
+        self.assertEqual(self.parked(), self.ids())
+
+    def test_runs_that_never_reach_their_end_are_bounded_by_money(self):
+        self.settle_fails = True
+        for _run in range(4):
+            self.run_once()
+        self.assertEqual(self.parked(), [])
+        self.run_once()  # the four unsettled stops have cost 1 USD
+        self.assertEqual(self.parked(), sorted(self.ids()))
+        self.assertEqual(self.calls, 15)
+        self.run_once()
+        self.assertEqual(self.calls, 15)  # parked: not paid for again
 
 
 class ParkedRemedyTest(ManyCandidates, unittest.TestCase):
@@ -290,6 +404,15 @@ class ParkedRemedyTest(ManyCandidates, unittest.TestCase):
         with self.assertRaises(retry_parked.RetryRefused):
             retry_parked.retry(self.base, self.ids()[0],
                                routines={"sweep": self.routine()})
+
+    def test_a_turn_limit_park_does_not_say_to_raise_the_budget(self):
+        self.subtype = "error_max_turns"
+        self.run_once()
+        self.run_once()
+        text = self.log_text()
+        self.assertIn("PARKED id=" + self.ids()[0], text)
+        self.assertIn("change what the instruction asks for", text)
+        self.assertNotIn("max_budget_usd", text)
 
     def test_a_row_an_earlier_run_could_not_settle_parks_at_the_next_stop(self):
         item_id = self.ids()[0]
