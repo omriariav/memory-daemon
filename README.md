@@ -3151,9 +3151,13 @@ model. Three config-driven guards, all safe by default:
     from before personal-memory's `--type` rules for a source-id match
     (upstream PR 45, 30 November 2026), which resolves a capture to the entry
     carrying its source id whatever the type; the log line asks whether the
-    checkout is up to date. Offered `follows` targets dated after the item
-    are dropped before the add, as unoffered ones are; the refusal is a
-    backstop.
+    checkout is up to date. The repair needs the store to say it matched a
+    stored entry (`↻ matches existing <id> via ...`): it prints the same
+    refusal for a new entry whose derived id (date and title) equals a
+    `--follows` target, where the link is the point of the add, and that
+    case still parks as `follows_self`. Offered `follows` targets dated
+    after the item are dropped before the add, as unoffered ones are; the
+    refusal is a backstop.
   - **Outages are not counted, within a bound.** A failure that names a
     shared dependency (network, rate limit, sign-in; the markers that open the
     dependency circuit), a store that cannot run (a `FileNotFoundError` naming
