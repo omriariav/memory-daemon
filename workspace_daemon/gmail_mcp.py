@@ -92,6 +92,11 @@ search that hits `max_search_pages` leaves the cursor where it was (the
 unread part is the older part of the window); a connector that lists oldest
 first advances it to the newest message read.
 
+A capture `daemon.py retry-parked` reset is behind that cursor. The cursor is
+not moved back for it: the listing offers the reset row from the ledger, under
+the same id, from the record a failing row keeps of how its thread was listed
+(see replay.py and the replay section below).
+
 Post-capture (opt-in; this grants the bridge WRITE tools for the owner's
 mailbox, off unless configured):
 
@@ -205,7 +210,9 @@ import time
 import unicodedata
 from pathlib import Path
 
-from . import claude_bridge, slack_mcp, slack_source, sleepclock, state
+from . import (
+    claude_bridge, replay, slack_mcp, slack_source, sleepclock, state,
+)
 from .shell import log, utc_now_iso
 
 DEFAULTS = {
@@ -380,6 +387,10 @@ def note_failure(candidate):
     Returns False when it cannot (the caller then fails the whole source).
     """
     raw = candidate.get("raw") or {}
+    if raw.get("replayed"):
+        # Offered from the ledger (see replay.py), not by the cursor: the
+        # ledger offers it again, and the cursor is free to move on.
+        return True
     runtime = (raw.get("_batch") or {}).get("runtime")
     keys = raw.get("keys")
     stamp = raw.get("newest_ts")
@@ -1675,6 +1686,10 @@ def _candidate(candidate_id, source_id, thread, group, plan, batch,
         "keys": [CURSOR_KEY],
         "mode": "mcp_thread",
         "_batch": batch,
+        # For replay_snapshot: every listed message with its epoch, and the
+        # listed ids that were not trusted on their page.
+        "listed": [[mid, epoch] for mid, epoch in group["messages"]],
+        "untrusted_ids": list(group.get("untrusted", ())),
     }
     if deferred:
         raw["_deferred"] = True
@@ -1684,6 +1699,136 @@ def _candidate(candidate_id, source_id, thread, group, plan, batch,
         "title": f"Gmail thread {thread}",
         "raw": raw,
     }
+
+
+# --- replay ------------------------------------------------------------------
+# A capture `retry-parked` reset is offered from its ledger row, because the
+# cursor is past it (see replay.py). The row keeps how the thread was listed.
+
+_REPLAY_ID = re.compile(r"\Agmail:([0-9a-f]{16})@([0-9a-f]{16})\Z")
+
+
+def replay_snapshot(source, candidate):
+    """How a candidate was listed, for the ledger row of its failed capture:
+    the query's cursor id and the listed message ids with their epochs, or
+    None when that does not fit a row (more than replay.MAX_IDS messages)."""
+    raw = candidate.get("raw") or {}
+    listed = raw.get("listed")
+    ids = cursor_ids(source)
+    cursors = {key: ids[key] for key in raw.get("keys") or () if key in ids}
+    if not cursors or not listed:
+        return None
+    untrusted = list(raw.get("untrusted_ids") or ())
+    if max(len(listed), len(untrusted)) > replay.MAX_IDS:
+        return None
+    return {
+        "v": replay.VERSION,
+        "cursors": cursors,
+        "newest": [raw["newest_message_id"], raw["newest_ts"]],
+        "messages": [list(pair) for pair in listed],
+        "untrusted": untrusted,
+        "withheld": int(raw.get("listing_withheld") or 0),
+    }
+
+
+def _replay_group(snapshot):
+    """The listing group a row's record describes, or None when unusable.
+
+    Every id is checked as 16 hex before it can reach a read call."""
+    def pair(value):
+        return (
+            isinstance(value, list) and len(value) == 2
+            and isinstance(value[0], str) and _GMAIL_ID.match(value[0])
+            and _number(value[1])
+        )
+
+    if not isinstance(snapshot, dict) or snapshot.get("v") != replay.VERSION:
+        return None
+    messages, newest = snapshot.get("messages"), snapshot.get("newest")
+    untrusted, withheld = snapshot.get("untrusted"), snapshot.get("withheld")
+    if (
+        not isinstance(messages, list)
+        or not 0 < len(messages) <= replay.MAX_IDS
+        or not all(pair(message) for message in messages) or not pair(newest)
+        or newest[0] not in {mid for mid, _ in messages}
+        or not isinstance(untrusted, list) or len(untrusted) > replay.MAX_IDS
+        or not all(isinstance(mid, str) and _GMAIL_ID.match(mid)
+                   for mid in untrusted)
+        or type(withheld) is not int or withheld < 0
+    ):
+        return None
+    return {
+        "messages": [
+            (mid, epoch)
+            for epoch, mid in sorted((epoch, mid) for mid, epoch in messages)
+        ],
+        "newest_epoch": newest[1],
+        "newest_id": newest[0],
+        "subject": None,  # the ledger keeps none; see fetch()
+        "withheld": withheld,
+        "untrusted": sorted(untrusted),
+    }
+
+
+def replay_refusal(source, item_id, entry):
+    """Why a failing or parked row cannot be offered from the ledger, or None.
+
+    Shared by `retry-parked` (before it resets the row) and the listing
+    (before it offers it)."""
+    match = _REPLAY_ID.match(str(item_id))
+    snapshot = entry.get(replay.FIELD) if isinstance(entry, dict) else None
+    if snapshot is None:
+        return ("its row has no record of how the thread was listed (it was "
+                "parked before the daemon kept one, or the thread listed "
+                f"more than {replay.MAX_IDS} messages)")
+    group = _replay_group(snapshot)
+    if match is None or group is None or group["newest_id"] != match.group(2):
+        return "the record of how its thread was listed is not usable"
+    if not _replay_mine(source, snapshot):
+        return replay.NOT_LISTED_HERE
+    return None
+
+
+def _replay_mine(source, snapshot):
+    """Whether this source's query is the one that listed the row's thread."""
+    cursors = snapshot.get("cursors") if isinstance(snapshot, dict) else None
+    ids = cursor_ids(source)
+    return isinstance(cursors, dict) and any(
+        ids.get(key) == value for key, value in cursors.items())
+
+
+def _merge_replay(group, extra):
+    """`group` (listed in this run) with what a marked row of the same thread
+    listed: one candidate, under this run's version, that reads both."""
+    known = {mid for mid, _ in group["messages"]}
+    added = [(mid, epoch) for mid, epoch in extra["messages"]
+             if mid not in known]
+    group["messages"] = [
+        (mid, epoch) for epoch, mid in sorted(
+            (epoch, mid) for mid, epoch in group["messages"] + added)
+    ]
+    group["untrusted"] = sorted(
+        set(group.get("untrusted") or ()) | set(extra["untrusted"]))
+    group["withheld"] = max(group.get("withheld") or 0, extra["withheld"])
+    return group
+
+
+def _replay_rows(source, processed):
+    """{thread: (mark, row id, group)} of the marked rows this source may
+    offer again."""
+    rows = {}
+    for item_id, entry in replay.marked(
+            processed, source.get("_routine_id"), "gmail_mcp"):
+        reason = replay_refusal(source, item_id, entry)
+        if reason:
+            if reason != replay.NOT_LISTED_HERE:  # another source's, maybe
+                log(f"gmail_mcp: the retry of {item_id} is not offered: "
+                    f"{reason}")
+            continue
+        thread = _REPLAY_ID.match(item_id).group(1)
+        rows[thread] = (
+            entry[replay.MARK], item_id, _replay_group(entry[replay.FIELD]))
+    return rows
 
 
 # --- time windows --------------------------------------------------------------
@@ -1753,6 +1898,9 @@ def candidates(source):
     settle_before = now - cfg["settle_minutes"] * 60
     ready, waiting = [], []
     current = {}
+    # Rows `retry-parked` reset (see replay.py): {thread: (mark, id, group)}.
+    retried = _replay_rows(source, processed)
+    carried = {}  # thread -> the mark its candidate of this run carries
     for thread, group in dropped.items():
         # A thread dropped as already captured still counts as listed, so the
         # read attempts of its superseded versions are pruned as usual.
@@ -1763,11 +1911,31 @@ def candidates(source):
         current[source_id] = candidate_id
         if slack_mcp._already_done(processed, candidate_id):
             continue
+        if thread in retried:
+            # The window offers the thread too: one candidate, this one, which
+            # also reads what the reset row listed and carries its mark.
+            carried[thread], _row_id, extra = retried.pop(thread)
+            _merge_replay(group, extra)
         row = (group["newest_epoch"], candidate_id, source_id, thread, group)
         (waiting if group["newest_epoch"] > settle_before else ready).append(row)
     ready.sort(key=lambda row: (row[0], row[1]))
-    over = ready[cfg["max_threads_per_run"]:]
-    ready = ready[:cfg["max_threads_per_run"]]
+    # The reset rows the window did not offer come from the ledger, oldest
+    # first, within the per-run cap (they take its slots: a run reads and
+    # analyzes no more threads than before).
+    replays = sorted(
+        (group["newest_epoch"], row_id, f"gmail:{thread}", thread, group,
+         mark)
+        for thread, (mark, row_id, group) in retried.items()
+    )
+    room = min(replay.MAX_PER_RUN, cfg["max_threads_per_run"])
+    if len(replays) > room:
+        log(f"gmail_mcp: {len(replays) - room} retried thread(s) over the "
+            f"replay cap ({room} a run) wait for the next run")
+    replays = replays[:room]
+    for _ts, row_id, source_id, _thread, _group_, _mark in replays:
+        current[source_id] = row_id
+    over = ready[cfg["max_threads_per_run"] - len(replays):]
+    ready = ready[:cfg["max_threads_per_run"] - len(replays)]
     batch = {
         "cfg": cfg, "order": [], "threads": {}, "plans": {}, "error": None,
         "processed": processed,
@@ -1778,6 +1946,13 @@ def candidates(source):
         } if cfg["followups"] else {},
     }
     out = Listing()
+    for _ts, row_id, source_id, thread, group, mark in replays:
+        plan = _fetch_plan(cfg, group)
+        batch["order"].append(thread)
+        batch["plans"][thread] = plan
+        candidate = _candidate(row_id, source_id, thread, group, plan, batch)
+        candidate["raw"].update({"replayed": True, replay.MARK: mark})
+        out.append(candidate)
     for _ts, candidate_id, source_id, thread, group in ready:
         plan = _fetch_plan(cfg, group)
         batch["order"].append(thread)
@@ -1790,6 +1965,10 @@ def candidates(source):
             candidate_id, source_id, thread, group, _fetch_plan(cfg, group),
             batch, deferred=True,
         ))
+    for candidate in out:
+        if candidate["raw"]["thread_id"] in carried:
+            candidate["raw"][replay.MARK] = carried[
+                candidate["raw"]["thread_id"]]
     # Watermark: nothing at or after the oldest deferred thread, and nothing
     # past the end of a narrowed window.
     values = []
@@ -1830,6 +2009,7 @@ def candidates(source):
         f"{len(ready)} to process, {len(waiting)} settling, {len(over)} over "
         f"the per-run cap"
         f"{', window narrowed' if window_end is not None else ''}"
+        + (f", {len(replays)} retried from the ledger" if replays else "")
     )
     return out
 
@@ -2179,6 +2359,13 @@ def fetch(routine, candidate, source=None):
             "headers": message["headers"],
             "body": body,
         })
+    if raw.get("replayed") and out and thread not in batch["subjects"] \
+            and cfg["followups"]:
+        # The ledger keeps no subject, so a thread offered from it has none
+        # for record_followup: the message just read does.
+        named = [m for m in out if m["id"] == raw["newest_message_id"]]
+        batch["subjects"][thread] = (named or out)[-1]["headers"].get(
+            "subject")
     return {
         "thread_id": thread,
         "messages": out,

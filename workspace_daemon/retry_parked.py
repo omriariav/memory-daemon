@@ -18,16 +18,33 @@ known to happen (see _SOURCE_CHECKS), and refused otherwise:
   mi         lists the session again until it is terminal or past
              retry_hours; its own attempt counters are cleared in the same
              locked step.
-Any other source (gmail_mcp, slack, slack_mcp, gchat, ...) moves a cursor past
-the item, so a reset row would never be offered again: it is refused. So is a
-row a later settled capture of the same source has superseded.
+  slack_mcp, gmail_mcp
+             list from a cursor that is past the item, and the cursor is not
+             moved back (a wider window can show a neighbour thread under a
+             version the ledger does not hold, and capture it twice). The
+             row is marked instead (replay.MARK) and the source's listing
+             offers the marked row from the ledger, under the same id, on
+             every run until it is captured or parked again: see replay.py.
+             That needs the row's record of how its thread was listed
+             (replay.FIELD), which the runner writes on a failing or parked
+             row: a row parked before that has none and is refused, as is a
+             Slack capture saved by reaction, a row whose query (or channel)
+             its source no longer lists, and an older version of a thread
+             that has a later row.
+Any other source (slack, gchat, zoom, drive_docs, whisper, ...) is refused: a
+reset row would never be offered again. Chat and CLI Slack candidates are
+digests of what their window showed, so they cannot be offered again as the
+same item. So is a row a later settled capture of the same source has
+superseded.
 
-Only the chosen rows change, in one atomic write; every other row is kept.
+Only the chosen rows change, in one atomic write under the run lock; every
+other row is kept. No cursor and no other state file is written for a cursor
+source, so there are no two writes for a crash to come between.
 """
 import contextlib
 import time
 
-from . import config, mi_source, runner, state, whatsapp_source
+from . import config, mi_source, replay, runner, state, whatsapp_source
 from .shell import utc_now_iso
 
 # Fields that mark a row as parked (runner._park_record). The attempt counters
@@ -97,15 +114,16 @@ def superseded_by(entries, item_id, entry):
     """The id of a later capture of the same source in the same routine (a
     newer version of the item), or None.
 
-    Usually only a settled one counts. For gmail any later row does, parked or
-    failing too: the replay of failed Gmail rows looks at the newest row of a
-    source only, so an older reset row would never be retried (retry the
-    newest one instead)."""
+    Usually only a settled one counts. For gmail, slack_mcp and gmail_mcp
+    any later row does, parked or failing too: their replay of ledger rows
+    looks at the newest row of a source only, so an older reset row would
+    never be retried (retry the newest one instead)."""
     mine = _source_ids(entry)
     at = str(entry.get("processed_at") or "")
     if not mine:
         return None
-    gmail = entry.get("source_kind") == "gmail"
+    gmail = (entry.get("source_kind") == "gmail"
+             or entry.get("source_kind") in runner.REPLAY_SOURCES)
     newest = None
     for other_id, other in entries.items():
         if other_id == item_id or not isinstance(other, dict):
@@ -150,13 +168,18 @@ class Checker:
         """Why this parked row cannot be retried, or None when it can."""
         newer = superseded_by(entries, item_id, entry)
         if newer:
+            other = entries.get(newer)
+            if replay.failing(other) or is_parked(other):
+                return (f"it is superseded by {newer}, a later version of "
+                        "the same source that is not captured either: retry "
+                        "that one")
             return (f"it is superseded by {newer}, a later settled capture "
                     "of the same source")
         check = _SOURCE_CHECKS.get(entry.get("source_kind"))
         if check is None:
             kind = entry.get("source_kind") or "this source"
-            return (f"{kind} does not replay past its cursor; re-capture it "
-                    "by hand or wait for new activity")
+            return (f"{kind} does not replay past its cursor; it is captured "
+                    "again only when its source lists new activity for it")
         return check(self, item_id, entry)
 
     # -- per source ----------------------------------------------------------
@@ -195,6 +218,26 @@ class Checker:
                     "not listed again")
         return None
 
+    def _replay(self, item_id, entry):
+        """slack_mcp and gmail_mcp: the listing offers the row from the
+        ledger, when one of the routine's sources still would."""
+        kind = entry.get("source_kind")
+        routine = self.routines.get(entry.get("rule_id"))
+        if routine is None:
+            return ("the routine's config is not known here (no routine "
+                    "config found), so it cannot be checked that a source "
+                    "still lists its thread")
+        reasons = [
+            runner.REPLAY_SOURCES[kind].replay_refusal(source, item_id, entry)
+            for source in config.sources(routine) if source.get("kind") == kind
+        ]
+        if not reasons:
+            return f"its routine has no {kind} source any more"
+        if None in reasons:
+            return None
+        return next((reason for reason in reasons
+                     if reason != replay.NOT_LISTED_HERE), reasons[0])
+
 
 # Where a retry is known to happen. Gmail's replay and Mila's and WhatsApp's
 # own listings need nothing beyond the row; see the module docstring.
@@ -203,6 +246,8 @@ _SOURCE_CHECKS = {
     "mila": lambda checker, item_id, entry: None,
     "whatsapp": Checker._whatsapp,
     "mi": Checker._mi,
+    "slack_mcp": Checker._replay,
+    "gmail_mcp": Checker._replay,
 }
 
 
@@ -284,9 +329,36 @@ def pending_rows(entries, routine=None):
     return rows
 
 
-def render(rows, pending=(), checked=False):
-    """The listing: parked rows grouped by routine, then the retry-pending."""
-    if not rows and not pending:
+def replaying_rows(entries, routine=None):
+    """Rows of a cursor source that a retry reset, that failed again since,
+    and that their listing still offers from the ledger (replay.MARK)."""
+    rows = [
+        {"id": item_id, "routine": entry.get("rule_id") or "(none)",
+         "source": entry.get("source_kind") or "?",
+         "requested_at": entry.get(replay.MARK),
+         "tried_at": entry.get("processed_at") or "?"}
+        for item_id, entry in entries.items()
+        if replay.failing(entry) and entry.get(replay.MARK)
+        and not is_retry_pending(entry)
+        and (routine is None or entry.get("rule_id") == routine)
+    ]
+    rows.sort(key=lambda r: (r["routine"], str(r["requested_at"]), r["id"]))
+    return rows
+
+
+def paced(entries, ids):
+    """How many of the retried ids are offered from the ledger, which a run
+    does for at most replay.MAX_PER_RUN per source."""
+    return sum(
+        1 for item_id in ids
+        if (entries.get(item_id) or {}).get("source_kind")
+        in runner.REPLAY_SOURCES)
+
+
+def render(rows, pending=(), checked=False, replaying=()):
+    """The listing: parked rows grouped by routine, then the retry-pending,
+    then the retried rows of a cursor source that failed again."""
+    if not rows and not pending and not replaying:
         return "no parked captures"
     lines = []
     routine = None
@@ -318,6 +390,15 @@ def render(rows, pending=(), checked=False):
             lines.append(f"    routine={row['routine']} "
                          f"source={row['source']} "
                          f"reset={row['requested_at']}")
+    if replaying:
+        lines.append(f"retried and failed again: {len(replaying)} (offered "
+                     "from the ledger on every run until captured or parked)")
+        for row in replaying:
+            lines.append(f"  {row['id']}")
+            lines.append(f"    routine={row['routine']} "
+                         f"source={row['source']} "
+                         f"reset={row['requested_at']} "
+                         f"last_try={row['tried_at']}")
     return "\n".join(lines)
 
 
@@ -334,6 +415,10 @@ def reset_entry(entry, now=None):
         error or f"parked ({entry.get('memory_parked_reason') or 'unknown'}); "
                  "retry requested")[:300]
     record[PENDING_FIELD] = now or utc_now_iso()
+    if entry.get("source_kind") in runner.REPLAY_SOURCES:
+        # Unlike PENDING_FIELD this outlives the first try: the listing
+        # offers the row for as long as it carries it (replay.py).
+        record[replay.MARK] = record[PENDING_FIELD]
     return record
 
 

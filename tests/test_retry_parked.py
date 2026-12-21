@@ -21,7 +21,7 @@ GMAIL_SOURCE = "gmail:0a1b2c3d4e5f6071"
 OUTAGE = "mila:rec-0001@hash-one"
 WHATSAPP_KEY = "whatsapp:chat-one:2026-01-05"
 WHATSAPP = f"{WHATSAPP_KEY}@digest-one"
-CURSOR = "slack_mcp:channel-one:1700000000.000200"
+CURSOR = "gchat:space-one:1700000000.000200"
 OTHER = "slack_mcp:channel-one:1700000000.000100"
 FAILING = "gmail:1111111111111111@2222222222222222"
 HELD = "gmail:3333333333333333@4444444444444444"
@@ -54,9 +54,9 @@ def ledger():
         WHATSAPP: parked("routine-a", "whatsapp", "follows_newer", 1,
                          "2026-01-04T08:00:00Z", "target dated after entry",
                          source_id=WHATSAPP_KEY),
-        CURSOR: parked("routine-a", "slack_mcp", "attempts", 5,
+        CURSOR: parked("routine-a", "gchat", "attempts", 5,
                        "2026-01-04T09:00:00Z", "store locked",
-                       source_id="slack_mcp:channel-one"),
+                       source_id="gchat:space-one"),
         OTHER: {"rule_id": "routine-a", "source_kind": "slack_mcp",
                 "processed_at": "2026-01-01T00:00:00Z",
                 "memory": "stored", "memory_entry_id": "entry-one",
@@ -150,8 +150,8 @@ class ListTest(Case):
         self.assertEqual(retry_line(WHATSAPP), "    retry: yes")
         self.assertEqual(
             retry_line(CURSOR),
-            "    retry: no, slack_mcp does not replay past its cursor; "
-            "re-capture it by hand or wait for new activity")
+            "    retry: no, gchat does not replay past its cursor; it is "
+            "captured again only when its source lists new activity for it")
 
     def test_reset_rows_not_tried_again_are_listed_as_retry_pending(self):
         _, out, _ = self.run_cli()
@@ -260,13 +260,12 @@ class SourceAllowlistTest(Case):
     def test_a_cursor_source_is_refused_up_front(self):
         code, _, err = self.run_cli(CURSOR)
         self.assertEqual(code, 1)
-        self.assertIn("slack_mcp does not replay past its cursor; "
-                      "re-capture it by hand or wait for new activity", err)
+        self.assertIn("gchat does not replay past its cursor; it is captured "
+                      "again only when its source lists new activity", err)
         self.assertEqual(self.ledger(), self.before)
 
     def test_every_source_outside_the_allowlist_is_refused(self):
-        for kind in ("gmail_mcp", "slack", "slack_mcp", "gchat", "zoom",
-                     "drive_docs", "whisper"):
+        for kind in ("slack", "gchat", "zoom", "drive_docs", "whisper"):
             row = parked("routine-a", kind, "attempts", 5,
                          "2026-01-04T09:00:00Z", "boom",
                          source_id=f"{kind}:thing")
@@ -311,7 +310,7 @@ class SourceAllowlistTest(Case):
         code, out, _ = self.run_cli("--all", "--yes")
         self.assertEqual(code, 0)
         self.assertIn("retrying 2 parked capture(s)", out)
-        self.assertIn(f"skipped {CURSOR}: slack_mcp does not replay", out)
+        self.assertIn(f"skipped {CURSOR}: gchat does not replay", out)
         self.assertIn(f"skipped {WHATSAPP}: the chat-day has changed", out)
         self.assert_unchanged_except(GMAIL, OUTAGE)
 

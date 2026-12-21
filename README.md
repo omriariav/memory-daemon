@@ -3242,10 +3242,10 @@ model. Three config-driven guards, all safe by default:
     - **Bringing a parked one back.** Raise `analyze.max_budget_usd` for the
       routine and run `retry-parked`; to drop the item, exclude it in the
       source's query. `retry-parked` can re-drive `gmail`, `mila`,
-      `whatsapp` and `mi` items only. Every other source (`gchat`, `slack`,
-      `slack_mcp`, `gmail_mcp`, ...) has moved its cursor past the item, and
+      `whatsapp`, `mi`, `slack_mcp` and `gmail_mcp` items only. Every other
+      source (`gchat`, `slack`, `zoom`, ...) has moved past the item, and
       the log line says so in place of the `retry-parked` advice: such an
-      item has to be re-captured by hand.
+      item is captured again only when its source lists new activity for it.
     - The same stop in the memory sink's own model call (the forced
       summary of a saved or operator-confirmed item; a stopped extraction is
       stored as a plain note) follows the same rules: it parks at two
@@ -3330,30 +3330,75 @@ model. Three config-driven guards, all safe by default:
   - A retry only helps where the source offers the item again, so a row is
     retried only for `gmail` (the run replays failed rows), `whatsapp` (while
     the parked chat-day version is still the archive's current one), `mila`,
-    and `mi` (while its session is not terminal or past `retry_hours`). Any
-    other source moves a cursor past the item (`gmail_mcp`, `slack`,
-    `slack_mcp`, `gchat`, ...): its rows are refused with "does not replay
-    past its cursor; re-capture it by hand or wait for new activity". A row a
-    later settled capture of the same source has superseded is refused too,
-    as are an unknown id, a row that is not parked (saying what it is) and a
-    row of another routine; `--all` skips refused rows and says why. For
-    `gmail` any newer row of the same thread counts as superseding (retry the
-    newest). A reset row its source never lists again (a Mila recording later
+    `mi` (while its session is not terminal or past `retry_hours`), and
+    `slack_mcp` and `gmail_mcp` (see the next item). Any other source has
+    moved past the item (`slack`, `gchat`, `zoom`, `drive_docs`, `whisper`):
+    its rows are refused with "does not replay past its cursor; it is
+    captured again only when its source lists new activity for it". A Chat
+    or CLI Slack candidate is a digest of the messages its window showed, so
+    it cannot be offered again as the same item. A row a later settled
+    capture of the same source has superseded is refused too, as are an
+    unknown id, a row that is not parked (saying what it is) and a row of
+    another routine; `--all` skips refused rows and says why. For `gmail`,
+    `slack_mcp` and `gmail_mcp` any newer row of the same thread counts as
+    superseding (retry the newest). A reset row its source never lists again
+    (a Mila recording later
     excluded, a WhatsApp chat dropped by the filter, an MI reset just before
     `retry_hours`) stays visible as `retry pending` and clears only through a
     capture. Do not delete rows by hand.
+  - **`slack_mcp` and `gmail_mcp`: offered from the ledger, the cursor is not
+    moved.** These sources list from a cursor that is past a parked thread.
+    Moving the cursor back is not exact: a thread's version is the newest
+    message its listing window shows, and a wider window that the page cap
+    cuts (or that Gmail's window is narrowed for) can show a neighbour thread
+    under a version the ledger does not hold, which captures the neighbour a
+    second time. So:
+    - A failing, held or parked row of these sources keeps a `replay` field:
+      how its thread was listed (the cursor ids of its queries, message ids
+      and timestamps, at most 300 of each; no text, address or subject).
+    - `retry-parked` resets the row as for any source and marks it
+      (`replay_requested_at`). That is the only write: one atomic write of
+      the ledger under the run lock. No cursor and no other state file
+      changes, so there is no second write that a crash could separate from
+      the first: the row is either still parked or reset and marked.
+    - The next run's listing offers the marked row itself, under the same
+      candidate id, reading the same messages (Slack reads the thread, or the
+      DM session over the same span). Its search window is the usual one, so
+      no other thread is listed again and no search is added. At most 5
+      marked rows per source are offered in a run, oldest first, inside
+      `max_threads_per_run`; the log says how many wait.
+    - `memory_retry_requested_at` says only that no run has tried the reset
+      row yet, and is gone after the first try. The mark stays while the row
+      keeps failing, so the row is offered on every run (it holds no cursor)
+      until it is captured or parked again; parking removes the mark, and
+      `retry-parked` can be run again. The listing shows such rows as
+      `retried and failed again`.
+    - A thread that got a new message meanwhile is one candidate, the one
+      the window lists, under its new version: Slack reads the whole thread
+      anyway, and Gmail reads the parked messages together with the new
+      ones. Its capture clears the reset row. If that capture was already
+      made before the retry, the parked row is superseded and refused.
+    - Refused, with the reason: a row parked before the daemon kept the
+      `replay` field (or whose listing had more than 300 messages), a Slack
+      capture saved by reaction (the reaction look-back lists those, not a
+      cursor), a row whose query or channel its source no longer lists, an
+      excluded conversation, a DM session once `dm_sessions` is off, and a
+      row whose routine config cannot be read. A marked row that stops
+      qualifying later is not offered and stays a failing row: for an
+      excluded conversation or an unusable record the run logs `the retry
+      of <id> is not offered` with the reason; for a removed query or
+      channel it logs nothing (another source of the routine may be the one
+      that lists it), so put the query back or leave the row.
   - **Recovering a row `retry-parked` refuses.** An `open_todo_anchor` row of a
     source with no outcome path (Drive, Google Chat, Zoom, a Slack id that is
     not a plain id, ...) is parked at once: an open todo already holds that
-    source id. `gmail_mcp` is refused as well, because nothing offers a reset
-    row again: the ledger source kind is `gmail_mcp`, the replay of failed rows
-    covers only `gmail` sources, and its listing starts at a cursor that has
-    moved past the thread once the row is settled (a parked row counts as
-    done). To recover such a row, settle the open todo first (mark it done, or
-    log the outcome by hand as a new entry with `--follows <todo id>`), then
-    either wait for new activity on the item (a new version is a new candidate)
-    or re-log the capture by hand. Settling the todo does not make the source
-    offer the parked item again.
+    source id. To recover such a row, settle the open todo first (mark it
+    done, or log the outcome by hand as a new entry with `--follows <todo
+    id>`), then either wait for new activity on the item (a new version is a
+    new candidate) or re-log the capture by hand. Settling the todo does not
+    make the source offer the parked item again, except for the sources
+    `retry-parked` can re-drive (a `gmail_mcp` or `slack_mcp` row with its
+    `replay` field among them): run `retry-parked` for those.
 - **Extraction retry and fallback.** A schema or JSON failure is retried once
   with `Your previous JSON failed: <error>. Return corrected JSON only.`
   appended. If both answers are invalid and the item is a borderline chat item
