@@ -338,6 +338,13 @@ def cmd_retry_parked(args):
             replaying=retry_parked.replaying_rows(entries, args.routine)))
         return 0
 
+    def show_pace(ids, stream):
+        entries = state.Store(BASE_DIR, dry_run=True).entries
+        if retry_parked.paced(entries, ids) > replay.MAX_PER_RUN:
+            print(f"slack_mcp and gmail_mcp captures are offered from the "
+                  f"ledger {replay.MAX_PER_RUN} a run per source, oldest "
+                  "first: the rest wait for the runs after", file=stream)
+
     def show_skipped(skipped, stream):
         for item_id, reason in skipped:
             print(f"  skipped {item_id}: {reason}", file=stream)
@@ -354,6 +361,7 @@ def cmd_retry_parked(args):
             print(f"would retry {len(ids)} parked capture(s), counting from 0:")
             for item_id in ids:
                 print(f"  {item_id}")
+            show_pace(ids, sys.stdout)
             show_skipped(skipped, sys.stdout)
             return 0
         if args.all and not args.yes:
@@ -361,6 +369,7 @@ def cmd_retry_parked(args):
                   file=sys.stderr)
             for item_id in ids:
                 print(f"  {item_id}", file=sys.stderr)
+            show_pace(ids, sys.stderr)
             show_skipped(skipped, sys.stderr)
             print("nothing changed; add --yes to retry them all (or --dry-run "
                   "to preview)", file=sys.stderr)
@@ -379,11 +388,7 @@ def cmd_retry_parked(args):
               "counting from 0:")
         for item_id in ids:
             print(f"  {item_id}")
-        entries = state.Store(BASE_DIR, dry_run=True).entries
-        if retry_parked.paced(entries, ids) > replay.MAX_PER_RUN:
-            print(f"slack_mcp and gmail_mcp captures are offered from the "
-                  f"ledger {replay.MAX_PER_RUN} a run per source, oldest "
-                  "first: the rest wait for the runs after")
+        show_pace(ids, sys.stdout)
     else:
         print("no parked capture can be retried; nothing changed")
     show_skipped(skipped, sys.stdout)

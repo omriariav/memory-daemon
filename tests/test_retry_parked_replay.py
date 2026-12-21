@@ -474,22 +474,61 @@ class SlackReplayTest(SlackCase):
         self.run_once(spec)
         self.assertEqual(self.captured_in_last_run(), [])
 
-    def test_a_marked_row_of_a_removed_channel_is_not_offered(self):
+    def check_parked_as_unlisted(self, logged):
+        row = self.ledger()[ITEM_ID]
+        self.assertEqual(row["memory"], runner.MEMORY_PARKED)
+        self.assertEqual(row["memory_parked_reason"], runner.UNLISTED_REASON)
+        self.assertEqual(row["memory_parked_error"], "store refused this one")
+        for key in ("memory_error", "memory_retry_requested_at", replay.MARK):
+            self.assertNotIn(key, row)
+        self.assertIn(replay.FIELD, row)
+        self.assertEqual(
+            sum(runner.UNLISTED_REASON in line for line in logged), 1, logged)
+
+    def test_a_marked_row_of_a_removed_channel_is_parked_again(self):
+        for gone in ({"channels": [s.CHAN2]},
+                     {"exclude_channels": [s.CHAN]}):
+            with self.subTest(gone=gone):
+                self.setUp()
+                spec, other = self.spec(), self.spec(**gone)
+                self.park(spec, ITEM_ID)
+                self.retry(spec, ITEM_ID)
+                del self.failing[ITEM_ID]
+                logged = []
+                with mock.patch.object(runner, "log", logged.append):
+                    self.run_once(other)
+                    self.run_once(other)  # said once, not on every run
+                self.assertEqual(self.captured_in_last_run(), [])
+                self.check_parked_as_unlisted(logged)
+                with self.assertRaises(retry_parked.RetryRefused):
+                    self.retry(other, ITEM_ID)
+                # The channel is back: it can be asked for again.
+                self.retry(spec, ITEM_ID)
+                self.run_once(spec)
+                self.assertEqual(self.captured_in_last_run(), [ITEM_ID])
+
+    def test_a_dry_run_parks_no_unlisted_row(self):
+        spec = self.spec()
+        self.park(spec, ITEM_ID)
+        self.retry(spec, ITEM_ID)
+        before = self.ledger()
+        runner._settle_unlisted_retries(
+            [self.spec(channels=[s.CHAN2])], state.Store(self.base), True)
+        self.assertEqual(self.ledger(), before)
+
+    def test_a_replay_takes_one_of_the_runs_thread_slots(self):
         spec = self.spec()
         self.park(spec, ITEM_ID)
         self.retry(spec, ITEM_ID)
         del self.failing[ITEM_ID]
-        self.run_once(self.spec(channels=[s.CHAN2]))
-        self.assertEqual(self.captured_in_last_run(), [])
-        logged = []
-        with mock.patch.object(slack_mcp, "log", logged.append):
-            self.run_once(self.spec(exclude_channels=[s.CHAN]))
-        self.assertEqual(self.captured_in_last_run(), [])
-        self.assertTrue(any(
-            f"the retry of {ITEM_ID} is not offered" in line
-            for line in logged), logged)
-        self.run_once(spec)
+        new = f"{int(self.clock[0]) - 600}.000000"
+        self.hits.append({"ts": new})
+        one = self.spec(max_threads_per_run=1)
+        self.run_once(one)
         self.assertEqual(self.captured_in_last_run(), [ITEM_ID])
+        self.run_once(one)  # the cursor waited for the new thread
+        self.assertEqual(self.captured_in_last_run(),
+                         [f"slack:{s.CHAN}:{new}@{new}"])
 
     def test_a_capture_parked_at_the_analyze_step_comes_back_too(self):
         spec = self.spec()
@@ -547,10 +586,25 @@ class SlackReplayTest(SlackCase):
     def test_the_command_says_when_the_replay_cap_spreads_the_retries(self):
         spec = self.spec()
         self.park(spec, ITEM_ID)
+        said = "offered from the ledger 0 a run per source"
         with mock.patch.object(replay, "MAX_PER_RUN", 0):
+            _, out, _ = self.run_cli(spec, "--all", "--dry-run")
+            self.assertIn(said, out)
+            code, _, err = self.run_cli(spec, "--all")
+            self.assertEqual(code, 1)
+            self.assertIn(said, err)
             code, out, _ = self.run_cli(spec, "--all", "--yes")
         self.assertEqual(code, 0)
-        self.assertIn("offered from the ledger 0 a run per source", out)
+        self.assertIn(said, out)
+
+    def test_the_cap_is_counted_per_source(self):
+        rows = {f"{kind}{n}": {"rule_id": rid, "source_kind": kind}
+                for rid, kind, count in (("a", "slack_mcp", 4),
+                                         ("a", "gmail_mcp", 3),
+                                         ("a", "gmail", 9))
+                for n in range(count)}
+        self.assertEqual(retry_parked.paced(rows, list(rows)), 4)
+        self.assertEqual(retry_parked.paced(rows, []), 0)
 
     def test_an_older_parked_version_names_the_newer_one_to_retry(self):
         spec = self.spec()
@@ -866,6 +920,18 @@ class GmailReplayTest(GmailCase):
         self.run_once(spec)
         self.assertEqual(self.captured_in_last_run(), [])
 
+    def test_a_replay_takes_one_of_the_runs_thread_slots(self):
+        spec = self.spec()
+        self.park(spec, self.MAIL_ID)
+        self.retry(spec, self.MAIL_ID)
+        del self.failing[self.MAIL_ID]
+        self.mail.append((4, 4, int(self.clock[0]) - 600))
+        one = self.spec(max_threads_per_run=1)
+        self.run_once(one)
+        self.assertEqual(self.captured_in_last_run(), [self.MAIL_ID])
+        self.run_once(one)  # the cursor waited for the new thread
+        self.assertEqual(self.captured_in_last_run(), [mail_id(4, 4)])
+
     def test_a_replayed_capture_is_watched_for_follow_ups(self):
         spec = self.spec(followups=True)
         self.park(spec, self.MAIL_ID)
@@ -880,6 +946,21 @@ class GmailReplayTest(GmailCase):
 
 class LedgerRowTest(unittest.TestCase):
     """What a row keeps, and which rows the listing looks at."""
+
+    def test_only_a_candidate_that_carries_the_mark_marks_its_row(self):
+        for mark in (None, "2026-01-05T10:00:00Z"):
+            raw = {"keys": ["q"]}
+            if mark:
+                raw[replay.MARK] = mark
+            for status, kept in (({"memory_error": "x"}, mark),
+                                 ({"memory_held": True}, mark),
+                                 ({"memory": runner.MEMORY_PARKED}, None)):
+                with mock.patch.object(slack_mcp, "replay_snapshot",
+                                       return_value={"v": replay.VERSION}):
+                    row = runner._keep_replay(
+                        dict(status), {"kind": "slack_mcp"}, {"raw": raw})
+                self.assertIn(replay.FIELD, row)
+                self.assertEqual(row.get(replay.MARK), kept)
 
     def test_the_record_holds_ids_and_times_only_and_is_bounded(self):
         batch = {"cfg": {}, "spans": {}}

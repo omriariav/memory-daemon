@@ -777,6 +777,30 @@ def _own_cli():
         return None
 
 
+# How long after its last refusal a call that is no longer refused counts as
+# recovered on weaker proof than `_clears` asks for (see `_outlived`). Longer
+# than the interval of a daily routine, so one that is still refused every
+# day is refused again first.
+OUTLIVED_AFTER = 2 * 86400
+
+
+def _outlived(passed, refused, own_cli):
+    """Whether a passing call OUTLIVED_AFTER or more after the last refusal
+    ends it although `_clears` has no proof: the same routine passes, on the
+    CLI that was refused or the daemon's own, in the same MCP mode, but with
+    fewer servers connected or another tool list. For a refusal that names no
+    routine: any call with the same MCP servers passes. Without this the
+    alert would stand until the row leaves the log, 7 days on, when a server
+    is gone for good or the routine was changed."""
+    if passed.cli is None or passed.cli not in (refused.cli, own_cli):
+        return False
+    if refused.routine is None:
+        return passed.mcp == refused.mcp
+    return passed.routine == refused.routine and (
+        refused.cli is None
+        or passed.mcp.partition(":")[0] == refused.mcp.partition(":")[0])
+
+
 def _clears(passed, refused, own_cli):
     """Whether a call that passed the init check shows that a refused one
     would pass now. Both are `_Call`s.
@@ -785,6 +809,9 @@ def _clears(passed, refused, own_cli):
       (`mcp` equal: `default`, `none`, or `config:<hash>` of the same server
       names). It would have been refused under the same conditions. A bare
       `config` names no servers, so it is never the same kind as another.
+      With the user's own connectors (`default`) a call without tools is no
+      proof for one with tools: it may end before the connectors attach, and
+      so show fewer built-ins.
     - The same call made again: the same routine and tool list, with the same
       MCP mode (`default`, `config` or `none`; an edited config is still that
       routine's call), on the CLI that was refused or on the CLI this daemon
@@ -811,7 +838,9 @@ def _clears(passed, refused, own_cli):
             and passed.attached >= refused.attached):
         return False
     if ((passed.cli, passed.mcp) == (refused.cli, refused.mcp)
-            and passed.mcp != claude_bridge.MCP_CONFIG):
+            and passed.mcp != claude_bridge.MCP_CONFIG
+            and (passed.mcp != claude_bridge.MCP_DEFAULT
+                 or passed.tools or not refused.tools)):
         return True
     if passed.routine is None or (passed.routine, passed.tools) != (
             refused.routine, refused.tools):
@@ -822,7 +851,7 @@ def _clears(passed, refused, own_cli):
             and passed.cli in (refused.cli, own_cli))
 
 
-def _builtin_refusals(entries, own_cli=None):
+def _builtin_refusals(entries, own_cli=None, recovered=None):
     """(open refusals, when the last was cleared) from the usage log.
 
     A refusal is a usage row whose outcome carries
@@ -841,9 +870,13 @@ def _builtin_refusals(entries, own_cli=None):
 
     Rows are read in time order, and within one second in file order (the log
     is appended as calls end). Open refusals are returned as
-    `{call: [first refusal, tool names]}`; the second value is the time of
-    the row that cleared the last one, or None while any is open (or none
-    was ever cleared).
+    `{call: [first refusal, tool names, last refusal]}`; the second value is
+    the time of the row that cleared the last one, or None while any is open
+    (or none was ever cleared).
+
+    `recovered` is that second value as an earlier check saved it: refusals
+    before it are over and are not looked at again. The rows alone would not
+    say so once the daemon's CLI changes back (`own_cli` is today's).
     """
     marker = claude_bridge.UNEXPECTED_BUILTIN_ERROR
     refused, cleared = {}, None
@@ -851,14 +884,20 @@ def _builtin_refusals(entries, own_cli=None):
         outcome = str(entry.get("outcome", ""))
         call = _call_of(entry)
         if marker in outcome:
-            _first, names = refused.setdefault(call, [epoch, set()])
-            names.update(
+            if recovered is not None and epoch < recovered:
+                continue
+            row = refused.setdefault(call, [epoch, set(), epoch])
+            row[2] = epoch
+            row[1].update(
                 name.strip()
                 for name in outcome.split(marker, 1)[1].split(",")
                 if _BUILTIN_NAME.match(name.strip()))
         elif (entry.get("init") == claude_bridge.INIT_OK
               if call.cli is not None else outcome in ("ok", "partial")):
-            gone = [key for key in refused if _clears(call, key, own_cli)]
+            gone = [key for key, (_first, _names, last) in refused.items()
+                    if _clears(call, key, own_cli)
+                    or (epoch - last >= OUTLIVED_AFTER
+                        and _outlived(call, key, own_cli))]
             for key in gone:
                 del refused[key]
             if gone and not refused:
@@ -878,8 +917,8 @@ def builtin_conditions(entries, refused=None):
         refused = _builtin_refusals(entries, _own_cli())[0]
     if not refused:
         return {}
-    first = min(first for first, _names in refused.values())
-    names = set().union(*(names for _first, names in refused.values()))
+    first = min(row[0] for row in refused.values())
+    names = set().union(*(row[1] for row in refused.values()))
     shown = sorted(names)[:MAX_BUILTIN_NAMES]
     more = len(names) - len(shown)
     label = ", ".join(shown) + (f" and {more} more" if more else "")
@@ -922,12 +961,14 @@ def _error_marks(base_dir, active, keys):
 
 
 def _load_builtin(path):
-    """state/alerts-builtin.json as {"active": dict or None, "covered": {}}.
+    """state/alerts-builtin.json as {"active": dict or None, "covered": {},
+    "recovered": epoch or None}.
 
     `active` is the alert as last evaluated: `{"key", "message", "details"}`,
     the current text for a reader of `alerts.json` (which holds only the
     time). `covered` maps a routine to the stamp of its newest error line
-    that the sent alert covered. Anything malformed is dropped.
+    that the sent alert covered. `recovered` is when the last refusal was
+    cleared (see `_builtin_refusals`). Anything malformed is dropped.
     """
     try:
         data = json.loads(path.read_text())
@@ -939,15 +980,17 @@ def _load_builtin(path):
             and isinstance(live.get("message"), str)
             and isinstance(live.get("details"), dict)):
         live = None
-    covered = data.get("covered")
-    return {"active": live, "covered": {
+    covered, recovered = data.get("covered"), data.get("recovered")
+    if type(recovered) not in (int, float) or not recovered > 0:
+        recovered = None
+    return {"active": live, "recovered": recovered, "covered": {
         rid: at for rid, at in (
             covered.items() if isinstance(covered, dict) else ())
         if isinstance(rid, str) and isinstance(at, str) and at}}
 
 
 def _save_builtin(path, side):
-    if side["active"] is None and not side["covered"]:
+    if not any(side.values()):
         try:
             path.unlink()
         except FileNotFoundError:
@@ -1045,15 +1088,23 @@ def _check_locked(base_dir, routines, now, path, invalid=None):
     active, quiet = budget_conditions(routines, entries, budget, now)
     active.update(health_conditions(base_dir, routines, entries, now))
     usage_unknown = isinstance(entries, Exception)
-    refused, cleared_at = (({}, None) if usage_unknown
-                           else _builtin_refusals(entries, _own_cli()))
+    side_path = path.with_name(BUILTIN_FILE)
+    side = _load_builtin(side_path)
+    recovered = side["recovered"]
+    if recovered is not None and not (
+            0 <= now - recovered <= claude_bridge.USAGE_WINDOW_DAYS * 86400):
+        # Every row it speaks of has left the log, or the clock was set back:
+        # hide nothing.
+        recovered = None
+    refused, cleared_at = (({}, None) if usage_unknown else
+                           _builtin_refusals(entries, _own_cli(), recovered))
+    if cleared_at is not None:
+        recovered = max(cleared_at, recovered or 0)
     builtin = builtin_conditions(entries, refused)
     stored = _load(path)
     # While the usage log cannot be read the alert is not evaluated: its
     # saved keys stay as they are (USAGE_KEYS), the old spelling included.
     seen = stored if usage_unknown else _one_builtin_key(stored, builtin)
-    side_path = path.with_name(BUILTIN_FILE)
-    side = _load_builtin(side_path)
     # One alert for the outage, not one per routine. While the built-in alert
     # holds (active, or it was when the usage log could last be read), an
     # `attention:` it explains is quiet: neither sent nor recorded. Once the
@@ -1161,7 +1212,7 @@ def _check_locked(base_dir, routines, now, path, invalid=None):
             covered[rid] = marks[rid]
         elif (holding or key in still_covered) and rid in covered_until:
             covered[rid] = covered_until[rid]
-    now_side = {"active": live, "covered": covered}
+    now_side = {"active": live, "covered": covered, "recovered": recovered}
     if now_side != side:
         _save_builtin(side_path, now_side)
     return sent
