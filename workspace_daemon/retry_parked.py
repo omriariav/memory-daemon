@@ -347,12 +347,16 @@ def replaying_rows(entries, routine=None):
 
 
 def paced(entries, ids):
-    """How many of the retried ids are offered from the ledger, which a run
-    does for at most replay.MAX_PER_RUN per source."""
-    return sum(
-        1 for item_id in ids
-        if (entries.get(item_id) or {}).get("source_kind")
-        in runner.REPLAY_SOURCES)
+    """The most of these ids that one source of one routine offers from the
+    ledger, which a run does for at most replay.MAX_PER_RUN per source."""
+    counts = {}
+    for item_id in ids:
+        entry = entries.get(item_id) or {}
+        kind = entry.get("source_kind")
+        if kind in runner.REPLAY_SOURCES:
+            key = (entry.get("rule_id"), kind)
+            counts[key] = counts.get(key, 0) + 1
+    return max(counts.values(), default=0)
 
 
 def render(rows, pending=(), checked=False, replaying=()):

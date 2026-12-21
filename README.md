@@ -3055,15 +3055,21 @@ alert_remedies:
   is either the same kind of call (the same CLI path and the same MCP servers:
   the log's `cli` and `mcp` fields; two config files are the same only when
   they name the same servers) or the same call made again (the same routine
-  and tool list, both with a config or both without). The same call counts on
+  and tool list, in the same mode: the user's connectors, a config, or no
+  server). With the user's connectors, a call without tools does not clear the
+  refusal of one with tools. The same call counts on
   the CLI that was refused or on the one the daemon starts now, so the alert
   clears after you pin another CLI with `WORKSPACE_DAEMON_CLAUDE_BIN`, as each
   refused routine runs again, and a run by hand on some other CLI clears
   nothing. When a refused config run says which of its servers were connected
   (`attached`), a pass with the same servers counts only if at least those
   were connected. The alert is active while any refusal is open,
-  whichever row of the log is the newest. A refusal that nothing clears leaves
-  with its row, after the log's 7 days.
+  whichever row of the log is the newest. Two days after the last refusal
+  weaker proof is enough: the same routine passing in the same mode, with
+  fewer servers connected or another tool list. A refusal that nothing clears
+  leaves with its row, after the log's 7 days. Once cleared, a refusal stays
+  cleared, also when you change the pinned CLI back
+  (`recovered` in `state/alerts-builtin.json`); a new one alerts again.
 - **What counts as passing.** The log's `init: "ok"`, whatever the call's
   outcome: a run that ended in a tool error, in `missing_results` or on its
   turn limit still got past the check. A call that timed out, or whose init
@@ -3421,7 +3427,9 @@ model. Three config-driven guards, all safe by default:
     - `memory_retry_requested_at` says only that no run has tried the reset
       row yet, and is gone after the first try. The mark stays while the row
       keeps failing, so the row is offered on every run (it holds no cursor)
-      until it is captured or parked again; parking removes the mark, and
+      until it is captured or parked again. When its channel or query is
+      removed from the config meanwhile, the next run parks it again (`no
+      source lists it any more`). Parking removes the mark, and
       `retry-parked` can be run again. The listing shows such rows as
       `retried and failed again`.
     - A thread that got a new message meanwhile is one candidate, the one
@@ -3430,7 +3438,8 @@ model. Three config-driven guards, all safe by default:
       ones. Its capture clears the reset row. If that capture was already
       made before the retry, the parked row is superseded and refused.
     - Refused, with the reason: a row parked before the daemon kept the
-      `replay` field (or whose listing had more than 300 messages), a Slack
+      `replay` field (or that only the search of a followed channel found,
+      or whose listing had more than 300 messages), a Slack
       capture saved by reaction (the reaction look-back lists those, not a
       cursor), a row whose query or channel its source no longer lists, an
       excluded conversation, a DM session once `dm_sessions` is off, and a

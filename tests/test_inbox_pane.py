@@ -779,15 +779,21 @@ class PeekTest(FastTick, WorkerCleanup, unittest.IsolatedAsyncioTestCase):
     async def test_the_refresh_waits_refresh_s_between_calls(self):
         acts = pane_actions()
         acts.pane_refresh_s = 0.5
+        times, peek = [], acts.pane_peek
+
+        def timed(item, cancel=None):
+            times.append(time.monotonic())
+            return peek(item, cancel)
+
+        acts.pane_peek = timed
         app = make_app(self.rows(), acts)
         async with app.run_test(size=SIZE) as pilot:
             await settle(pilot, app)
             await pilot.press("V")
-            await wait_for(pilot, lambda: len(called(acts, "peek")) == 1)
-            started = time.monotonic()
             self.assertTrue(await wait_for(
-                pilot, lambda: len(called(acts, "peek")) == 2, tries=200))
-            self.assertGreaterEqual(time.monotonic() - started, 0.35)
+                pilot, lambda: len(called(acts, "peek")) >= 2, tries=200))
+        # from call to call, not from when this test noticed the first one
+        self.assertGreaterEqual(times[1] - times[0], 0.45)
 
     async def test_the_refresh_stops_when_the_selection_has_no_pane(self):
         acts = pane_actions()

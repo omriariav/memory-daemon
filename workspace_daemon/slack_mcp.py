@@ -1916,8 +1916,9 @@ def _replay_refusal(cfg, ids, item_id, entry):
     snapshot = entry.get(replay.FIELD) if isinstance(entry, dict) else None
     if snapshot is None:
         return ("its row has no record of how the thread was listed (it was "
-                "parked before the daemon kept one, or its listing had more "
-                f"than {replay.MAX_IDS} messages)")
+                "parked before the daemon kept one, only the search of a "
+                "followed channel found it, or its listing had more than "
+                f"{replay.MAX_IDS} messages)")
     parsed = _replay_group(item_id, snapshot)
     if parsed is None:
         return "the record of how its thread was listed is not usable"

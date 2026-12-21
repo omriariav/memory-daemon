@@ -665,6 +665,13 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
         log("memory WARN: could not settle this run's stopped model calls: "
             f"{exc}")
 
+    try:
+        _settle_unlisted_retries(
+            [r for r in active if r["id"] in valid_ids
+             and not config.is_maintenance(r)], processed, dry_run)
+    except Exception as exc:  # never fail the run over the bookkeeping
+        log(f"memory WARN: could not settle this run's retried rows: {exc}")
+
     # A manually self-forwarded Chat message uses Gmail's Inbox as an explicit
     # follow-up queue. Reconcile after capture so an archived item whose prior
     # sink attempt failed can first recreate its todo, then close it in this
@@ -4047,6 +4054,46 @@ def _park_record(record, reason, attempts, first, error):
         "memory_parked_error": str(error)[:300],
     })
     return record
+
+
+UNLISTED_REASON = "no source lists it any more"
+
+
+def _settle_unlisted_retries(routines, processed, dry_run):
+    """End of run: park a row `retry-parked` marked (replay.MARK) that no
+    source of its routine offers any more, because its query or channel was
+    removed since. Nothing else would ever try the row again or park it."""
+    if dry_run:
+        return
+    for routine in routines:
+        for kind, module in REPLAY_SOURCES.items():
+            sources = [source for source in config.sources(routine)
+                       if source.get("kind") == kind]
+            for item_id, entry in replay.marked(
+                    processed, routine["id"], kind):
+                reasons = [module.replay_refusal(source, item_id, entry)
+                           for source in sources]
+                if None in reasons:
+                    continue
+                why = next((r for r in reasons
+                            if r != replay.NOT_LISTED_HERE),
+                           replay.NOT_LISTED_HERE)
+                record = dict(entry)
+                stopped = record.get("analyze_error")
+                error = (record.get("memory_error") or stopped
+                         or "the capture was held")
+                for key in (*_ANALYZE_STOP_FIELDS, "analyze_error",
+                            "memory_held", "memory_retry_requested_at"):
+                    record.pop(key, None)
+                made = record.get("memory_attempts") or 0
+                _park_record(record, UNLISTED_REASON, made,
+                             record.get("memory_first_attempt_at"), error)
+                if stopped:
+                    record["memory_parked_stage"] = PARKED_AT_ANALYZE
+                record["processed_at"] = utc_now_iso()
+                processed.record(item_id, record)
+                log(f"routine={routine['id']} memory PARKED id={item_id} "
+                    f"({UNLISTED_REASON}: {why}); not retried")
 
 
 def _settle_memory_failures(processed, dry_run):

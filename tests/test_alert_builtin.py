@@ -134,7 +134,7 @@ class KindOfCallTest(BuiltinBase):
         self.passed(routine="gamma", tools=("mcp__srv_c__find",))
         self.assertEqual(self.check(), [])
         self.assertEqual(self.saved(), {})
-        self.assertEqual(self.record(), {})
+        self.assertEqual(self.record(), {"recovered": self.at})
         self.refuse()
         self.assertEqual(self.check(), [KEY])  # a new episode alerts again
 
@@ -202,6 +202,93 @@ class KindOfCallTest(BuiltinBase):
         self.passed(at=T0)
         self.refuse(at=T0)
         self.assertEqual(self.check(), [KEY])
+
+
+class RecoveredTest(BuiltinBase):
+    """A refusal that is over stays over, and one that no exact match can
+    end does not stand for the log's 7 days (issue 233)."""
+
+    DAY = 86400
+
+    def test_changing_the_pin_back_does_not_revive_a_cleared_refusal(self):
+        self.refuse()
+        self.assertEqual(self.check(), [KEY])
+        self.pin(HAND_CLI)
+        self.passed(cli=HAND_CLI)
+        self.assertEqual(self.check(), [])
+        self.assertEqual(self.saved(), {})
+        self.pin(DAEMON_CLI)
+        self.assertEqual(self.check(), [])
+        self.assertEqual(self.saved(), {})
+        self.refuse()  # but the old CLI refused again is a new outage
+        self.assertEqual(self.check(), [KEY])
+
+    def test_a_recovery_time_from_the_future_hides_nothing(self):
+        (self.base / "state" / RECORD).write_text(
+            json.dumps({"recovered": T0 + self.DAY}))
+        self.refuse()
+        self.assertEqual(self.check(), [KEY])
+
+    def test_a_server_gone_for_good_clears_after_two_days(self):
+        who = {"routine": "alpha", "mcp": CONFIG_A}
+        self.refuse(attached=["aaaa0001", "bbbb0002"], **who)
+        self.assertEqual(self.check(), [KEY])
+        self.passed(attached=["aaaa0001"], at=T0 + 60 + 2 * self.DAY - 1,
+                    **who)
+        self.check()
+        self.assertIn(KEY, self.saved())
+        self.passed(attached=["aaaa0001"], **who)
+        self.check()
+        self.assertEqual(self.saved(), {})
+
+    def test_the_two_days_count_from_the_last_refusal(self):
+        # refused every day by one call while another call of the same
+        # routine passes: sent once, never cleared
+        sent = []
+        for day in range(6):
+            self.refuse(at=T0 + day * self.DAY)
+            sent += self.check()
+            self.passed(tools=("mcp__srv_a__get",), mcp="default",
+                        cli=HAND_CLI)
+            self.pin(HAND_CLI)
+            self.check()
+            self.assertIn(KEY, self.saved())
+            self.pin(DAEMON_CLI)
+        self.assertEqual(sent, [KEY])
+
+    def test_a_changed_tool_list_clears_after_two_days(self):
+        self.refuse(routine="alpha", mcp=CONFIG_A)
+        self.check()
+        later = {"tools": ("mcp__srv_a__get",), "mcp": CONFIG_B}
+        self.passed(routine="beta", at=T0 + 3 * self.DAY, **later)
+        self.passed(routine="alpha", cli=INBOX_CLI, **later)
+        self.passed(routine="alpha", tools=(), mcp="none")
+        self.check()
+        self.assertIn(KEY, self.saved())  # another routine, CLI or mode
+        self.passed(routine="alpha", **later)
+        self.check()
+        self.assertEqual(self.saved(), {})
+
+    def test_a_refusal_without_a_routine_clears_after_another_cli_is_pinned(
+            self):
+        self.refuse(routine=None)
+        self.assertEqual(self.check(), [KEY])
+        self.pin(HAND_CLI)
+        self.passed(cli=HAND_CLI)
+        self.check()
+        self.assertIn(KEY, self.saved())
+        self.passed(cli=HAND_CLI, at=T0 + 3 * self.DAY)
+        self.check()
+        self.assertEqual(self.saved(), {})
+
+    def test_a_call_without_tools_is_no_proof_for_one_with_them(self):
+        sent = []
+        for _tick in range(4):
+            self.refuse()
+            self.passed(routine="beta", tools=())
+            sent += self.check()
+            self.assertIn(KEY, self.saved())
+        self.assertEqual(sent, [KEY])
 
 
 class ConfigServersTest(BuiltinBase):
@@ -429,12 +516,15 @@ class OneKeyTest(BuiltinBase):
         self.assertEqual(self.check(), [])
         self.assertEqual(self.saved(), {})
 
-    def test_the_record_is_private_and_removed_with_the_alert(self):
+    def test_the_record_is_private_and_removed_once_the_log_has_moved_on(self):
         self.refuse()
         self.check()
         path = self.base / "state" / RECORD
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.passed()
+        self.check()
+        self.assertEqual(self.record(), {"recovered": self.at})
+        self.at += 8 * 86400  # its rows have left the log
         self.check()
         self.assertFalse(path.exists())
 
@@ -496,7 +586,7 @@ class CoveredFailuresTest(BuiltinBase):
         self.assertIn(ROUTINE["id"], self.record()["covered"])
         self.log.tick()
         self.assertEqual(self.check(), [])
-        self.assertEqual(self.record(), {})
+        self.assertEqual(set(self.record()), {"recovered"})
 
     def test_failing_for_another_reason_after_the_recovery_alerts(self):
         self.outage()
