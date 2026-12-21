@@ -69,7 +69,9 @@ _CLAVE_ADJECTIVE = re.compile(
     r"|elementos?|momentos?|temas?|objetivos?|figuras?|conceptos?|aspectos?"
     r"|ideas?|preguntas?|años?|semanas?|hitos?|indicador(?:es)?"
     r"|t[eé]rminos?|cifras?|lecci[oó]n(?:es)?|es|son)"
-    r"(?: {1,2}\d{1,4})? {1,2}$")
+    # \Z, not $: searched with an end position, $ also matches before a "\n"
+    # there, which would make the label on the next line an adjective.
+    r"(?: {1,2}\d{1,4})? {1,2}\Z")
 
 
 # "mi palabra clave: ..." is somebody's secret word, not a keyword.
@@ -87,26 +89,60 @@ def _adjective_clave(text, start, end):
 
 
 _LINE_END = re.compile(r"[\r\n]")
+# An adjective "clave" is skipped by the letters-only label pass only. A value
+# that starts with something no keyword is made of (a digit, or a symbol
+# inside a word: "P@ssw0rd!") is still read by the mixed-value and digit
+# passes, and a symbol inside the first word (an e-mail address and "&" as in
+# "R&D" aside) makes the label take the line.
+_SYMBOL_IN_WORD = re.compile(r"(?<=\w)[@#$%^*!]+(?=\w)")
+# An e-mail address has an "@" inside a word and is no secret.
+_EMAIL_WORD = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+[^\w]*")
+_FIRST_WORD = re.compile(r"\s*(\S*)")
+
+
+def _intl_label_spans(shadow):
+    """The (start, end) in `shadow` of what follows each _INTL_LABEL_RE
+    label, up to the end of its line."""
+    spans, pos = [], 0
+    while True:
+        match = _INTL_LABEL_RE.search(shadow, pos)
+        if match is None:
+            break
+        pos = match.end()
+        if _adjective_clave(shadow, match.start("kw"), match.end("kw")):
+            # Not a label, unless its value has a symbol inside its first
+            # word; otherwise the rest of its line is still read for one of
+            # its own ("palabra clave: oferta. Contraseña: ...").
+            word = _FIRST_WORD.match(shadow, pos).group(1)
+            if (_EMAIL_WORD.fullmatch(word)
+                    or not _SYMBOL_IN_WORD.search(word)):
+                continue
+        end = _LINE_END.search(shadow, pos)
+        end = end.start() if end else len(shadow)
+        if not shadow[pos:end].strip():
+            continue  # an empty value: nothing to hide
+        spans.append((pos, end))
+        pos = end
+    return spans
 
 
 def _redact_intl_labels(value):
     """`value` with what follows each _INTL_LABEL_RE label, up to the end of
-    its line, redacted."""
-    out, pos = [], 0
-    while True:
-        match = _INTL_LABEL_RE.search(value, pos)
-        if match is None:
-            break
-        out.append(value[pos:match.end()])
-        pos = match.end()
-        if _adjective_clave(value, match.start("kw"), match.end("kw")):
-            # Not a label: the rest of its line is still read for one of
-            # its own ("palabra clave: oferta. Contraseña: ...").
-            continue
-        end = _LINE_END.search(value, pos)
-        pos = end.start() if end else len(value)
+    its line, redacted. The labels are read on the text without combining
+    marks, so "Co\u0301digo de acceso" is one too."""
+    shadow, index = _shadow(value)
+    spans = _intl_label_spans(shadow)
+    if not spans:
+        return value
+    out, last = [], 0
+    for start, end in spans:
+        if index is not None:
+            start = index[start - 1] + 1
+            end = index[end] if end < len(index) else len(value)
+        out.append(value[last:start])
         out.append("[REDACTED]")
-    out.append(value[pos:])
+        last = end
+    out.append(value[last:])
     return "".join(out)
 
 
@@ -512,8 +548,6 @@ def _mixed_end(text, match):
         return None
     if _public_code(text, start, match.end("kw")):
         return None
-    if _adjective_clave(text, start, match.end("kw")):
-        return None
     gap = match.group("gap")
     if not _BARE_GAP.fullmatch(gap):
         if not _MIXED_GAP.fullmatch(gap):
@@ -542,8 +576,6 @@ def _keyword_spans(text):
     for match in _KEYWORD_RE.finditer(text):
         keyword = match.group("kw")
         if _public_code(text, match.start("kw"), match.end("kw")):
-            continue
-        if _adjective_clave(text, match.start("kw"), match.end("kw")):
             continue
         if _BARE_KEYWORD.fullmatch(keyword) and not _BARE_GAP.fullmatch(
                 match.group("gap")):

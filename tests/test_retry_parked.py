@@ -672,5 +672,65 @@ class StoppedCallStatusTest(StatusTest):
         self.assertEqual(row["issues"], "1 memory parked")
 
 
+class SinkStopStatusTest(StoppedCallStatusTest):
+    """The same for a stop in the memory step's own model call."""
+
+    SINK = {"rule_id": "routine-a", "source_kind": "gmail",
+            "memory_error": "claude run failed: result subtype "
+                            "error_max_budget_usd",
+            "processed_at": "2026-01-05T11:00:00Z"}
+
+    def sink(self, rows):
+        row = self.rows(rows)
+        return (row["sink_stop_waiting"], row["sink_stop_setting"])
+
+    def test_a_sink_stop_is_named(self):
+        uncounted = dict(self.SINK, memory_stop_runs=2,
+                         memory_stop_first_at="2026-01-05T10:45:00Z",
+                         memory_stop_spend_usd=0.5)
+        counted = dict(uncounted, memory_attempts=1,
+                       memory_first_attempt_at="2026-01-05T10:00:00Z")
+        unsettled = dict(self.SINK, memory_stop_unsettled=True)
+        rows = {"a": uncounted, "b": dict(uncounted), "c": counted,
+                "d": unsettled}
+        self.assertEqual(self.sink(rows), (2, 2))
+        text = self.text(rows)
+        self.assertIn("Info: routine-a: 2 item(s) not stored because every "
+                      "model call of the memory step of the run was stopped "
+                      "by its limit", text)
+        self.assertIn("Info: routine-a: 2 item(s) whose memory step's model "
+                      "call was stopped by its limit, tried again on the "
+                      "next run", text)
+
+    def test_a_plain_memory_error_is_not_a_stop(self):
+        plain = dict(self.SINK, memory_error="boom", memory_attempts=1)
+        self.assertEqual(self.sink({"a": plain}), (0, 0))
+        text = self.text({"a": plain})
+        self.assertNotIn("memory step's model call", text)
+        self.assertNotIn("memory step of the run", text)
+
+    def test_an_old_or_reset_sink_stop_is_not_counted(self):
+        old = dict(self.SINK, memory_stop_runs=2,
+                   processed_at="2025-12-01T00:00:00Z")
+        reset = dict(self.SINK, memory_stop_runs=2,
+                     memory_retry_requested_at="2026-01-05T00:00:00Z")
+        self.assertEqual(self.sink({"a": old, "b": reset}), (0, 0))
+
+    def test_a_later_failure_is_not_labelled_a_limit_stop(self):
+        # counters of an earlier stop stay on the row; the latest error is
+        # a store outage
+        later = dict(self.SINK, memory_stop_runs=2,
+                     memory_error="memory store unreachable: connection "
+                                  "refused")
+        self.assertEqual(self.sink({"a": later}), (0, 0))
+        self.assertNotIn("memory step", self.text({"a": later}))
+        row = self.rows({"a": later})
+        self.assertEqual(row["issues"], "1 memory sink")
+
+    def test_a_sink_stop_is_still_a_memory_error(self):
+        row = self.rows({"a": dict(self.SINK, memory_stop_runs=1)})
+        self.assertEqual(row["issues"], "1 memory sink")
+
+
 if __name__ == "__main__":
     unittest.main()
