@@ -506,7 +506,8 @@ class ReactFlowTest(WorkerCleanup, unittest.IsolatedAsyncioTestCase):
                              (":eyes:", MESSAGE, "#launch"))
             self.assertEqual(calls, [])
             await pilot.press("y")
-            await pilot.pause(0.1)
+            # the reaction is queued a moment after the key, not at a fixed time
+            self.assertTrue(await wait_for(pilot, lambda: app.pending))
             [p] = app.pending
             self.assertEqual((p.kind, p.choice, p.hide, p.mark_done),
                              ("react", "eyes", False, True))
