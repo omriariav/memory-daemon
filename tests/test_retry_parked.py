@@ -703,7 +703,7 @@ class SinkStopStatusTest(StoppedCallStatusTest):
                       "next run", text)
 
     def test_a_plain_memory_error_is_not_a_stop(self):
-        plain = dict(self.SINK, memory_attempts=1)
+        plain = dict(self.SINK, memory_error="boom", memory_attempts=1)
         self.assertEqual(self.sink({"a": plain}), (0, 0))
         text = self.text({"a": plain})
         self.assertNotIn("memory step's model call", text)
@@ -715,6 +715,17 @@ class SinkStopStatusTest(StoppedCallStatusTest):
         reset = dict(self.SINK, memory_stop_runs=2,
                      memory_retry_requested_at="2026-01-05T00:00:00Z")
         self.assertEqual(self.sink({"a": old, "b": reset}), (0, 0))
+
+    def test_a_later_failure_is_not_labelled_a_limit_stop(self):
+        # counters of an earlier stop stay on the row; the latest error is
+        # a store outage
+        later = dict(self.SINK, memory_stop_runs=2,
+                     memory_error="memory store unreachable: connection "
+                                  "refused")
+        self.assertEqual(self.sink({"a": later}), (0, 0))
+        self.assertNotIn("memory step", self.text({"a": later}))
+        row = self.rows({"a": later})
+        self.assertEqual(row["issues"], "1 memory sink")
 
     def test_a_sink_stop_is_still_a_memory_error(self):
         row = self.rows({"a": dict(self.SINK, memory_stop_runs=1)})

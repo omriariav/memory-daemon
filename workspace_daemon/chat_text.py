@@ -92,8 +92,11 @@ _LINE_END = re.compile(r"[\r\n]")
 # An adjective "clave" is skipped by the letters-only label pass only. A value
 # that starts with something no keyword is made of (a digit, or a symbol
 # inside a word: "P@ssw0rd!") is still read by the mixed-value and digit
-# passes, and a symbol inside the first word makes the label take the line.
-_SYMBOL_IN_WORD = re.compile(r"(?<=\w)[@#$%^&*](?=\w)")
+# passes, and a symbol inside the first word (an e-mail address and "&" as in
+# "R&D" aside) makes the label take the line.
+_SYMBOL_IN_WORD = re.compile(r"(?<=\w)[@#$%^*!]+(?=\w)")
+# An e-mail address has an "@" inside a word and is no secret.
+_EMAIL_WORD = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+[^\w]*")
 _FIRST_WORD = re.compile(r"\s*(\S*)")
 
 
@@ -111,10 +114,13 @@ def _intl_label_spans(shadow):
             # word; otherwise the rest of its line is still read for one of
             # its own ("palabra clave: oferta. Contraseña: ...").
             word = _FIRST_WORD.match(shadow, pos).group(1)
-            if not _SYMBOL_IN_WORD.search(word):
+            if (_EMAIL_WORD.fullmatch(word)
+                    or not _SYMBOL_IN_WORD.search(word)):
                 continue
         end = _LINE_END.search(shadow, pos)
         end = end.start() if end else len(shadow)
+        if not shadow[pos:end].strip():
+            continue  # an empty value: nothing to hide
         spans.append((pos, end))
         pos = end
     return spans

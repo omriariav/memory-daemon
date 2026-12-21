@@ -514,17 +514,22 @@ def routine_rows(
         )
         stop_waiting = sum(stopped(entry) for entry in entries) - stop_setting
         # The same stop in the memory step's own model call (see
-        # runner._settle_sink_stops): a `memory_error` row with uncounted
-        # stops (`memory_stop_runs`) or one no run has judged yet. Still
+        # runner._settle_sink_stops): a `memory_error` row whose error is a
+        # limit stop, or one no run has judged yet. Still
         # counted above as a memory error; named here so it is not read as a
         # plain sink failure.
         def sink_stopped(entry):
-            runs = entry.get("memory_stop_runs")
+            # Only when the latest error is the stop itself (the CLI's
+            # "result subtype error_max_...") or the run has not judged it
+            # yet: counters left by an earlier stop do not make a later,
+            # different failure (a store outage) one.
+            error = entry.get("memory_error")
             return (
-                bool(entry.get("memory_error"))
+                bool(error)
                 and not entry.get("memory_retry_requested_at")
-                and (type(runs) is int and runs > 0
-                     or entry.get("memory_stop_unsettled") is True)
+                and (entry.get("memory_stop_unsettled") is True
+                     or (isinstance(error, str)
+                         and "result subtype error_max" in error))
                 and _within(entry.get("processed_at"), now,
                             MEMORY_ERROR_WINDOW_SECONDS))
 

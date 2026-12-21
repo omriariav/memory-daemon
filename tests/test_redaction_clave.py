@@ -54,6 +54,33 @@ class AdjectiveValueTest(Base):
     def test_the_rest_of_the_line_of_a_symbol_value_goes(self):
         self.hidden("Tema clave: P@ssword uno dos", "uno dos")
 
+    def test_more_symbols_inside_a_word(self):
+        self.hidden("Palabra clave: Pa$$word", "Pa$$word")
+        self.hidden("Palabra clave: P@@ss uno", "uno")
+        self.hidden("Tema clave: hunter!x", "hunter!x")
+
+    def test_an_ampersand_or_an_email_address_is_no_secret(self):
+        self.kept("Puntos clave: R&D")
+        self.kept("Puntos clave: AT&T")
+        self.kept("Puntos clave: P&L")
+        self.kept("Puntos clave: Q&A")
+        self.kept("Palabras clave: juan@example.com")
+        self.kept("Palabras clave: juan@example.com, ana.lopez@example.org")
+
+    def test_a_number_or_mixed_value_after_an_adjective_is_taken(self):
+        # deliberate: a value with digits may be a secret, a keyword with
+        # digits is rarely worth more than the cost of hiding it
+        self.hidden("Año clave: 2026", "2026")
+        self.hidden("Cifra clave: 25000 clientes", "25000")
+        self.hidden("Palabra clave: COVID-19", "COVID-19")
+        self.hidden("Palabra clave: iPhone15", "iPhone15")
+
+    def test_an_empty_label_is_left_alone(self):
+        self.kept("Contraseña: ")
+        self.kept("Contraseña:")
+        self.kept("Clave:   \t")
+        self.kept("Contraseña: \n")
+
     def test_words_after_an_adjective_are_kept(self):
         self.kept("Palabra clave: marketing")
         self.kept("Palabra clave: marketing digital")
