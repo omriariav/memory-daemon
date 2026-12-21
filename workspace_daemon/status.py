@@ -513,6 +513,28 @@ def routine_rows(
             for entry in entries
         )
         stop_waiting = sum(stopped(entry) for entry in entries) - stop_setting
+        # The same stop in the memory step's own model call (see
+        # runner._settle_sink_stops): a `memory_error` row with uncounted
+        # stops (`memory_stop_runs`) or one no run has judged yet. Still
+        # counted above as a memory error; named here so it is not read as a
+        # plain sink failure.
+        def sink_stopped(entry):
+            runs = entry.get("memory_stop_runs")
+            return (
+                bool(entry.get("memory_error"))
+                and not entry.get("memory_retry_requested_at")
+                and (type(runs) is int and runs > 0
+                     or entry.get("memory_stop_unsettled") is True)
+                and _within(entry.get("processed_at"), now,
+                            MEMORY_ERROR_WINDOW_SECONDS))
+
+        sink_stop_setting = sum(
+            sink_stopped(entry) and not entry.get("memory_attempts")
+            and entry.get("memory_stop_unsettled") is not True
+            for entry in entries
+        )
+        sink_stop_waiting = (
+            sum(sink_stopped(entry) for entry in entries) - sink_stop_setting)
         # Seen-but-judged-non-durable is a distinct outcome from "never
         # fetched"; expose it here so the distinction does not require
         # reading raw daemon logs.
@@ -659,6 +681,8 @@ def routine_rows(
             "retry_pending": retry_pending,
             "stop_waiting": stop_waiting,
             "stop_setting": stop_setting,
+            "sink_stop_waiting": sink_stop_waiting,
+            "sink_stop_setting": sink_stop_setting,
         })
     return rows
 
@@ -874,6 +898,23 @@ def render(base_dir, routines, label=DEFAULT_LAUNCHD_LABEL, now=None):
                 "(usually analyze.max_budget_usd). Each is tried again on "
                 "every run and parked once its stops have cost about 1 USD "
                 "(two runs at least) or have gone on for a day"
+            )
+    for row in rows:
+        if row.get("sink_stop_waiting"):
+            lines.append(
+                f"Info: {row['routine']}: {row['sink_stop_waiting']} item(s) "
+                "whose memory step's model call was stopped by its limit, "
+                "tried again on the next run (parked at its second counted "
+                "stop)"
+            )
+        if row.get("sink_stop_setting"):
+            lines.append(
+                f"Info: {row['routine']}: {row['sink_stop_setting']} item(s) "
+                "not stored because every model call of the memory step of "
+                "the run was stopped by its limit; check the routine's "
+                "memory settings (see the run's errors). Each is tried "
+                "again on every run and parked once its stops have cost "
+                "about 1 USD (two runs at least) or have gone on for a day"
             )
     for row in rows:
         if row.get("near_duplicates"):
