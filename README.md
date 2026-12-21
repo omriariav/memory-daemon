@@ -2850,10 +2850,12 @@ Security model, least privilege by construction:
   per-attempt model, tool names, denial count, duration, cost, token counts and the
   attributed routine id only, plus how the CLI was started and what it showed:
   `cli` (8 hex digits of a hash of the CLI's path, never the path), `mcp`
-  (`default` for the user's connectors, `config` for the servers of an MCP
-  config, `none` for a strict run without servers) and `init` (`ok` when the
-  init event listed its tools and no built-in outside the allowlist; left out
-  otherwise). The built-in alert reads these three (see "Alerts").
+  (`default` for the user's connectors, `config:<8 hex>` for an MCP config, a
+  hash of its server names only, `none` for a strict run without servers),
+  `init` (`ok` when the init event listed its tools and no built-in outside
+  the allowlist; left out otherwise) and, for a config run, `attached` (a hash
+  of the name of each server that was connected). The built-in alert reads
+  these (see "Alerts").
 
 ### Pausing
 
@@ -2973,10 +2975,15 @@ alert_remedies:
   the inbox is another process that may find another `claude` on its `PATH`.
   So a refusal is cleared only by a later call that passed the init check and
   is either the same kind of call (the same CLI path and the same MCP servers:
-  the log's `cli` and `mcp` fields) or the same call made again (the same
-  routine and tool list, with the same `mcp`; this is what clears the alert
-  after you pin another CLI with `WORKSPACE_DAEMON_CLAUDE_BIN`, as each
-  refused routine runs again). The alert is active while any refusal is open,
+  the log's `cli` and `mcp` fields; two config files are the same only when
+  they name the same servers) or the same call made again (the same routine
+  and tool list, both with a config or both without). The same call counts on
+  the CLI that was refused or on the one the daemon starts now, so the alert
+  clears after you pin another CLI with `WORKSPACE_DAEMON_CLAUDE_BIN`, as each
+  refused routine runs again, and a run by hand on some other CLI clears
+  nothing. When a refused config run says which of its servers were connected
+  (`attached`), a pass with the same servers counts only if at least those
+  were connected. The alert is active while any refusal is open,
   whichever row of the log is the newest. A refusal that nothing clears leaves
   with its row, after the log's 7 days.
 - **What counts as passing.** The log's `init: "ok"`, whatever the call's
@@ -2986,7 +2993,8 @@ alert_remedies:
 - **Rows from before these fields.** A row without `cli` and `mcp` is read as
   it was when it was written: its `ok` or `partial` clears an older refusal
   that also lacks them, and never one that carries them. A refusal without
-  them is also cleared by the same call (routine and tool list) passing later.
+  them is also cleared by the same call (routine and tool list) passing later,
+  and one that names no routine either by any later pass.
 - **The tools are in the text.** A later refusal that names another tool
   sends nothing: the run log gets `alert new-builtin:cli now: ...` and
   `state/alerts-builtin.json` (0600) holds the current text and tools, which

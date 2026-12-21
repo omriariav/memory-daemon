@@ -14,8 +14,11 @@ from workspace_daemon import alerts, events
 KEY = "new-builtin:cli"
 RECORD = "alerts-builtin.json"
 MARKER = "unexpected built-in tool(s) visible: "
-# Two CLI binaries as the usage log names them (claude_bridge.cli_id).
-DAEMON_CLI, INBOX_CLI = "1a2b3c4d", "5e6f7a8b"
+# CLI binaries as the usage log names them (claude_bridge.cli_id): the one
+# the daemon starts, the inbox's, and one somebody runs by hand.
+DAEMON_CLI, INBOX_CLI, HAND_CLI = "1a2b3c4d", "5e6f7a8b", "9c0d1e2f"
+# Two MCP configs, each named by the servers it loads.
+CONFIG_A, CONFIG_B = "config:0a1b2c3d", "config:4e5f6a7b"
 LIST_TOOL = "mcp__srv_a__list"
 T0 = 1773165600  # 2026-03-10T18:00:00Z
 
@@ -28,15 +31,28 @@ class BuiltinBase(unittest.TestCase):
         (self.base / "logs").mkdir()
         (self.base / "state").mkdir()
         self.at = T0
+        self.addCleanup(self.unpin)
+        self.pin(DAEMON_CLI)
+
+    def pin(self, cli):
+        """The CLI the checking process starts (not the test machine's)."""
+        self.unpin()
+        self.pinned = mock.patch.object(alerts, "_own_cli", return_value=cli)
+        self.pinned.start()
+
+    def unpin(self):
+        if getattr(self, "pinned", None):
+            self.pinned.stop()
+        self.pinned = None
 
     def row(self, outcome, *, routine="alpha", tools=(LIST_TOOL,),
-            cli=DAEMON_CLI, mcp="default", init=None,
+            cli=DAEMON_CLI, mcp="default", init=None, attached=None,
             at=None):
         """Append one usage row a minute after the last (or at `at`)."""
         self.at = self.at + 60 if at is None else at
         entry = {"ts": stamp(self.at), "tools": sorted(tools),
                  "outcome": outcome, "total_cost_usd": 0, "routine": routine,
-                 "cli": cli, "mcp": mcp, "init": init}
+                 "cli": cli, "mcp": mcp, "init": init, "attached": attached}
         with (self.base / "state" / "claude-usage.jsonl").open("a") as handle:
             handle.write(json.dumps(
                 {k: v for k, v in entry.items() if v is not None}) + "\n")
@@ -122,11 +138,12 @@ class KindOfCallTest(BuiltinBase):
         self.refuse()
         self.assertEqual(self.check(), [KEY])  # a new episode alerts again
 
-    def test_the_refused_call_passing_on_another_cli_clears_it(self):
+    def test_the_refused_call_passing_on_the_pinned_cli_clears_it(self):
         # the remedy "pin an earlier CLI": the old binary never runs again
         self.refuse(routine="alpha")
         self.refuse(routine="beta")
         self.assertEqual(self.check(), [KEY])
+        self.pin(INBOX_CLI)
         self.passed(routine="alpha", cli=INBOX_CLI)
         self.assertEqual(self.check(), [])
         self.assertIn(KEY, self.saved())  # beta has not run again
@@ -137,10 +154,145 @@ class KindOfCallTest(BuiltinBase):
         self.check()
         self.assertEqual(self.saved(), {})
 
+    def test_a_run_by_hand_on_another_cli_clears_nothing(self):
+        # the daemon still starts the CLI that was refused: three rounds of
+        # "it is refused, somebody runs it by hand elsewhere" are one alert
+        sent = []
+        for _round in range(3):
+            self.refuse()
+            sent += self.check()
+            self.passed(cli=HAND_CLI)
+            sent += self.check()
+            self.assertIn(KEY, self.saved())
+        self.assertEqual(sent, [KEY])
+
+    def test_a_run_by_hand_counts_once_its_cli_is_the_daemons(self):
+        self.refuse()
+        self.passed(cli=HAND_CLI)
+        self.assertEqual(self.check(), [KEY])
+        self.pin(HAND_CLI)  # the next tick starts the CLI that passed
+        self.assertEqual(self.check(), [])
+        self.assertEqual(self.saved(), {})
+
+    def test_no_cli_to_be_found_clears_on_the_refused_cli_only(self):
+        self.pin(None)
+        self.refuse()
+        self.assertEqual(self.check(), [KEY])
+        self.passed(cli=HAND_CLI)
+        self.check()
+        self.assertIn(KEY, self.saved())
+        self.passed(mcp="none")  # the refused CLI, another kind of call
+        self.check()
+        self.assertIn(KEY, self.saved())
+        self.passed(routine="beta")
+        self.check()
+        self.assertEqual(self.saved(), {})
+
+    def test_the_cli_this_process_starts_is_the_bridges(self):
+        self.unpin()
+        with mock.patch.object(alerts.claude_bridge, "claude_bin",
+                               return_value="/opt/x/claude"):
+            self.assertEqual(alerts._own_cli(),
+                             alerts.claude_bridge.cli_id("/opt/x/claude"))
+        with mock.patch.object(alerts.claude_bridge, "claude_bin",
+                               side_effect=RuntimeError("no claude")):
+            self.assertIsNone(alerts._own_cli())
+
     def test_a_refusal_after_a_success_in_the_same_second_stays(self):
         self.passed(at=T0)
         self.refuse(at=T0)
         self.assertEqual(self.check(), [KEY])
+
+
+class ConfigServersTest(BuiltinBase):
+    """A run with an MCP config is the kind of its servers: another
+    routine's config that passes says nothing about this one's."""
+
+    ALPHA = {"routine": "alpha", "mcp": CONFIG_A}
+    BETA = {"routine": "beta", "tools": ("mcp__srv_b__get",), "mcp": CONFIG_B}
+
+    def test_another_config_passing_after_it_does_not_hide_the_refusal(self):
+        sent = []
+        for _tick in range(4):
+            self.refuse(**self.ALPHA)
+            self.passed(**self.BETA)
+            sent += self.check()
+            self.assertIn(KEY, self.saved())
+        self.assertEqual(sent, [KEY])
+
+    def test_alternating_configs_send_it_once(self):
+        sent = []
+        for tick in range(6):
+            if tick % 2:
+                self.passed(**self.BETA)
+            else:
+                self.refuse(**self.ALPHA)
+            sent += self.check()
+        self.assertEqual(sent, [KEY])
+        self.assertIn(KEY, self.saved())
+
+    def test_the_same_servers_passing_clear_it_for_every_routine(self):
+        self.refuse(**self.ALPHA)
+        self.assertEqual(self.check(), [KEY])
+        self.passed(routine="beta", tools=("mcp__srv_a__get",), mcp=CONFIG_A)
+        self.assertEqual(self.check(), [])
+        self.assertEqual(self.saved(), {})
+
+    def test_its_own_routine_passing_with_an_edited_config_clears_it(self):
+        self.refuse(**self.ALPHA)
+        self.assertEqual(self.check(), [KEY])
+        self.passed(routine="alpha", mcp="default")  # not a config run
+        self.check()
+        self.assertIn(KEY, self.saved())
+        self.passed(routine="alpha", mcp=CONFIG_B)
+        self.check()
+        self.assertEqual(self.saved(), {})
+
+    def test_a_config_row_that_names_no_servers_is_no_kind(self):
+        # `config` alone: written before the names were hashed, or for a
+        # config whose names could not be read
+        self.refuse(routine="alpha", mcp="config")
+        self.assertEqual(self.check(), [KEY])
+        self.passed(routine="beta", mcp="config")
+        self.passed(routine="beta", mcp=CONFIG_B)
+        self.assertEqual(self.check(), [])
+        self.assertIn(KEY, self.saved())
+        self.passed(routine="alpha", mcp=CONFIG_A)  # the same call, renamed
+        self.check()
+        self.assertEqual(self.saved(), {})
+        # and the other way round
+        self.refuse(**self.ALPHA)
+        self.assertEqual(self.check(), [KEY])
+        self.passed(routine="beta", mcp="config")
+        self.check()
+        self.assertIn(KEY, self.saved())
+        self.passed(routine="alpha", mcp="config")
+        self.check()
+        self.assertEqual(self.saved(), {})
+
+    def test_a_pass_with_a_server_that_did_not_connect_clears_nothing(self):
+        # the refused run had both servers attached; one with fewer shows
+        # fewer built-ins and proves nothing about it
+        self.refuse(attached=["aaaa0001", "bbbb0002"], **self.ALPHA)
+        self.assertEqual(self.check(), [KEY])
+        self.passed(attached=["aaaa0001"], **self.ALPHA)
+        self.passed(**self.ALPHA)  # says nothing about its servers
+        self.passed(routine="beta", mcp=CONFIG_A, attached=["bbbb0002"])
+        self.assertEqual(self.check(), [])
+        self.assertIn(KEY, self.saved())
+        self.passed(routine="beta", mcp=CONFIG_A,
+                    attached=["bbbb0002", "cccc0003", "aaaa0001"])
+        self.check()
+        self.assertEqual(self.saved(), {})
+
+    def test_a_refusal_that_does_not_say_what_connected_asks_for_nothing(self):
+        for told in (None, [], "aaaa0001", {"aaaa0001": True}):
+            with self.subTest(attached=told):
+                self.refuse(attached=told, **self.ALPHA)
+                self.assertEqual(self.check(), [KEY])
+                self.passed(routine="beta", mcp=CONFIG_A)
+                self.check()
+                self.assertEqual(self.saved(), {})
 
 
 class PassedInitTest(BuiltinBase):
@@ -196,12 +348,30 @@ class OldRowsTest(BuiltinBase):
         self.check()
         self.assertEqual(self.saved(), {})
 
-    def test_an_old_refusal_outside_any_scope_waits_for_an_old_success(self):
+    def test_an_old_refusal_outside_any_scope_is_cleared_by_any_pass(self):
+        # it names no call a new row could match: without this it would
+        # stay active, and urgent, until it left the 7 day window
         self.old("error: " + MARKER + "NewTool", routine=None)
         self.assertEqual(self.check(), [KEY])
-        self.passed(routine=None)
+        self.row("ok", routine="beta")  # no proof: its init listed no tools
+        self.row("missing_results", routine=None)
         self.assertEqual(self.check(), [])
         self.assertIn(KEY, self.saved())
+        self.passed(routine="beta", tools=(), cli=INBOX_CLI, mcp="none")
+        self.assertEqual(self.check(), [])
+        self.assertEqual(self.saved(), {})
+
+    def test_a_new_refusal_outside_any_scope_keeps_its_kind(self):
+        self.refuse(routine=None)
+        self.assertEqual(self.check(), [KEY])
+        self.passed(routine="beta", cli=INBOX_CLI)
+        self.passed(routine=None, mcp="none")
+        self.passed(routine=None, cli=HAND_CLI)  # no call to be the same as
+        self.assertEqual(self.check(), [])
+        self.assertIn(KEY, self.saved())
+        self.passed(routine="beta")
+        self.check()
+        self.assertEqual(self.saved(), {})
 
 
 class OneKeyTest(BuiltinBase):
@@ -347,6 +517,16 @@ class CoveredFailuresTest(BuiltinBase):
         self.log.tick(self.REFUSED)
         self.assertEqual(self.check(), ["attention:slack-direct"])
         self.assertEqual(self.emitted()[-1]["details"]["cause"], "new_builtin")
+
+    def test_a_failure_after_the_recovery_is_not_covered_by_the_same_tick(self):
+        # the tick that finds the alert cleared covers what failed up to the
+        # call that cleared it, not the run that failed after it
+        self.outage()
+        self.recover()
+        self.log.tick(self.REFUSED)  # and its usage row was never written
+        self.assertEqual(self.check(), ["attention:slack-direct"])
+        self.assertEqual(self.emitted()[-1]["details"]["cause"], "new_builtin")
+        self.assertEqual(self.saved().keys(), {"attention:slack-direct"})
 
     def test_a_refusal_after_the_recovery_is_the_one_alert_again(self):
         self.outage()

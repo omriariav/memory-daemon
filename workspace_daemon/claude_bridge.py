@@ -87,7 +87,10 @@ UNEXPECTED_BUILTIN_ERROR = "unexpected built-in tool(s) visible: "
 # Which MCP servers a run loads, as the usage log's `mcp` field: the user's
 # own connectors, only the servers of a config file, or none at all. Built-ins
 # such as the MCP resource readers load only when servers attach, so two runs
-# of one CLI may show different built-ins when this differs.
+# of one CLI may show different built-ins when this differs. A config is
+# written as `config:<8 hex>`, a hash of its sorted server names (see
+# mcp_config_id): two routines with different servers are not the same kind
+# of run. Bare `config` means the names could not be read.
 MCP_DEFAULT, MCP_CONFIG, MCP_NONE = "default", "config", "none"
 # The usage log's `init` value for a run whose init event listed its tools and
 # no built-in outside ALLOWED_BUILTINS: the proof that the CLI, started this
@@ -860,6 +863,50 @@ def _init_passed(events):
         for e in inits)
 
 
+def _name_id(text):
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:8]
+
+
+def mcp_config_id(config_bytes):
+    """The usage log's `mcp` value for a run started with these MCP config
+    bytes: `config:<8 hex>`, a hash of the sorted names in its `mcpServers`
+    map. Only the names are read: no command, argument, URL, header or
+    environment value reaches the hash. Bytes that are not a JSON object
+    with an `mcpServers` map give bare MCP_CONFIG."""
+    try:
+        servers = json.loads(config_bytes.decode("utf-8")).get("mcpServers")
+    except (AttributeError, UnicodeDecodeError, ValueError, RecursionError):
+        return MCP_CONFIG
+    if not isinstance(servers, dict):
+        return MCP_CONFIG
+    return f"{MCP_CONFIG}:{_name_id(chr(10).join(sorted(servers)))}"
+
+
+def _attached_servers(events):
+    """The servers the run's init events report as connected, as a sorted
+    list of 8 hex name hashes, or None when the stream does not say.
+
+    An init event may carry `mcp_servers`, a list of `{"name", "status"}`.
+    A server counts when every init event of the stream lists it with the
+    status `connected`; a failed, pending or unsigned one does not. None
+    when there is no init event or one of them has no such list (or a
+    malformed one)."""
+    inits = [e for e in events
+             if e.get("type") == "system" and e.get("subtype") == "init"]
+    attached = None
+    for event in inits:
+        listed = event.get("mcp_servers")
+        if not (isinstance(listed, list) and all(
+                isinstance(row, dict) and isinstance(row.get("name"), str)
+                and isinstance(row.get("status"), str) for row in listed)):
+            return None
+        connected = {row["name"] for row in listed
+                     if row["status"] == "connected"}
+        attached = connected if attached is None else attached & connected
+    return None if attached is None else sorted(
+        _name_id(name) for name in attached)
+
+
 def cli_id(path):
     """8 hex digits that stand for one CLI binary in the usage log (`cli`).
 
@@ -904,10 +951,13 @@ def _log_usage(base_dir, model, names, attempt, outcome, started, result,
     """Best-effort metadata line; never the prompt or any tool output.
 
     `conditions` adds what decides the built-ins a run shows, and what its
-    init event showed: `cli` (see cli_id), `mcp` (MCP_DEFAULT, MCP_CONFIG or
-    MCP_NONE) and `init` (INIT_OK, only when proven; see _init_passed). A
-    value that is not known is left out. alerts.builtin_conditions reads all
-    three; rows written before they existed carry none."""
+    init event showed: `cli` (see cli_id), `mcp` (MCP_DEFAULT, MCP_NONE or
+    a config's mcp_config_id), `init` (INIT_OK, only when proven; see
+    _init_passed) and, for a config run, `attached` (see _attached_servers).
+    A value that is not known is left out, and so is an empty `attached`
+    (no server connected reads as not known; alerts treats the two alike).
+    alerts.builtin_conditions reads them; rows written before they existed
+    carry none."""
     usage = (result or {}).get("usage")
     usage = usage if isinstance(usage, dict) else {}
     entry = {
@@ -977,7 +1027,7 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
     denials = 0
     denied = {}  # tool name -> refused calls
     # What the usage line says about this run's conditions (see _log_usage).
-    conditions = {"mcp": (MCP_CONFIG if mcp_bytes is not None
+    conditions = {"mcp": (mcp_config_id(mcp_bytes) if mcp_bytes is not None
                           else MCP_NONE if strict_mcp else MCP_DEFAULT)}
     runs = _runs_dir(base_dir)
     runs.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1014,6 +1064,10 @@ def _attempt(prompt, tools, *, model, base_dir, max_turns, max_budget_usd,
         # a tool error, or on its budget, still showed what the CLI loads.
         conditions["init"] = (INIT_OK if parsed_ok and _init_passed(events)
                               else None)
+        if parsed_ok and mcp_bytes is not None:
+            # Only for a config run, whose servers are the run's own: of the
+            # user's connectors any may be signed out for its own reasons.
+            conditions["attached"] = _attached_servers(events)
         result_event = next(
             (e for e in reversed(events) if e.get("type") == "result"), None
         )

@@ -58,8 +58,8 @@ Conditions (`key` in the event's details):
 - `new-builtin:cli`: the bridge refused a run because the CLI shows a
   built-in tool outside `claude_bridge.ALLOWED_BUILTINS` (a Claude Code update
   added one and `--tools` did not hide it), and no call of the same kind has
-  passed that check since (see `builtin_conditions` for "the same kind": the
-  usage log mixes callers that do not see the same tools). It alerts at the
+  passed that check since (see `_clears` for "the same kind": the usage log
+  mixes callers that do not see the same tools). It alerts at the
   first refusal, with no grace period, and it is one alert under one key:
   the tools are named in its text, not in the key, and a later refusal that
   names another tool changes the text without sending again (the run log gets
@@ -96,6 +96,7 @@ maintenance, calendar) from alerting twice. `state/alerts-builtin.json` is
 the built-in alert's own record (see `_load_builtin`): `alerts.json` maps a
 key to a time and nothing else, and the inbox reads it as such.
 """
+import collections
 import datetime
 import fcntl
 import json
@@ -745,56 +746,92 @@ def health_conditions(base_dir, routines, entries, now):
     return found
 
 
-def _call_kind(entry):
-    """(cli, mcp) of a usage row: the CLI binary and the MCP servers it was
-    started with, which decide the built-ins it shows. None for a row written
-    before the bridge logged them."""
+# What a usage row says about its call. `cli` and `mcp` are None in a row
+# written before the bridge logged them; `routine` is None for a call made
+# outside any usage scope; `attached` is the set of servers the run reported
+# as connected, or None when the row does not say.
+_Call = collections.namedtuple("_Call", "cli mcp routine tools attached")
+
+
+def _call_of(entry):
     cli, mcp = entry.get("cli"), entry.get("mcp")
-    if isinstance(cli, str) and cli and isinstance(mcp, str) and mcp:
-        return cli, mcp
-    return None
-
-
-def _caller(entry):
-    """(routine tag, tool list) of a usage row: one call site, as far as the
-    log can tell. None for a call made outside any usage scope."""
+    if not (isinstance(cli, str) and cli and isinstance(mcp, str) and mcp):
+        cli = mcp = None
     routine, tools = entry.get("routine"), entry.get("tools")
-    if isinstance(routine, str) and routine and isinstance(tools, list):
-        return routine, tuple(sorted(str(t) for t in tools))
-    return None
+    attached = entry.get("attached")
+    return _Call(
+        cli, mcp,
+        routine if isinstance(routine, str) and routine else None,
+        tuple(sorted(str(t) for t in tools)) if isinstance(tools, list)
+        else (),
+        frozenset(str(name) for name in attached)
+        if isinstance(attached, list) and attached else None)
 
 
-def _clears(kind, caller, refused_kind, refused_caller):
-    """Whether a call that passed the init check (`kind`, `caller`) shows
-    that a refused one would pass now.
+def _own_cli():
+    """`claude_bridge.cli_id` of the CLI this process would start now, or
+    None when there is none to find."""
+    try:
+        return claude_bridge.cli_id(claude_bridge.claude_bin())
+    except Exception:  # noqa: BLE001 - no CLI: nothing matches
+        return None
 
-    - The same kind of call: the same CLI started with the same MCP servers.
-      It would have been refused under the same conditions.
+
+def _clears(passed, refused, own_cli):
+    """Whether a call that passed the init check shows that a refused one
+    would pass now. Both are `_Call`s.
+
+    - The same kind of call: the same CLI started with the same MCP servers
+      (`mcp` equal: `default`, `none`, or `config:<hash>` of the same server
+      names). It would have been refused under the same conditions. A bare
+      `config` names no servers, so it is never the same kind as another.
     - The same call made again: the same routine and tool list, with the same
-      MCP servers when the refusal says which. This is the one case where the
-      CLI may differ, so that pinning another CLI (the remedy) clears the
-      alert as the refused routines run again.
-    - A success from before the fields existed (`kind` None) clears only
-      refusals as old as itself, the rule both were written under. It says
-      nothing about a refusal whose kind is known.
+      MCP mode (`default`, `config` or `none`; an edited config is still that
+      routine's call), on the CLI that was refused or on the CLI this daemon
+      starts now (`own_cli`). The second is what clears the alert after
+      another CLI is pinned, as the refused routines run again; a run by
+      hand on some third CLI proves nothing about the daemon's.
+    - Either way, when both name the same servers and the refused run says
+      which of them were connected, the passing run must have had at least
+      those connected: a run whose server failed to connect shows less.
+    - A refusal from before the fields (`cli` None) is cleared by the same
+      call passing on any CLI (its own is not known), and one that also has
+      no routine by any call that passes: it can be matched to nothing, so it
+      keeps the rule it was written under.
+    - A success from before the fields clears only refusals as old as
+      itself, that same rule. It says nothing about a refusal whose kind is
+      known.
     """
-    if kind is None:
-        return refused_kind is None
-    if kind == refused_kind:
+    if passed.cli is None:
+        return refused.cli is None
+    if refused.cli is None and refused.routine is None:
         return True
-    return (caller is not None and caller == refused_caller
-            and (refused_kind is None or kind[1] == refused_kind[1]))
+    if passed.mcp == refused.mcp and refused.attached is not None and not (
+            passed.attached is not None
+            and passed.attached >= refused.attached):
+        return False
+    if ((passed.cli, passed.mcp) == (refused.cli, refused.mcp)
+            and passed.mcp != claude_bridge.MCP_CONFIG):
+        return True
+    if passed.routine is None or (passed.routine, passed.tools) != (
+            refused.routine, refused.tools):
+        return False
+    if refused.cli is None:
+        return True
+    return (passed.mcp.partition(":")[0] == refused.mcp.partition(":")[0]
+            and passed.cli in (refused.cli, own_cli))
 
 
-def _builtin_refusals(entries):
+def _builtin_refusals(entries, own_cli=None):
     """(open refusals, when the last was cleared) from the usage log.
 
     A refusal is a usage row whose outcome carries
     `claude_bridge.UNEXPECTED_BUILTIN_ERROR`. It stays open until a later row
-    proves that the init check passes for it (see `_clears`). So the state
-    is decided per kind of call, never by which row of the mixed log happens
-    to be the newest: a strict-MCP completion or an inbox call that passes
-    says nothing about a tool-using run that was refused.
+    proves that the init check passes for it (see `_clears`; `own_cli` is the
+    CLI this daemon starts now). So the state is decided per kind of call,
+    never by which row of the mixed log happens to be the newest: a
+    strict-MCP completion, an inbox call or another routine's MCP config
+    that passes says nothing about a tool-using run that was refused.
 
     The proof is the row's `init` field (`claude_bridge.INIT_OK`), whatever
     the row's outcome: a run that ended in a tool error or without results
@@ -804,25 +841,24 @@ def _builtin_refusals(entries):
 
     Rows are read in time order, and within one second in file order (the log
     is appended as calls end). Open refusals are returned as
-    `{(kind, caller): [first refusal, tool names]}`; the second value is the
-    time of the row that cleared the last one, or None while any is open (or
-    none was ever cleared).
+    `{call: [first refusal, tool names]}`; the second value is the time of
+    the row that cleared the last one, or None while any is open (or none
+    was ever cleared).
     """
     marker = claude_bridge.UNEXPECTED_BUILTIN_ERROR
     refused, cleared = {}, None
     for epoch, entry in sorted(entries, key=lambda pair: pair[0]):
         outcome = str(entry.get("outcome", ""))
-        kind, caller = _call_kind(entry), _caller(entry)
+        call = _call_of(entry)
         if marker in outcome:
-            _first, names = refused.setdefault(
-                (kind, caller), [epoch, set()])
+            _first, names = refused.setdefault(call, [epoch, set()])
             names.update(
                 name.strip()
                 for name in outcome.split(marker, 1)[1].split(",")
                 if _BUILTIN_NAME.match(name.strip()))
-        elif (entry.get("init") == claude_bridge.INIT_OK if kind is not None
-              else outcome in ("ok", "partial")):
-            gone = [key for key in refused if _clears(kind, caller, *key)]
+        elif (entry.get("init") == claude_bridge.INIT_OK
+              if call.cli is not None else outcome in ("ok", "partial")):
+            gone = [key for key in refused if _clears(call, key, own_cli)]
             for key in gone:
                 del refused[key]
             if gone and not refused:
@@ -839,7 +875,7 @@ def builtin_conditions(entries, refused=None):
     the text and in `details.tools`; the key is always BUILTIN_ALERT.
     """
     if refused is None:
-        refused = _builtin_refusals(entries)[0]
+        refused = _builtin_refusals(entries, _own_cli())[0]
     if not refused:
         return {}
     first = min(first for first, _names in refused.values())
@@ -1010,7 +1046,7 @@ def _check_locked(base_dir, routines, now, path, invalid=None):
     active.update(health_conditions(base_dir, routines, entries, now))
     usage_unknown = isinstance(entries, Exception)
     refused, cleared_at = (({}, None) if usage_unknown
-                           else _builtin_refusals(entries))
+                           else _builtin_refusals(entries, _own_cli()))
     builtin = builtin_conditions(entries, refused)
     stored = _load(path)
     # While the usage log cannot be read the alert is not evaluated: its

@@ -2014,9 +2014,126 @@ class UsageConditionsTest(BridgeBase):
         path.write_text('{"mcpServers": {}}')
         os.chmod(path, 0o600)
         self.call(mcp_config=str(path))
-        self.assertEqual(self.last()["mcp"], "config")
+        named = self.last()["mcp"]
+        self.assertRegex(named, r"^config:[0-9a-f]{8}$")
         self.call(mcp_config_bytes=b'{"mcpServers": {}}')
-        self.assertEqual(self.last()["mcp"], "config")
+        self.assertEqual(self.last()["mcp"], named)
+
+    def config_run(self, servers, stream=None):
+        self.stream(good_stream() if stream is None else stream)
+        self.call(mcp_config_bytes=json.dumps(
+            {"mcpServers": servers}).encode("utf-8"))
+        return self.last()
+
+    def test_a_config_is_named_by_the_servers_it_loads(self):
+        # two routines with different servers are not the same kind of run
+        first = {"command": "/opt/tools/first-server", "args": ["--port=4111"],
+                 "env": {"TOKEN_VALUE": "env-mark-value-0003"}}
+        second = {"type": "http", "url": "https://mcp.example.invalid/second",
+                  "headers": {"X-Mark": "header-mark-value-0004"}}
+        one = self.config_run({"srv_a": first})["mcp"]
+        other = self.config_run({"srv_b": second})["mcp"]
+        both = self.config_run({"srv_a": first, "srv_b": second})["mcp"]
+        for value in (one, other, both):
+            self.assertRegex(value, r"^config:[0-9a-f]{8}$")
+        self.assertEqual(len({one, other, both}), 3)
+        # the names only: another definition, another order, the same kind
+        self.assertEqual(self.config_run({"srv_a": second})["mcp"], one)
+        self.assertEqual(
+            self.config_run({"srv_b": first, "srv_a": second})["mcp"], both)
+        logged = (self.base / "state" / "claude-usage.jsonl").read_text()
+        for private in ("first-server", "4111", "TOKEN_VALUE",
+                        "env-mark-value-0003", "example.invalid",
+                        "header-mark-value-0004", "srv_a", "srv_b"):
+            self.assertNotIn(private, logged)
+
+    def test_one_server_of_a_config_is_that_servers_name(self):
+        path = self.root / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {
+            "srv_a": {"command": "a"}, "srv_b": {"command": "b"}}}))
+        os.chmod(path, 0o600)
+        self.stream(good_stream())
+        self.call(mcp_config_bytes=claude_bridge.read_mcp_server(
+            str(path), "srv_a"))
+        self.assertEqual(self.last()["mcp"],
+                         self.config_run({"srv_a": {}})["mcp"])
+
+    def test_a_config_whose_names_cannot_be_read_names_none(self):
+        for unreadable in (b"not json", b"[]", b'"text"', b"7", b"\xff",
+                           b'{"servers": {}}', b'{"mcpServers": ["srv_a"]}',
+                           b"[" * 100000, None):
+            with self.subTest(config=(unreadable or b"")[:20]):
+                self.assertEqual(
+                    claude_bridge.mcp_config_id(unreadable), "config")
+
+    def servers_stream(self, *listed, tools=("ToolSearch", "Read")):
+        event = {"type": "system", "subtype": "init", "tools": list(tools),
+                 "mcp_servers": list(listed)}
+        return good_stream().replace(init(), line(event), 1)
+
+    def test_a_config_run_says_which_of_its_servers_connected(self):
+        """A server that is configured and fails to connect attaches none of
+        its tools: the run shows less than the one alerts compares it to."""
+        up = lambda name: {"name": name, "status": "connected"}  # noqa: E731
+        entry = self.config_run({"srv_a": {}, "srv_b": {}}, self.servers_stream(
+            up("srv_a"), {"name": "srv_b", "status": "failed"}))
+        self.assertEqual(entry["init"], "ok")
+        self.assertEqual(len(entry["attached"]), 1)
+        self.assertRegex(entry["attached"][0], r"^[0-9a-f]{8}$")
+        both = self.config_run({"srv_a": {}, "srv_b": {}}, self.servers_stream(
+            up("srv_b"), up("srv_a")))["attached"]
+        self.assertEqual(len(both), 2)
+        self.assertEqual(both, sorted(both))
+        self.assertIn(entry["attached"][0], both)
+        # any status but `connected` is a server that is not proven attached
+        for status in ("pending", "needs-auth", "disabled", "Connected", ""):
+            with self.subTest(status=status):
+                self.assertNotIn("attached", self.config_run(
+                    {"srv_a": {}}, self.servers_stream(
+                        {"name": "srv_a", "status": status})))
+
+    def test_a_refused_run_says_which_servers_connected(self):
+        self.stream(self.servers_stream(
+            {"name": "srv_a", "status": "connected"},
+            tools=("Read", "NewTool")))
+        with self.assertRaises(claude_bridge.BridgeError):
+            self.call(mcp_config_bytes=b'{"mcpServers": {"srv_a": {}}}')
+        entry = self.last()
+        self.assertIn(claude_bridge.UNEXPECTED_BUILTIN_ERROR, entry["outcome"])
+        self.assertEqual(len(entry["attached"]), 1)
+
+    def test_an_init_event_that_does_not_list_its_servers_says_nothing(self):
+        self.assertNotIn("attached", self.config_run({"srv_a": {}}))
+        for listed in ("srv_a", {"srv_a": "connected"}, None, 7):
+            with self.subTest(listed=listed):
+                event = {"type": "system", "subtype": "init",
+                         "tools": ["Read"], "mcp_servers": listed}
+                self.assertNotIn("attached", self.config_run(
+                    {"srv_a": {}},
+                    good_stream().replace(init(), line(event), 1)))
+        for row in ("srv_a", {"name": "srv_a"}, {"status": "connected"},
+                    {"name": 7, "status": "connected"},
+                    {"name": "srv_a", "status": True}):
+            with self.subTest(row=row):
+                self.assertNotIn("attached", self.config_run(
+                    {"srv_a": {}}, self.servers_stream(
+                        {"name": "srv_b", "status": "connected"}, row)))
+        # a server must be connected in every init event of the stream
+        up = {"name": "srv_a", "status": "connected"}
+        events = [json.loads(self.servers_stream(up).splitlines()[0])] * 2
+        self.assertEqual(len(claude_bridge._attached_servers(events)), 1)
+        events[1] = {"type": "system", "subtype": "init", "tools": []}
+        self.assertIsNone(claude_bridge._attached_servers(events))
+        self.assertIsNone(claude_bridge._attached_servers([]))
+
+    def test_the_users_own_connectors_are_not_listed(self):
+        # without a config the servers are the user's, signed in or not for
+        # reasons of their own: the row says `default` and nothing more
+        self.stream(self.servers_stream(
+            {"name": "srv_a", "status": "connected"}))
+        self.call()
+        self.assertEqual(self.last()["mcp"], "default")
+        self.assertNotIn("attached", self.last())
 
     def test_the_cli_is_the_path_not_what_it_points_at(self):
         # an update behind the same path is the same CLI; another path is not
