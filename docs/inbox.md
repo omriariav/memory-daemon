@@ -484,8 +484,9 @@ vanished. A fallback full refresh runs every `poll_interval_s` (default 600),
 and `r` refreshes everything at once.
 
 - Built-in sources know their files. `events`: `state/events.jsonl`, its `.1`
-  rotation and `state/alerts.json` (resolved alerts), plus `routines/*.yaml`
-  while `email_require_label` is set. `events.invites`: the calendar cache's
+  rotation, `state/alerts.json` (resolved alerts) and
+  `state/alerts-builtin.json` (the current text of the built-in alert), plus
+  `routines/*.yaml` while `email_require_label` is set. `events.invites`: the calendar cache's
   `state/calendar-snapshot.json`. The Feed's `saved to memory` rows are read
   with every refresh (the events unit already watches `events.jsonl`).
 - A `command` source lists its files in `watch: [paths]`. Relative paths are
@@ -1192,7 +1193,9 @@ becomes a link
 events have no link yet.
 Items are `fyi`/`digest` unless an urgent rule matches. By default
 `budget-hit:*`, `connector:*`, `attention:*`, `invalid:*` and `new-builtin:*`
-alerts are urgent. Titles and
+alerts are urgent. A `new-builtin:*` alert is urgent with any `urgent` list,
+an empty one included: it stands for the `attention:` alerts of the routines
+it stops, which the daemon does not send while it is active. Titles and
 people are untrusted (see above).
 
 ### The `reply_to` contract
@@ -1749,7 +1752,11 @@ alert (`daemon` kind `alert`), after the urgent rules above:
    shows beside it.
 2. **Age.** An alert older than `alert_urgent_max_age_h` (default 6, range 1
    to 168) drops to `fyi`/`digest`. It stays listed until `window_h` passes,
-   unless its key is still active (next rule).
+   unless its key is still active (next rule). One exception: a
+   `new-builtin:*` alert that `state/alerts.json` lists as active stays urgent
+   at any age, because the alerts it covers stay unsent for as long as it is
+   active. Once the daemon drops the key it is resolved like any other, and
+   with an unknown `alerts.json` it ages like any other.
 3. **Active keys are always listed.** An alert fires one event when it
    becomes active, so a condition that lasts longer than `window_h` would
    vanish. Every key that `state/alerts.json` lists as active (a pending key
@@ -1770,6 +1777,16 @@ alert (`daemon` kind `alert`), after the urgent rules above:
    it keeps their saved state then. A key the daemon dropped is resolved
    (next rule) and, once its event is older than `window_h`, no longer listed.
    An unknown `alerts.json` adds nothing.
+
+   The daemon can reword an active alert without sending a second event: a
+   `new-builtin:cli` alert names the tools that were refused, and a later
+   refusal may name another. `state/alerts-builtin.json`
+   (`{"active": {"key", "message", "details"}}`) holds the current text. When
+   it names a key that `alerts.json` lists as active, that row shows its
+   `message` as the title and its `details` (`cause`, `since`, `remedy`) in
+   the thread; the row's id and time stay those of the episode, so a done or
+   ack mark is kept. This also gives a synthesized row its real text. A
+   missing or unfamiliar file changes nothing.
 4. **Benign states.** An alert whose `details.issues` are all `overlap`,
    `interrupted` or `incomplete` (a routine passing through a state, not
    failing) is never urgent, whatever the urgent rules say.
@@ -1960,7 +1977,9 @@ it with these defaults):
 
 Urgent rule keys (all keys of one rule must match; any rule makes an event
 urgent): `source` (the event's source, e.g. `gcal`), `kind`, `key_prefix`
-(alerts), `title_regex`, `starts_within_h` (calendar start time).
+(alerts), `title_regex`, `starts_within_h` (calendar start time). A list
+replaces the defaults, except that a `new-builtin:*` alert is urgent with any
+list (see [Stale and recovered alerts](#stale-and-recovered-alerts)).
 
 ### Thread order
 

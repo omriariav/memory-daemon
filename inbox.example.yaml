@@ -264,7 +264,9 @@ sources:
     # Rules that put an event in the Urgent section; an event matching any
     # rule is urgent. All keys inside one rule must match. Omit `urgent` for
     # the default (budget-hit:, connector:, attention:, invalid: and
-    # new-builtin: alerts).
+    # new-builtin: alerts). A new-builtin: alert is urgent whatever this list
+    # says, and for as long as it is active: it stands for the attention:
+    # alerts of the routines it stops.
     urgent:
       - {source: daemon, key_prefix: "budget-hit:"}
       - {source: daemon, key_prefix: "connector:"}

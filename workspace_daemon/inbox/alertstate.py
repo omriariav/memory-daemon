@@ -9,6 +9,11 @@ routine kind (maintenance routines included), and the daemon, not this
 module, decides what "recovered" means. A key that is still there is active
 even if the alert's wording changed.
 
+One alert, `new-builtin:cli`, changes its text while it stays active (a later
+refusal names another tool, and the daemon sends no second event). The daemon
+keeps that alert's current text in `state/alerts-builtin.json`
+(`{"active": {"key", "message", "details"}}`); `Recovery.current` reads it.
+
 Everything here is best effort. The live daemon may be a different code
 version, so a missing file, a read error or any unfamiliar shape means
 "unknown": `Recovery` answers False and the caller keeps only the age rule.
@@ -20,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ALERT_FILE = "alerts.json"
+LIVE_FILE = "alerts-builtin.json"
 MAX_BYTES = 1024 * 1024
 # The file is written before an alert is sent, so a file older than the alert
 # cannot say anything about it (a copy, a clock jump): slack in seconds.
@@ -56,7 +62,39 @@ class Recovery:
 
     def __init__(self, base_dir):
         self.path = Path(base_dir) / "state" / ALERT_FILE
+        self.live_path = Path(base_dir) / "state" / LIVE_FILE
         self._state = _UNSET
+        self._live = _UNSET
+
+    def _read_live(self):
+        """`(key, message, details)` from the daemon's record, or None."""
+        try:
+            with open(self.live_path, "rb") as handle:
+                data = handle.read(MAX_BYTES + 1)
+            if len(data) > MAX_BYTES:
+                return None
+            live = json.loads(data.decode("utf-8")).get("active")
+            key, message, details = (
+                live["key"], live["message"], live["details"])
+            if not (isinstance(key, str) and key
+                    and isinstance(message, str) and message.strip()
+                    and isinstance(details, dict)):
+                return None
+            return key, message, details
+        except Exception:  # noqa: BLE001 - missing, unreadable or unknown shape
+            return None
+
+    def current(self, key):
+        """`(message, details)` the daemon now gives the active alert `key`,
+        or None when it keeps no newer text than the alert's own event (every
+        key but the one above, an alert that is not active, an unknown
+        file)."""
+        if self._live is _UNSET:
+            self._live = self._read_live()
+        if (self._live is None or self._live[0] != key
+                or key not in self.active_since()):
+            return None
+        return self._live[1], self._live[2]
 
     def _read(self):
         """({active key: since epoch or None}, file mtime), or None when the

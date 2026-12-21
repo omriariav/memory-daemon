@@ -137,12 +137,15 @@ class CauseBase(unittest.TestCase):
 
 
 class AttentionCauseTest(CauseBase):
-    def fail(self, text, times=3):
+    def fail_runs(self, text, times=3):
+        # Named `fail` until issue 216. That replaced TestCase.fail, which
+        # assertEqual calls for lists and dicts (and assertIn always), so
+        # those assertions of this class wrote three log ticks and passed.
         for _ in range(times):
             self.log.tick(text)
 
     def test_expired_sign_in_names_its_cause(self):
-        self.fail(SIGN_IN)
+        self.fail_runs(SIGN_IN)
         self.assertEqual(self.check(), ["attention:slack-direct"])
         [event] = self.emitted()
         details = event["details"]
@@ -158,7 +161,7 @@ class AttentionCauseTest(CauseBase):
 
     def test_since_is_the_start_of_the_streak(self):
         self.log.tick()  # clean tick before the streak
-        self.fail(AUTH, times=2)
+        self.fail_runs(AUTH, times=2)
         first_start = self.log.t - 300  # the first failing tick
         self.log.tick(AUTH)
         self.check()
@@ -178,14 +181,14 @@ class AttentionCauseTest(CauseBase):
     def test_errors_before_the_streak_are_not_used(self):
         self.log.tick("tool returned an error: mcp__demo_srv__x (auth failed)")
         self.log.tick()  # clean: ends that streak
-        self.fail("tool returned an error: mcp__demo_srv__y")
+        self.fail_runs("tool returned an error: mcp__demo_srv__y")
         self.check()
         [event] = self.emitted()
         self.assertEqual(event["details"]["cause"], "tool_error")
         self.assertNotIn("auth", event["details"]["last_error"])
 
     def test_last_error_is_cut_and_id_free(self):
-        self.fail("failure for 99887766554433 " + "x " * 200)
+        self.fail_runs("failure for 99887766554433 " + "x " * 200)
         self.check()
         [event] = self.emitted()
         last = event["details"]["last_error"]
@@ -193,7 +196,7 @@ class AttentionCauseTest(CauseBase):
         self.assertNotIn("99887766554433", last)
 
     def test_tool_error_names_the_connector_for_overrides(self):
-        self.fail("tool returned an error: mcp__demo_srv__list_things")
+        self.fail_runs("tool returned an error: mcp__demo_srv__list_things")
         self.check()
         [event] = self.emitted()
         self.assertEqual(event["details"]["cause"], "tool_error")
@@ -210,32 +213,40 @@ class AttentionCauseTest(CauseBase):
                 "outcome": "error: " + self.BUILTIN}) + "\n")
 
     def test_a_new_builtin_is_one_alert_not_one_per_routine(self):
-        self.fail(self.BUILTIN)
+        self.fail_runs(self.BUILTIN)
         self.refuse(self.log.t)
-        self.assertEqual(self.check(), ["new-builtin:NewTool"])
+        self.assertEqual(self.check(), ["new-builtin:cli"])
         self.assertEqual(self.check(), [])
         # covered, so not recorded either
         self.assertEqual(list(json.loads(
             (self.base / "state" / "alerts.json").read_text())),
-            ["new-builtin:NewTool"])
+            ["new-builtin:cli"])
 
-    def test_a_routine_still_failing_after_the_builtin_alert_clears_alerts(self):
-        self.fail(self.BUILTIN)
+    def test_failures_the_builtin_alert_covered_stay_quiet_after_it_clears(self):
+        # Until issue 216 this test asserted the opposite: the first success
+        # anywhere cleared the built-in alert and the next check then sent
+        # `attention:` with the built-in cause for every routine with three
+        # failures, so the one alert was followed by one per routine.
+        self.fail_runs(self.BUILTIN)
         self.refuse(self.log.t)
-        self.check()
+        self.assertEqual(self.check(), ["new-builtin:cli"])
         path = self.base / "state" / "claude-usage.jsonl"
         with path.open("a") as handle:  # another routine's call succeeded
             handle.write(json.dumps({
                 "ts": stamp(self.log.t + 5), "tools": [], "outcome": "ok",
                 "total_cost_usd": 0.01}) + "\n")
+        self.assertEqual(self.check(), [])
+        self.assertEqual(json.loads(
+            (self.base / "state" / "alerts.json").read_text()), {})
+        # the routine fails again, for another reason: that is its own alert
+        self.log.tick("tool returned an error: mcp__demo_srv__list_things")
         self.assertEqual(self.check(), ["attention:slack-direct"])
         event = self.emitted()[-1]
-        self.assertEqual(event["title"],
-                         "slack-direct: Claude Code added a built-in tool")
-        self.assertEqual(event["details"]["cause"], "new_builtin")
+        self.assertEqual(event["title"], "slack-direct: connector tool error")
+        self.assertEqual(event["details"]["cause"], "tool_error")
 
     def test_a_new_builtin_does_not_cover_another_issue_of_the_routine(self):
-        self.fail(self.BUILTIN)
+        self.fail_runs(self.BUILTIN)
         self.refuse(self.log.t)
         covered = {"attention:a": ("a", {"cause": "new_builtin",
                                          "issues": ["3 failed runs in a row"]}),
@@ -248,7 +259,7 @@ class AttentionCauseTest(CauseBase):
         self.assertEqual(alerts._covered_by_builtin(covered), {"attention:a"})
 
     def test_unknown_error_keeps_the_old_title(self):
-        self.fail("something odd happened")
+        self.fail_runs("something odd happened")
         self.check()
         [event] = self.emitted()
         self.assertEqual(event["title"], "slack-direct needs attention: "

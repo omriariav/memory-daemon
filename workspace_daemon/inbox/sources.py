@@ -42,15 +42,23 @@ LOG_ERROR_LEAD_S = 900
 STDERR_TAIL = 200       # characters of stderr shown in an error
 STDERR_KEEP = 64 * 1024  # bytes of stderr kept while the child runs
 
+# The one alert that stands for others: while `new-builtin:` is active the
+# daemon sends no `attention:` for the routines it stops (see
+# alerts.builtin_conditions). So it is urgent whatever the config's `urgent`
+# list says (a list written before the alert existed does not name it), and it
+# does not age out of urgent while it is active.
+COVERING_ALERT_PREFIX = "new-builtin:"
+ALWAYS_URGENT_RULES = (
+    {"source": "daemon", "key_prefix": COVERING_ALERT_PREFIX},
+)
+
 # Alert keys that are urgent unless the config says otherwise.
 DEFAULT_URGENT_RULES = (
     {"source": "daemon", "key_prefix": "budget-hit:"},
     {"source": "daemon", "key_prefix": "connector:"},
     {"source": "daemon", "key_prefix": "attention:"},
     {"source": "daemon", "key_prefix": "invalid:"},
-    # Every Claude routine is refused at once (see alerts.builtin_conditions).
-    {"source": "daemon", "key_prefix": "new-builtin:"},
-)
+) + ALWAYS_URGENT_RULES
 
 # Run states a routine passes through without being at fault: an alert that
 # lists only these is never urgent (see docs/inbox.md, "Stale and recovered
@@ -451,7 +459,7 @@ def event_to_item(event, now, rules=DEFAULT_URGENT_RULES, gmail_account=0,
         if snippet:
             thread = [{"who": mail_from or "mail", "ts": ts, "text": snippet}]
     urgent = any(_rule_matches(r, event, kind, key, start_ts, now)
-                 for r in rules)
+                 for r in (*rules, *ALWAYS_URGENT_RULES))
     if source == "alert" and _benign_only(_alert_issues(details)):
         urgent = False
     if source == "memory":
@@ -678,16 +686,39 @@ def _alert_state(item, now, max_age_h, recovery):
     """Apply the alert rules to one alert item (see docs/inbox.md).
 
     Resolved (the daemon no longer lists the key as active): fyi, flagged `meta.resolved` so
-    the UI hides it unless asked. Older than `max_age_h`: fyi, not urgent.
+    the UI hides it unless asked. Older than `max_age_h`: fyi, not urgent,
+    except a `new-builtin:` alert the daemon lists as active: it covers the
+    `attention:` alerts of the routines it stops for as long as it is active,
+    so it stays urgent that long.
     """
     key = item["meta"].get("key", "")
     if key and recovery.resolved(key, item["ts"]):
         item = dict(item, section="fyi", urgency="digest",
                     meta=dict(item["meta"], resolved=True))
     elif (item["section"] == "urgent"
-          and now - item["ts"] > float(max_age_h) * 3600):
+          and now - item["ts"] > float(max_age_h) * 3600
+          and not (key.startswith(COVERING_ALERT_PREFIX)
+                   and key in recovery.active_since())):
         item = dict(item, section="fyi", urgency="digest")
     return item
+
+
+def _current_text(item, event, key, recovery, now, rules, gmail_account):
+    """`(item, event)` of an active alert with the text the daemon gives it
+    now, when that is newer than its event (`Recovery.current`): the title
+    and the details change, the id and the time do not."""
+    current = recovery.current(key)
+    if current is None:
+        return item, event
+    message, details = current
+    old = event.get("details") if isinstance(event.get("details"), dict) \
+        else {}
+    newer = dict(event, title=message, details=dict(old, **details, key=key))
+    try:
+        reworded = event_to_item(newer, now, rules, gmail_account)
+    except (itm.ItemError, TypeError, ValueError):
+        return item, event
+    return (item, event) if reworded is None else (reworded, newer)
 
 
 def _with_thread(item, event, key, since, runlog, now, item_id=None):
@@ -812,6 +843,9 @@ def load_events(base_dir, now=None, window_h=DEFAULT_WINDOW_H,
         alerts[key] = found
         episode[key] = f"events:alert-active:{key}@{int(since)}"
     for key, (item, event) in alerts.items():
+        if key in active:
+            item, event = _current_text(item, event, key, recovery, now,
+                                        rules, gmail_account)
         item = _with_thread(item, event, key, active.get(key, item["ts"]),
                             runlog, now, episode.get(key))
         rows.append(_alert_state(item, now, alert_max_age_h, recovery))
@@ -1210,8 +1244,9 @@ def make_units(settings, base_dir):
     for src in settings["sources"]:
         if src["type"] == "events":
             def watch(src=src):
-                files = events_files(base_dir) + [os.path.join(
-                    str(base_dir), "state", "alerts.json")]
+                files = events_files(base_dir) + [
+                    os.path.join(str(base_dir), "state", name)
+                    for name in ("alerts.json", "alerts-builtin.json")]
                 if src.get("email_require_label"):
                     files += sorted(glob.glob(os.path.join(
                         str(base_dir), "routines", "*.yaml")))

@@ -368,11 +368,15 @@ class AlertsTest(unittest.TestCase):
         log.with_suffix(".bak").rename(log)
         self.assertEqual(self.check(), [])
 
+    # The rows of these tests carry no `cli`, `mcp` or `init` field: they
+    # read as rows written before the bridge logged them, where an `ok`
+    # clears a refusal. tests/test_alert_builtin.py covers the rows of today.
     REFUSED = "error: unexpected built-in tool(s) visible: "
+    BUILTIN = "new-builtin:cli"
 
     def test_a_new_builtin_alerts_at_the_first_refusal_and_once(self):
         self.spend(0, ts="2026-03-10T18:00:00Z", outcome=self.REFUSED + "NewTool")
-        self.assertEqual(self.check(), ["new-builtin:NewTool"])
+        self.assertEqual(self.check(), [self.BUILTIN])
         self.spend(0, routine="beta", ts="2026-03-10T18:15:00Z",
                    outcome=self.REFUSED + "NewTool")
         self.assertEqual(self.check(), [])  # quiet while it holds
@@ -382,7 +386,7 @@ class AlertsTest(unittest.TestCase):
             "Claude Code added built-in NewTool; Claude routines are paused "
             "until it is reviewed")
         details = event["details"]
-        self.assertEqual(details["key"], "new-builtin:NewTool")
+        self.assertEqual(details["key"], self.BUILTIN)
         self.assertEqual(details["cause"], "new_builtin")
         self.assertEqual(details["tools"], ["NewTool"])
         self.assertEqual(details["since"], "2026-03-10T18:00:00Z")
@@ -392,19 +396,19 @@ class AlertsTest(unittest.TestCase):
 
     def test_a_new_builtin_clears_on_a_success_and_can_alert_again(self):
         self.spend(0, ts="2026-03-10T18:00:00Z", outcome=self.REFUSED + "NewTool")
-        self.assertEqual(self.check(), ["new-builtin:NewTool"])
+        self.assertEqual(self.check(), [self.BUILTIN])
         # a failure of another kind says nothing about the tool
         self.spend(0, ts="2026-03-10T18:10:00Z",
                    outcome="error: claude run timed out after 180s")
         self.assertEqual(self.check(), [])
-        self.assertIn("new-builtin:NewTool", json.loads(
+        self.assertIn(self.BUILTIN, json.loads(
             (self.base / "state" / "alerts.json").read_text()))
         self.spend(0.01, ts="2026-03-10T18:20:00Z")  # ok: the tool is hidden
         self.assertEqual(self.check(), [])
         self.assertEqual(json.loads(
             (self.base / "state" / "alerts.json").read_text()), {})
         self.spend(0, ts="2026-03-10T18:30:00Z", outcome=self.REFUSED + "NewTool")
-        self.assertEqual(self.check(), ["new-builtin:NewTool"])
+        self.assertEqual(self.check(), [self.BUILTIN])
 
     def test_a_refusal_older_than_the_last_success_is_no_alert(self):
         self.spend(0, ts="2026-03-10T18:00:00Z", outcome=self.REFUSED + "NewTool")
@@ -415,7 +419,7 @@ class AlertsTest(unittest.TestCase):
     def test_several_new_builtins_are_one_alert(self):
         self.spend(0, ts="2026-03-10T18:00:00Z",
                    outcome=self.REFUSED + "ZetaTool, AlphaTool")
-        self.assertEqual(self.check(), ["new-builtin:AlphaTool+ZetaTool"])
+        self.assertEqual(self.check(), [self.BUILTIN])
         [event] = self.emitted()
         self.assertIn("built-in AlphaTool, ZetaTool;", event["title"])
         self.assertEqual(event["details"]["tools"], ["AlphaTool", "ZetaTool"])
@@ -423,11 +427,11 @@ class AlertsTest(unittest.TestCase):
     def test_a_name_that_is_not_a_tool_name_stays_out_of_the_alert(self):
         self.spend(0, ts="2026-03-10T18:00:00Z",
                    outcome=self.REFUSED + "bad name\x1b[31m, ../x, Fine_1")
-        self.assertEqual(self.check(), ["new-builtin:Fine_1"])
+        self.assertEqual(self.check(), [self.BUILTIN])
         self.spend(0.01, ts="2026-03-10T18:05:00Z")
         self.check()
         self.spend(0, ts="2026-03-10T18:10:00Z", outcome=self.REFUSED + "a b")
-        self.assertEqual(self.check(), ["new-builtin:unknown"])
+        self.assertEqual(self.check(), [self.BUILTIN])
         title = self.emitted()[-1]["title"]
         self.assertIn("built-in tool (name unreadable);", title)
         self.assertNotIn("a b", title)
@@ -435,7 +439,7 @@ class AlertsTest(unittest.TestCase):
 
     def test_unreadable_usage_log_does_not_clear_a_new_builtin(self):
         self.spend(0, ts="2026-03-10T18:00:00Z", outcome=self.REFUSED + "NewTool")
-        self.assertEqual(self.check(), ["new-builtin:NewTool"])
+        self.assertEqual(self.check(), [self.BUILTIN])
         log = self.base / "state" / "claude-usage.jsonl"
         log.rename(log.with_suffix(".bak"))
         log.mkdir()

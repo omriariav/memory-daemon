@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import os
@@ -1888,6 +1889,288 @@ class BuiltinAllowlistTest(BridgeBase):
         self.assertTrue(all(listed))  # never empty: see NO_TOOLS_NOTE
         self.assertFalse(set(listed) & set(
             claude_bridge.DEFAULT_DISALLOWED_TOOLS.split(",")))
+
+
+class UsageConditionsTest(BridgeBase):
+    """The usage log says how the CLI was started (`cli`, `mcp`) and whether
+    its init event showed only reviewed built-ins (`init`), whatever the
+    run's outcome: alerts.builtin_conditions decides on them (issue 216)."""
+
+    def call(self, **kw):
+        kw.setdefault("base_dir", self.base)
+        kw.setdefault("connect_delay", 0)
+        kw.setdefault("attempts", 1)
+        return claude_bridge.call_tools(SECRET_PROMPT, {TOOL_A: {}}, **kw)
+
+    def last(self):
+        return self.usage_lines()[-1]
+
+    def test_a_successful_run_names_its_cli_its_servers_and_the_check(self):
+        self.stream(good_stream())
+        self.call()
+        entry = self.last()
+        self.assertEqual(entry["outcome"], "ok")
+        self.assertEqual(entry["init"], "ok")
+        self.assertEqual(entry["mcp"], "default")
+        self.assertEqual(entry["cli"], claude_bridge.cli_id(self.stub))
+        self.assertRegex(entry["cli"], r"^[0-9a-f]{8}$")
+        self.assertNotIn(str(self.root), json.dumps(entry))  # no path
+
+    def test_a_failure_that_got_past_the_check_still_says_so(self):
+        cases = {
+            "missing_results": init() + result(),
+            "error: tool returned an error: " + TOOL_A: (
+                init() + tool_use("t1", TOOL_A)
+                + tool_result("t1", "boom", is_error=True) + result()),
+            "error: claude run failed: result subtype error_max_turns": (
+                init() + result(subtype="error_max_turns", is_error=True)),
+            "error: claude stream had no final result event": init(),
+        }
+        for outcome, stream in cases.items():
+            with self.subTest(outcome=outcome):
+                self.stream(stream)
+                with contextlib.suppress(claude_bridge.BridgeError):
+                    self.call()
+                self.assertEqual(self.last()["outcome"], outcome)
+                self.assertEqual(self.last()["init"], "ok")
+
+    def test_a_cli_that_exits_non_zero_after_a_clean_init_says_so(self):
+        self.stream(good_stream())
+        (self.stub_dir / "exit").write_text("3")
+        with self.assertRaises(claude_bridge.BridgeError):
+            self.call()
+        self.assertEqual(self.last()["outcome"],
+                         "error: claude exited with code 3")
+        self.assertEqual(self.last()["init"], "ok")
+
+    def test_a_refused_run_carries_no_proof(self):
+        self.stream(good_stream().replace('"Grep"]', '"Grep", "NewTool"]', 1))
+        with self.assertRaises(claude_bridge.BridgeError):
+            self.call()
+        entry = self.last()
+        self.assertIn(claude_bridge.UNEXPECTED_BUILTIN_ERROR, entry["outcome"])
+        self.assertNotIn("init", entry)
+        self.assertEqual((entry["mcp"], entry["cli"]),
+                         ("default", claude_bridge.cli_id(self.stub)))
+
+    def test_an_unreviewed_builtin_behind_another_failure_is_no_proof(self):
+        # the run fails before the init check is reached
+        self.stream(good_stream().replace('"Grep"]', '"Grep", "NewTool"]', 1))
+        (self.stub_dir / "exit").write_text("3")
+        with self.assertRaises(claude_bridge.BridgeError):
+            self.call()
+        self.assertEqual(self.last()["outcome"],
+                         "error: claude exited with code 3")
+        self.assertNotIn("init", self.last())
+
+    def test_an_init_event_that_does_not_list_its_tools_is_no_proof(self):
+        for tools in ("absent", None, {}, [1], ["Read", None]):
+            with self.subTest(tools=tools):
+                event = {"type": "system", "subtype": "init", "tools": tools}
+                if tools == "absent":
+                    del event["tools"]
+                self.stream(good_stream().replace(init(), line(event), 1))
+                self.call()  # the check itself still lets the run through
+                self.assertEqual(self.last()["outcome"], "ok")
+                self.assertNotIn("init", self.last())
+
+    def test_no_init_event_a_bad_stream_and_a_timeout_are_no_proof(self):
+        self.stream(good_stream().replace(init(), "", 1))
+        with self.assertRaises(claude_bridge.BridgeError):
+            self.call()
+        self.assertNotIn("init", self.last())
+        self.stream(init() + "not json\n" + result())
+        with self.assertRaises(claude_bridge.BridgeError):
+            self.call()
+        self.assertNotIn("init", self.last())
+        (self.stub_dir / "sleep").write_text("")
+        self.stream(good_stream())
+        with self.assertRaises(claude_bridge.BridgeError):
+            self.call(timeout=1)
+        self.assertNotIn("init", self.last())
+        self.assertEqual(self.last()["cli"], claude_bridge.cli_id(self.stub))
+
+    def test_every_init_event_of_the_stream_must_be_clean(self):
+        dirty = line({"type": "system", "subtype": "init",
+                      "tools": ["Read", "NewTool"]})
+        self.assertTrue(claude_bridge._init_passed(
+            [json.loads(init()), json.loads(init())]))
+        self.assertFalse(claude_bridge._init_passed(
+            [json.loads(init()), json.loads(dirty)]))
+        self.assertFalse(claude_bridge._init_passed([]))
+        self.assertTrue(claude_bridge._init_passed([json.loads(line(
+            {"type": "system", "subtype": "init",
+             "tools": ["Read", "mcp__srv_a__list"]}))]))
+
+    def test_the_servers_a_run_loads_are_named(self):
+        self.stream(init() + result(text="x"))
+        claude_bridge.complete("p", model="sonnet", base_dir=self.base)
+        self.assertEqual(self.last()["mcp"], "default")
+        claude_bridge.complete("p", model="sonnet", base_dir=self.base,
+                               strict_mcp=True)
+        self.assertEqual(self.last()["mcp"], "none")
+        self.stream(good_stream())
+        path = self.root / "mcp.json"
+        path.write_text('{"mcpServers": {}}')
+        os.chmod(path, 0o600)
+        self.call(mcp_config=str(path))
+        named = self.last()["mcp"]
+        self.assertRegex(named, r"^config:[0-9a-f]{8}$")
+        self.call(mcp_config_bytes=b'{"mcpServers": {}}')
+        self.assertEqual(self.last()["mcp"], named)
+
+    def config_run(self, servers, stream=None):
+        self.stream(good_stream() if stream is None else stream)
+        self.call(mcp_config_bytes=json.dumps(
+            {"mcpServers": servers}).encode("utf-8"))
+        return self.last()
+
+    def test_a_config_is_named_by_the_servers_it_loads(self):
+        # two routines with different servers are not the same kind of run
+        first = {"command": "/opt/tools/first-server", "args": ["--port=4111"],
+                 "env": {"TOKEN_VALUE": "env-mark-value-0003"}}
+        second = {"type": "http", "url": "https://mcp.example.invalid/second",
+                  "headers": {"X-Mark": "header-mark-value-0004"}}
+        one = self.config_run({"srv_a": first})["mcp"]
+        other = self.config_run({"srv_b": second})["mcp"]
+        both = self.config_run({"srv_a": first, "srv_b": second})["mcp"]
+        for value in (one, other, both):
+            self.assertRegex(value, r"^config:[0-9a-f]{8}$")
+        self.assertEqual(len({one, other, both}), 3)
+        # the names only: another definition, another order, the same kind
+        self.assertEqual(self.config_run({"srv_a": second})["mcp"], one)
+        self.assertEqual(
+            self.config_run({"srv_b": first, "srv_a": second})["mcp"], both)
+        logged = (self.base / "state" / "claude-usage.jsonl").read_text()
+        for private in ("first-server", "4111", "TOKEN_VALUE",
+                        "env-mark-value-0003", "example.invalid",
+                        "header-mark-value-0004", "srv_a", "srv_b"):
+            self.assertNotIn(private, logged)
+
+    def test_one_server_of_a_config_is_that_servers_name(self):
+        path = self.root / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {
+            "srv_a": {"command": "a"}, "srv_b": {"command": "b"}}}))
+        os.chmod(path, 0o600)
+        self.stream(good_stream())
+        self.call(mcp_config_bytes=claude_bridge.read_mcp_server(
+            str(path), "srv_a"))
+        self.assertEqual(self.last()["mcp"],
+                         self.config_run({"srv_a": {}})["mcp"])
+
+    def test_a_config_whose_names_cannot_be_read_names_none(self):
+        for unreadable in (b"not json", b"[]", b'"text"', b"7", b"\xff",
+                           b'{"servers": {}}', b'{"mcpServers": ["srv_a"]}',
+                           b"[" * 100000, None):
+            with self.subTest(config=(unreadable or b"")[:20]):
+                self.assertEqual(
+                    claude_bridge.mcp_config_id(unreadable), "config")
+
+    def servers_stream(self, *listed, tools=("ToolSearch", "Read")):
+        event = {"type": "system", "subtype": "init", "tools": list(tools),
+                 "mcp_servers": list(listed)}
+        return good_stream().replace(init(), line(event), 1)
+
+    def test_a_config_run_says_which_of_its_servers_connected(self):
+        """A server that is configured and fails to connect attaches none of
+        its tools: the run shows less than the one alerts compares it to."""
+        up = lambda name: {"name": name, "status": "connected"}  # noqa: E731
+        entry = self.config_run({"srv_a": {}, "srv_b": {}}, self.servers_stream(
+            up("srv_a"), {"name": "srv_b", "status": "failed"}))
+        self.assertEqual(entry["init"], "ok")
+        self.assertEqual(len(entry["attached"]), 1)
+        self.assertRegex(entry["attached"][0], r"^[0-9a-f]{8}$")
+        both = self.config_run({"srv_a": {}, "srv_b": {}}, self.servers_stream(
+            up("srv_b"), up("srv_a")))["attached"]
+        self.assertEqual(len(both), 2)
+        self.assertEqual(both, sorted(both))
+        self.assertIn(entry["attached"][0], both)
+        # any status but `connected` is a server that is not proven attached
+        for status in ("pending", "needs-auth", "disabled", "Connected", ""):
+            with self.subTest(status=status):
+                self.assertNotIn("attached", self.config_run(
+                    {"srv_a": {}}, self.servers_stream(
+                        {"name": "srv_a", "status": status})))
+
+    def test_a_refused_run_says_which_servers_connected(self):
+        self.stream(self.servers_stream(
+            {"name": "srv_a", "status": "connected"},
+            tools=("Read", "NewTool")))
+        with self.assertRaises(claude_bridge.BridgeError):
+            self.call(mcp_config_bytes=b'{"mcpServers": {"srv_a": {}}}')
+        entry = self.last()
+        self.assertIn(claude_bridge.UNEXPECTED_BUILTIN_ERROR, entry["outcome"])
+        self.assertEqual(len(entry["attached"]), 1)
+
+    def test_an_init_event_that_does_not_list_its_servers_says_nothing(self):
+        self.assertNotIn("attached", self.config_run({"srv_a": {}}))
+        for listed in ("srv_a", {"srv_a": "connected"}, None, 7):
+            with self.subTest(listed=listed):
+                event = {"type": "system", "subtype": "init",
+                         "tools": ["Read"], "mcp_servers": listed}
+                self.assertNotIn("attached", self.config_run(
+                    {"srv_a": {}},
+                    good_stream().replace(init(), line(event), 1)))
+        for row in ("srv_a", {"name": "srv_a"}, {"status": "connected"},
+                    {"name": 7, "status": "connected"},
+                    {"name": "srv_a", "status": True}):
+            with self.subTest(row=row):
+                self.assertNotIn("attached", self.config_run(
+                    {"srv_a": {}}, self.servers_stream(
+                        {"name": "srv_b", "status": "connected"}, row)))
+        # a server must be connected in every init event of the stream
+        up = {"name": "srv_a", "status": "connected"}
+        events = [json.loads(self.servers_stream(up).splitlines()[0])] * 2
+        self.assertEqual(len(claude_bridge._attached_servers(events)), 1)
+        events[1] = {"type": "system", "subtype": "init", "tools": []}
+        self.assertIsNone(claude_bridge._attached_servers(events))
+        self.assertIsNone(claude_bridge._attached_servers([]))
+
+    def test_the_users_own_connectors_are_not_listed(self):
+        # without a config the servers are the user's, signed in or not for
+        # reasons of their own: the row says `default` and nothing more
+        self.stream(self.servers_stream(
+            {"name": "srv_a", "status": "connected"}))
+        self.call()
+        self.assertEqual(self.last()["mcp"], "default")
+        self.assertNotIn("attached", self.last())
+
+    def test_the_cli_is_the_path_not_what_it_points_at(self):
+        # an update behind the same path is the same CLI; another path is not
+        link = self.root / "link"
+        link.symlink_to(self.stub)
+        self.assertNotEqual(claude_bridge.cli_id(link),
+                            claude_bridge.cli_id(self.stub))
+        self.assertEqual(claude_bridge.cli_id(str(self.stub)),
+                         claude_bridge.cli_id(self.stub))
+        self.stream(good_stream())
+        with mock.patch.dict(os.environ,
+                             {"WORKSPACE_DAEMON_CLAUDE_BIN": str(link)}):
+            self.call()
+        self.assertEqual(self.last()["cli"], claude_bridge.cli_id(link))
+
+    def test_a_call_refused_before_it_starts_logs_nothing(self):
+        (self.base / "state").mkdir()
+        (self.base / "state" / "PAUSED").write_text("x\n")
+        with self.assertRaises(claude_bridge.PausedError):
+            self.call()
+        self.assertFalse((self.base / "state" / "claude-usage.jsonl").exists())
+
+    def test_the_log_and_the_alert_agree(self):
+        """Rows the bridge writes, read back by the alert: refused, then a
+        run that fails after the check."""
+        from workspace_daemon import alerts
+        self.stream(good_stream().replace('"Grep"]', '"Grep", "NewTool"]', 1))
+        with self.assertRaises(claude_bridge.BridgeError):
+            self.call()
+        usage = lambda: claude_bridge.recent_usage(self.base)  # noqa: E731
+        self.assertEqual(list(alerts.builtin_conditions(usage())),
+                         [alerts.BUILTIN_ALERT])
+        self.stream(init() + result())
+        with self.assertRaises(claude_bridge.BridgeError):
+            self.call()
+        self.assertEqual(self.last()["outcome"], "missing_results")
+        self.assertEqual(alerts.builtin_conditions(usage()), {})
 
 
 if __name__ == "__main__":
