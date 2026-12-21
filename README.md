@@ -197,8 +197,9 @@ ids exactly, so none of these merge. Two things keep them from piling up:
 - **Open items are offered.** For a `slack` or `slack_mcp` item the runner
   lists the open todos and pending decisions whose source ids start with
   `slack:<same channel>:`, created or updated in the last 14 days (newest
-  first, at most 8; open means no entry follows them; entries tagged with the
-  personal tag are never listed). Each shows its id, type, title, due date and
+  first, at most 8; open as the store counts it, see
+  [When a todo counts as open](#when-a-todo-counts-as-open); entries tagged
+  with the personal tag are never listed). Each shows its id, type, title, due date and
   a one-line body excerpt, fenced as untrusted data in the extraction prompt.
   The lookup reads the store files; any failure offers nothing. The item's own
   anchor (and its `:auto` id) is not offered, and a reply-anchored item is
@@ -225,6 +226,54 @@ ids exactly, so none of these merge. Two things keep them from piling up:
   date, adds no second row.
   The store has no verb that only adds a source id to an existing entry, so
   the new source id is not recorded on it.
+
+### When a todo counts as open
+
+The store does not write a status into a `todo` or `pending-decision` entry:
+it derives it from the entries that link to the item. The daemon needs the
+same answer before it writes (which id to capture under, whether the store
+will refuse the add, which open items to show the model, whether a Google
+task is done), so it applies the store's rule itself, in one place
+(`memory_sink.open_item_ids`):
+
+- An item is resolved only by an entry that links to it **directly** and
+  closes it. Nothing reached through another entry settles it.
+- A follower closes the item when it names it in `closes`, `drops` or
+  `replaces`, whatever its type. A follower that states such outcomes closes
+  only the items it names: its plain `follows` to another open item closes
+  nothing.
+- Otherwise the follower closes the item when it is a `decision`, `todo`,
+  `note`, `event` or `achievement`, or has the item's own type (a newer
+  pending decision replaces a pending decision).
+- A `meeting`, `1on1`, `hiring`, `incident`, `feedback` or `summary` entry
+  after the item, and a pending decision after a todo, leave it **open**.
+- Followers in a shared graph and summary entries count like any other. A
+  follower that was removed no longer counts.
+
+Every reader uses that one rule: the hand-logged guard and the extra source
+ids of a capture (`capture_guard`, `linkable_extra_source_ids`), the self-link
+guard, the open items offered to a Slack extraction and its `duplicate_of`
+check, the routing of a chat-day or thread whose todo later entries follow,
+the Google Tasks sync, the Fibery export (both read the same loader) and the
+open threads of a person brief.
+
+`tests/test_memory_open_rule_cli_contract.py` seeds a scratch store, asks the
+real store CLI which items are open (`memory open`) and compares, for every
+follower type and link field. It needs a store checkout (a sibling of this
+repo, or `MEMORY_DAEMON_STORE_REPO=<path>`), so CI skips it: run it after
+updating the store checkout.
+
+**An older store checkout.** Until its "Open items resolve only from a direct
+closer" change, the store counted an item resolved once any entry followed
+it. The daemon cannot tell which rule a checkout applies without running it,
+so it always applies the current one. Against an older checkout the two
+disagree on an item that only a meeting, summary or pending decision follows
+(open for the daemon, resolved for that store). Nothing is refused or parked
+because of it: such an item is offered to the model as open, an extra source
+id it carries is not linked, a capture of another type under its source id is
+written beside it instead of becoming its outcome, its Google task stays open
+and it can be exported to Fibery. The contract test fails on such a checkout;
+update the checkout.
 
 ## Requirements
 
@@ -744,7 +793,13 @@ Open Google tasks are imported from the selected lists; new open memory todos
 on or after the required `outbound_since` boundary are created in the outbound
 list. Title, notes, due date, and completion state synchronize in both
 directions. Google completion creates a following memory note, while memory
-resolution completes the Google task. Historical completed Google tasks are
+resolution completes the Google task. A todo is resolved as the store counts
+it (see [When a todo counts as open](#when-a-todo-counts-as-open)): one that
+only a meeting or a summary follows is still open, and its Google task stays
+open. A linked task that an earlier version completed for such a todo is
+reported as a conflict (`task was reopened on one side`), since the two sides
+now differ: close the todo with a note that follows it, or reopen the task.
+Historical completed Google tasks are
 not imported during bootstrap. A configured `exclude_tags` match is an ongoing
 opt-out: even an already-linked entry is skipped without changing either side.
 A still-open Google task whose linked memory entry is no longer a `todo` (for
@@ -1085,7 +1140,9 @@ no write. Logs carry counts and block ids only, never task text or the secret.
 writes to an external system, so it is narrow by design. It exports at most
 `max_per_run` (default 5) open `todo` entries to an inbox section of the same
 Fibery document the inbound routine reads. Selection (all required): type
-`todo` and unresolved; `owner_slug` (required) among the entry's `people` and no
+`todo` and unresolved (as the store counts it, see
+[When a todo counts as open](#when-a-todo-counts-as-open): a todo that only a
+meeting follows is still open); `owner_slug` (required) among the entry's `people` and no
 `no-owner-action` tag (the sink only keeps a `todo` when the owner is
 affirmed); date on or after `outbound_since` (required, quoted `YYYY-MM-DD`); a
 source id starting with one of `from_sources` (default `slack:`, `mila:`;
@@ -1564,7 +1621,9 @@ memory:
   domain only.
 - **Brief.** One no-tools `llm.analyze` call (default `haiku`) turns the
   structured facts into 3-6 lines: role, team, first meeting (entry id and
-  date), open threads (entry ids). Output citing an entry id that was not in
+  date), open threads (entry ids of the person's todos and pending decisions
+  that the store counts open, see
+  [When a todo counts as open](#when-a-todo-counts-as-open)). Output citing an entry id that was not in
   the facts is rejected and replaced by a plain brief assembled from the facts.
   With no profile data and at most one cited entry, no model is called.
 - **Write.** `add --type note --title "Person brief: <name>" --people <slug>
@@ -2555,13 +2614,13 @@ id>:<YYYY-MM-DD>:<digest>` (`<digest>` is the part of the candidate id after
 the todo's id). The source id is distinct from the chat-day's and stable for
 that version of the day.
 
-Once an outcome follows the todo, the store counts the todo resolved, and an
+Once an outcome closes the todo, the store counts the todo resolved, and an
 add under the chat-day's id would rewrite that todo in place. So the sink looks
 in the **store** (not the ledger, which may be missing a row after a crash or an
 operator edit) before every capture of a chat-day: when the chat-day id (or its
 derived `:auto` id) anchors a todo / pending decision that an entry follows, the
 capture goes down the `follows` chain to its **leaf**, an entry that nothing
-follows (never to an entry that is itself resolved, such as an outcome that was
+follows (never to an entry the chain has moved past, such as an outcome that was
 retyped to a todo and then followed). The newest leaf (by `updated`, then
 `date`) that carries `<chat-day>:<suffix>` is refreshed in place under its own
 source id, so a day stays one entry across versions. A refresh **replaces that
@@ -2571,10 +2630,29 @@ an entry logged some other way (a hand-logged follower), the capture is created
 under the candidate's versioned id, following that leaf (or the deepest entry
 dated no later than the capture, since the store refuses a newer `--follows`
 target). The walk is cheap: one store scan finds the anchored todos (the plain
-and the `:auto` id together), one finds their followers and each further level
-costs one more; an entry dated after the capture counts as a follower but is
+and the `:auto` id together), one finds their followers, each further level
+costs one more and one last scan tells which of the chain's todos are still
+open; an entry dated after the capture counts as a follower but is
 not walked past (and is never refreshed); and a chain deeper than 10 levels
 creates a versioned entry following the deepest entry seen, with a log line.
+
+Not every follower closes a todo (see
+[When a todo counts as open](#when-a-todo-counts-as-open)): when the outcome
+entry is a `meeting`, an `incident` or a pending decision, say, the todo is
+still open in the store although the chain has moved on. The capture still
+goes down the chain, so the day stays one entry, and it also names in
+`--follows` the todos / pending decisions of the chain that no entry closed
+and that sit **above** the entry it writes: the ones that entry already
+descends from. A capture of a closing type then settles them, as the outcome
+re-add does for a todo that nothing follows yet; a capture of another type
+leaves them open, which is what the store says about them. The log line reads
+`also following <id> (still open: no entry closed it)`. An open item beside or
+below the written entry is never named (a reply captured again must not
+follow a todo raised after it: the store refuses a link to an entry that
+follows the one being written, or that is dated after it), nor is any when an
+entry outside the chain carries the id the capture is sent under. An open
+entry at the end of the chain is never named either: the store refuses an add
+that would rewrite it, and the outcome re-add follows it.
 The ledger row's `memory_thread_source_id` stays the chat-day id. If
 the store refuses the outcome add as well, the candidate is parked (see
 `memory.max_error_attempts`) instead of retrying forever.
@@ -2613,8 +2691,8 @@ the named `open_todo_anchor` refusal.
 
 The owner's manual Chat follow-up todo (`gmail:<thread id>:followup-open`) is
 never touched by an ordinary capture: it is never the leaf to refresh or the
-entry a capture follows (a follows link would close it). It still counts as
-settling the todo it follows, so the next ordinary capture of the thread
+entry a capture follows (a follows link could close it). It is a todo, so it
+closes the todo it follows, and the next ordinary capture of the thread
 creates `gmail:<thread id>:<message id>` following the thread's newest other
 chain entry (the todo itself when there is none), and the follow-up stays open.
 
