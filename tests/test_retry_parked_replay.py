@@ -221,6 +221,31 @@ class SlackReplayTest(SlackCase):
         self.assertEqual(self.captured_in_last_run(), [ITEM_ID])
         self.assertEqual(self.ledger()[ITEM_ID]["memory"], "created")
 
+    def test_a_hold_keeps_the_mark_and_the_row_is_offered_again(self):
+        # A budget or pause stop in the memory step rewrites the row as held:
+        # not a failure, and the retry that was asked for is still owed.
+        spec = self.spec()
+        self.park(spec, ITEM_ID)
+        self.retry(spec, ITEM_ID)
+        mark = self.ledger()[ITEM_ID][replay.MARK]
+        self.clock[0] += HOUR
+        with mock.patch.object(
+                memory_sink, "capture",
+                side_effect=claude_bridge.PausedError("paused")):
+            runner.run(self.base, [spec])
+        row = self.ledger()[ITEM_ID]
+        self.assertTrue(row["memory_held"])
+        self.assertNotIn("memory_error", row)
+        self.assertEqual(row[replay.MARK], mark)
+        self.assertIn(replay.FIELD, row)
+        self.assertEqual(self.cursor(spec), self.utc_now())  # holds no cursor
+        del self.failing[ITEM_ID]
+        self.run_once(spec)
+        self.assertEqual(self.captured_in_last_run(), [ITEM_ID])
+        row = self.ledger()[ITEM_ID]
+        self.assertEqual(row["memory"], "created")
+        self.assertNotIn(replay.MARK, row)
+
     def test_a_read_that_fails_keeps_the_row_marked_and_the_cursor_free(self):
         spec = self.spec()
         self.park(spec, ITEM_ID)
