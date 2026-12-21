@@ -16,7 +16,7 @@ from pathlib import Path
 import yaml
 
 from . import state
-from .memory_sink import _commit_store
+from .memory_sink import _commit_store, open_item_ids
 from .shell import gws_bin, npx_bin
 from .time_utils import is_rfc3339_instant
 
@@ -132,6 +132,18 @@ def _frontmatter(path):
 
 
 def _load_memory_entries(store):
+    """The private graph's entries by id, each with `resolved`.
+
+    `resolved` is the store's own rule for a todo (memory_sink.open_item_ids,
+    the one rule the daemon applies everywhere): only an entry that follows
+    the todo directly and closes it resolves it (a decision, note, todo,
+    event or achievement, or one that names it in `closes`, `drops` or
+    `replaces`). A todo followed only by a meeting, say, is still open, so
+    its Google task is not completed. A follower in a shared graph or among
+    the summaries counts, as it does in the store. Every entry is judged as
+    a todo: the sync reads `resolved` only for a todo and for an entry it is
+    about to turn back into one (`reclassify_non_todo`).
+    """
     root = Path(store) / "memory" / "entries"
     entries = {}
     if not root.exists():
@@ -154,13 +166,16 @@ def _load_memory_entries(store):
             ],
             "follows": [str(value) for value in (data.get("follows") or [])],
         }
-    resolved = {
-        earlier
-        for entry in entries.values()
-        for earlier in entry["follows"]
-    }
+    try:
+        still_open = open_item_ids(
+            store, {entry_id: "todo" for entry_id in entries})
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise RuntimeError(
+            "cannot read the memory store to tell which todos are open: "
+            f"{getattr(exc, 'store_path', '') or type(exc).__name__}"
+        ) from exc
     for entry in entries.values():
-        entry["resolved"] = entry["id"] in resolved
+        entry["resolved"] = entry["id"] not in still_open
     return entries
 
 
