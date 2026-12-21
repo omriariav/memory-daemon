@@ -36,6 +36,13 @@ def item(i, section="needs_reply", source="slack", actions=("reply",),
     return itm.make_item(**base)
 
 
+def now():
+    """`time.time()`, looked up on every call. InboxStore binds its default
+    clock when it is imported, so a store in a test under `at_noon` needs
+    this one, or a snooze set at "noon" is over by the real evening."""
+    return time.time()
+
+
 def at_noon():
     """A patch of `time.time`, for the rows a test makes and for the app
     alike: the real clock, moved to noon of the local day.
@@ -93,7 +100,7 @@ async def until(pilot, cond, tries=100, step=0.05):
 
 def make_app(rows, store=None, delay=0.0, undo_s=0.15, name="events",
              actions=None, **kw):
-    store = store or InboxStore(None)
+    store = store or InboxStore(None, clock=now)
     kw.setdefault("settings", dict(DEFAULTS))
     actions = actions or FakeActions(store=store, draft_delay=0)
     return InboxApp(Fixed(rows, delay, name), store, actions, undo_s=undo_s,
@@ -539,7 +546,7 @@ class FeedUiTest(unittest.IsolatedAsyncioTestCase):
         cfg_rules = [{"routine": "cal", "kind": "rsvp", "action": "hide"}]
         rows = [feed_item(1, "sheet-watch", "change"),
                 feed_item(2, "cal", "update")]
-        store = InboxStore(None)
+        store = InboxStore(None, clock=now)
         rule = feedrules.new_ui_rule(
             from_row(rows[0]), "routine", "hide", None, time.time())
         store.add_feed_rule(rule)
@@ -749,7 +756,7 @@ class SyntheticRowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c for c in acts.calls if c[0] != "draft"], [])
 
     async def test_saved_rows(self):
-        store = InboxStore(None)
+        store = InboxStore(None, clock=now)
         acts = self.actions(store)
         app, _ = make_app([feed_item(1)], store=store, actions=acts,
                           saved=lambda: (SAVED, None), saved_days=2)
@@ -768,7 +775,7 @@ class SyntheticRowTest(unittest.IsolatedAsyncioTestCase):
 
     @at_noon()
     async def test_digest_rows(self):
-        store = InboxStore(None)
+        store = InboxStore(None, clock=now)
         acts = self.actions(store)
         cfg = dict(DEFAULTS, feed={"window_h": 48.0, "rules": [
             {"routine": "sheet-watch", "action": "digest"}]})
@@ -856,7 +863,7 @@ class ViewDetailsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(app.visible()), 2)
 
     async def test_the_rules_screen_survives_a_failing_write(self):
-        store = InboxStore(None)
+        store = InboxStore(None, clock=now)
         store.add_feed_rule(feedrules.new_ui_rule(
             from_row(feed_item(1)), "routine", "hide", None, time.time()))
 
