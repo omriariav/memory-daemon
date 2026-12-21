@@ -5,13 +5,14 @@ picks its target from the source ids it is given. This runs the real CLI
 against a scratch store and checks that an extra id is kept exactly when the
 CLI's target is the same with and without it.
 
-Optional: skipped unless a sibling checkout of the store repo (with
-node_modules), Node 20+ and npx are available. The store code is COPIED into a
-scratch directory (only node_modules is symlinked), so the real store is never
-written; the test asserts its entry count (store and graph stores) and the HEAD
-and status of the code repo and the nested store repos are unchanged. CI has no
-sibling store checkout, so CI always skips this test: a green CI run does not
-mean the contract passed.
+Optional: skipped unless a checkout of the store repo with node_modules (a
+sibling of this repo, or the directory named by $MEMORY_DAEMON_STORE_REPO, for
+a git worktree that has no such sibling), Node 20+ and npx are available. The
+store code is COPIED into a scratch directory (only node_modules is
+symlinked), so the real store is never written; the test asserts its entry
+count (store and graph stores) and the HEAD and status of the code repo and
+the nested store repos are unchanged. CI has no store checkout, so CI always
+skips this test: a green CI run does not mean the contract passed.
 """
 import os
 import re
@@ -32,8 +33,11 @@ REPO = Path(__file__).resolve().parent.parent
 
 
 def _find_store_repo():
-    """A sibling directory holding the store CLI with its dependencies."""
-    for path in sorted(REPO.parent.iterdir()):
+    """The directory named by $MEMORY_DAEMON_STORE_REPO, else a sibling
+    directory, holding the store CLI with its dependencies."""
+    named = os.environ.get("MEMORY_DAEMON_STORE_REPO")
+    for path in ([Path(named)] if named else []) + sorted(
+            REPO.parent.iterdir()):
         try:
             if (path != REPO
                     and (path / "src" / "cli.ts").is_file()
@@ -193,6 +197,17 @@ class CliContractTest(unittest.TestCase):
              ("outcome", "note", ["slack:C1:1.0"],
               {"follows": ["hand-todo"]})],
             expect_kept=True, expect_without=("new",), expect_with=("new",))
+
+    def test_todo_followed_only_by_a_meeting_is_still_open_and_drops_the_link(
+            self):
+        # Only a direct closer resolves an open item: a meeting entry after
+        # the todo leaves it open, so the store still refuses the add.
+        self.check(
+            [("hand-todo", "todo", [EXTRA], {}),
+             ("standup", "meeting", ["slack:C1:1.0"],
+              {"follows": ["hand-todo"]})],
+            expect_kept=False, expect_without=("new",),
+            expect_with=("error", "hand-todo"))
 
     def test_lone_note_carrying_the_id_drops_the_link(self):
         self.check(

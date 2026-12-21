@@ -680,6 +680,100 @@ class GoogleTasksSyncTest(unittest.TestCase):
         self.assertEqual(report["planned"], [])
         self.assertTrue(report["ok"])
 
+    def linked_todo_with_a_meeting_after_it(self, current_task):
+        """A linked todo that only a meeting entry follows: the store still
+        counts it open (only a direct closer resolves a todo)."""
+        source_id = google_tasks_sync._source_id(LIST_ID, TASK_ID)
+        self.write_entry(entry_text(
+            title="Google task",
+            body=google_tasks_sync._memory_body(current_task, "Incoming"),
+            source_ids=[source_id],
+        ))
+        self.write_entry(entry_text(
+            entry_id="2026-08-03-weekly-sync",
+            title="Weekly sync",
+            body="The task came up; nothing was decided.",
+            date="2026-08-03",
+            entry_type="meeting",
+            follows=["2026-08-02-local-task"],
+        ), name="meeting.md")
+        entry = google_tasks_sync._load_memory_entries(self.store)[
+            "2026-08-02-local-task"
+        ]
+        self.assertFalse(entry["resolved"])
+        return source_id, entry
+
+    def test_a_meeting_after_a_todo_does_not_complete_its_google_task(self):
+        current_task = task()
+        source_id, entry = self.linked_todo_with_a_meeting_after_it(
+            current_task)
+        self.checkpoint.write_text(json.dumps({
+            "version": 1,
+            "mappings": {
+                f"{LIST_ID}:{TASK_ID}": {
+                    "memory_id": entry["id"],
+                    "source_id": source_id,
+                    "google_hash": google_tasks_sync._google_hash(current_task),
+                    "memory_hash": google_tasks_sync._memory_hash(entry),
+                    "terminal": False,
+                },
+            },
+        }))
+
+        report = self.run_dry({f"{LIST_ID}:{TASK_ID}": current_task})
+
+        self.assertEqual(report["planned"], [])
+        self.assertEqual(report["open_memory_todos"], 1)
+        self.assertTrue(report["ok"])
+
+    def test_a_task_completed_for_a_todo_only_a_meeting_follows_is_a_conflict(
+            self):
+        # An earlier version counted any follower as resolving the todo and
+        # completed the task. The store lists the todo as open, so the two
+        # sides differ: reported, never reopened or completed silently.
+        completed = task(
+            status="completed",
+            completed="2026-08-03T09:00:00.000Z",
+            updated="2026-08-03T09:00:00.000Z",
+        )
+        source_id, entry = self.linked_todo_with_a_meeting_after_it(completed)
+        self.checkpoint.write_text(json.dumps({
+            "version": 1,
+            "mappings": {
+                f"{LIST_ID}:{TASK_ID}": {
+                    "memory_id": entry["id"],
+                    "source_id": source_id,
+                    "google_hash": google_tasks_sync._google_hash(completed),
+                    "memory_hash": google_tasks_sync._memory_hash(
+                        dict(entry, resolved=True)
+                    ),
+                    "terminal": True,
+                },
+            },
+        }))
+        checkpoint_before = self.checkpoint.read_text()
+
+        with mock.patch.object(
+            google_tasks_sync, "_tasklists", return_value=self.tasklists
+        ), mock.patch.object(
+            google_tasks_sync, "_open_tasks", return_value={}
+        ), mock.patch.object(
+            google_tasks_sync, "_gws", return_value=completed
+        ) as gws, mock.patch.object(
+            google_tasks_sync, "_memory_cli"
+        ) as memory_cli:
+            report = google_tasks_sync.run(
+                self.cfg,
+                checkpoint_path=self.checkpoint,
+                dry_run=True,
+            )
+
+        gws.assert_called_once_with(["get", LIST_ID, TASK_ID])
+        memory_cli.assert_not_called()
+        self.assertEqual(report["conflicts"], 1)
+        self.assertIn("reopened", report["planned"][0]["reason"])
+        self.assertEqual(self.checkpoint.read_text(), checkpoint_before)
+
     def test_reopening_memory_side_of_terminal_mapping_is_a_conflict(self):
         source_id = google_tasks_sync._source_id(LIST_ID, TASK_ID)
         completed = task(

@@ -11,6 +11,7 @@ npx are available. The store code is copied to a scratch directory, so the
 real store is never written. CI has no sibling store checkout, so CI always
 skips this test: a green CI run does not mean the contract passed.
 """
+import json
 import os
 import shutil
 import tempfile
@@ -27,6 +28,7 @@ from workspace_daemon import memory_sink
 CHAT_DAY = "whatsapp:wac1-example:2026-07-27"
 TODO = "2026-07-20-open-todo"
 DIGEST = "0123456789abcdef"
+LATER = "fedcba9876543210"
 
 
 class FakeResult:
@@ -117,7 +119,7 @@ class OutcomeCliContractTest(unittest.TestCase):
         self.seed(TODO, "todo", [CHAT_DAY])
         found = memory_sink._route_to_outcome(
             str(self.root), {"id": f"{CHAT_DAY}@{DIGEST}"}, CHAT_DAY)
-        self.assertEqual(found, (f"{CHAT_DAY}:{DIGEST}", None, False))
+        self.assertEqual(found, (f"{CHAT_DAY}:{DIGEST}", None, False, ()))
         result, out = self.add(*self.add_args(
             "note", "Invoice paid and receipt sent", found[0],
             extra=["--follows", TODO]))
@@ -126,6 +128,118 @@ class OutcomeCliContractTest(unittest.TestCase):
         text = (self.root / "memory" / "entries" / "2026" / "07"
                 / f"{TODO}.md").read_text()
         self.assertIn(f"Seeded {TODO}", text)
+
+    def store_open(self):
+        """Ids the real store lists as open (`memory open` reads the index)."""
+        for args in (["index"], ["open", "--format", "json",
+                                 "--limit", "10000"]):
+            result = memory_sink._cli(self.root, args, timeout=300)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return {row["id"] for row in json.loads(result.stdout)["items"]}
+
+    def test_a_todo_that_only_a_meeting_follows_is_closed_by_the_routed_outcome(
+            self):
+        # The day's outcome entry is a meeting: it follows the todo without
+        # closing it, so the store still refuses another type under the
+        # chat-day id.
+        outcome = "2026-07-27-call"
+        self.seed(TODO, "todo", [CHAT_DAY])
+        self.seed(outcome, "meeting", [f"{CHAT_DAY}:{DIGEST}"],
+                  date="2026-07-27", follows=[TODO])
+        self.assertEqual(self.store_open(), {TODO})
+        result, out = self.add(*self.add_args("note", "Invoice paid", CHAT_DAY))
+        self.assertNotEqual(result.returncode, 0, out)
+        self.assertIn(f"already anchors the open todo {TODO}", out)
+        # Routed, the capture continues the day's entry and names the todo,
+        # so a closing type settles it. The store splits the note off beside
+        # the meeting (another type is never rewritten in place).
+        routed = memory_sink._route_to_outcome(
+            str(self.root), {"id": f"{CHAT_DAY}@{LATER}",
+                             "date": "2026-07-27"}, CHAT_DAY)
+        self.assertEqual(
+            routed, (f"{CHAT_DAY}:{DIGEST}", None, False, (TODO,)))
+        result, out = self.add(*self.add_args(
+            "note", "Invoice paid", routed[0],
+            extra=["--follows", ",".join(routed[3])]))
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("✓ created", out)
+        self.assertEqual(self.store_open(), set())
+        self.assertEqual(
+            memory_sink.open_item_ids(str(self.root), {TODO: "todo"}), set())
+        self.assertIn("type: meeting", (
+            self.root / "memory" / "entries" / "2026" / "07"
+            / f"{outcome}.md").read_text())
+
+    def test_a_same_type_capture_of_that_day_refreshes_the_meeting_entry(self):
+        # The todo stays open in the store (a meeting closes nothing), and
+        # the day stays one entry: the add names the todo and is not refused.
+        outcome = "2026-07-27-call"
+        self.seed(TODO, "todo", [CHAT_DAY])
+        self.seed(outcome, "meeting", [f"{CHAT_DAY}:{DIGEST}"],
+                  date="2026-07-27", follows=[TODO])
+        result, out = self.add(*self.add_args(
+            "meeting", "Call about the invoice", f"{CHAT_DAY}:{DIGEST}",
+            extra=["--follows", TODO]))
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn(f"↻ matches existing {outcome} via", out)
+        self.assertEqual(self.store_open(), {TODO})
+        self.assertEqual(
+            memory_sink.open_item_ids(str(self.root), {TODO: "todo"}), {TODO})
+
+    def test_a_reply_captured_again_names_only_the_open_todos_above_it(self):
+        # root (todo) <- first (meeting) <- second (todo) <- third (meeting):
+        # both todos are open, but `second` follows `first`.
+        thread = "slack:c1:1.0"
+        self.seed("root", "todo", [thread])
+        self.seed("first", "meeting", [f"{thread}:2.5"], date="2026-07-27",
+                  follows=["root"])
+        self.seed("second", "todo", [f"{thread}:3.5"], date="2026-07-27",
+                  follows=["first"])
+        self.seed("third", "meeting", [f"{thread}:4.5"], date="2026-07-27",
+                  follows=["second"])
+        self.assertEqual(self.store_open(), {"root", "second"})
+        # The hazard: the store refuses a link from `first` to an entry
+        # that follows it, and the sink parks a capture so refused.
+        result, out = self.add(*self.add_args(
+            "meeting", "Kickoff, with the notes", f"{thread}:2.5",
+            extra=["--follows", "root,second"]))
+        self.assertNotEqual(result.returncode, 0, out)
+        self.assertEqual(memory_sink._deterministic_refusal(out),
+                         "follows_loop", out)
+        # Reply 2.5 captured again: only `root` is above its entry.
+        routed = memory_sink._route_to_outcome(
+            str(self.root), {"id": f"{thread}@2.5", "date": "2026-07-27"},
+            thread)
+        self.assertEqual(routed, (f"{thread}:2.5", None, False, ("root",)))
+        result, out = self.add(*self.add_args(
+            "meeting", "Kickoff, with the notes", routed[0],
+            extra=["--follows", ",".join(routed[3])]))
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("↻ matches existing first via", out)
+        self.assertEqual(self.store_open(), {"root", "second"})
+        # A middle reply captured again: `root` and `second` are above it.
+        routed = memory_sink._route_to_outcome(
+            str(self.root), {"id": f"{thread}@4.5", "date": "2026-07-27"},
+            thread)
+        self.assertEqual(
+            routed, (f"{thread}:4.5", None, False, ("root", "second")))
+        result, out = self.add(*self.add_args(
+            "meeting", "Review, with the notes", routed[0],
+            extra=["--follows", ",".join(routed[3])]))
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("↻ matches existing third via", out)
+        # A new reply follows the leaf and both todos, and closes them.
+        routed = memory_sink._route_to_outcome(
+            str(self.root), {"id": f"{thread}@5.5", "date": "2026-07-27"},
+            thread)
+        self.assertEqual(
+            routed, (f"{thread}:5.5", "third", True, ("root", "second")))
+        result, out = self.add(*self.add_args(
+            "note", "All of it is done", routed[0],
+            extra=["--follows", ",".join([routed[1], *routed[3]])]))
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("✓ created", out)
+        self.assertEqual(self.store_open(), set())
 
     def test_follows_validation_refusals_are_the_named_ones(self):
         self.seed(TODO, "todo", [CHAT_DAY], date="2026-07-30")

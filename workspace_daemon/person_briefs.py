@@ -501,22 +501,38 @@ def _is_brief(entry, tag):
     return bool({tag, COMPAT_TAG} & set(entry["tags"]))
 
 
-def _facts_from_store(entries, slug, routine, tag):
-    """Cited entries and co-occurrence for slug; no message bodies, no model."""
+def _facts_from_store(entries, slug, routine, tag, store):
+    """Cited entries and co-occurrence for slug; no message bodies, no model.
+
+    An open thread is a todo / pending decision the store counts open
+    (memory_sink.open_item_ids, the daemon's one copy of the store's rule):
+    only an entry that follows it directly and closes it resolves it,
+    whoever that entry is about. A store that cannot be read names no open
+    thread (a brief never claims one it could not check).
+    """
     ptag = personal.personal_tag(memory_sink.memory_cfg(routine))
     owner = _owner_slugs(routine)
-    resolved = {f for e in entries for f in e["follows"]}
     usable = [
         e for e in entries
         if not _is_brief(e, tag) and not (ptag and ptag in e["tags"])
     ]
     usable.sort(key=lambda e: (e["date"], e["id"]))
     first = usable[0] if usable else None
-    open_threads = [
+    candidates = [
         e for e in reversed(usable)
-        if e["type"] in OPEN_TYPES and e["id"] not in resolved
+        if e["type"] in OPEN_TYPES
         and memory_sink.NO_OWNER_ACTION_TAG not in e["tags"]
-    ][:MAX_OPEN_THREADS]
+    ]
+    try:
+        still_open = memory_sink.open_item_ids(
+            store, {e["id"]: e["type"] for e in candidates})
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        still_open = set()
+        log(f"routine={routine.get('id')} person-briefs WARN: could not "
+            "read the store to tell which threads are open "
+            f"({type(exc).__name__}); naming none")
+    open_threads = [
+        e for e in candidates if e["id"] in still_open][:MAX_OPEN_THREADS]
     together = collections.Counter(
         p for e in usable for p in e["people"] if p != slug and p not in owner
     )
@@ -806,7 +822,7 @@ def process(routine, base_dir, dry_run=False):
                         f"{brief_state(existing)} brief found; left untouched")
                     continue
                 store_facts = _facts_from_store(
-                    person_entries, slug, routine, settings["tag"])
+                    person_entries, slug, routine, settings["tag"], store)
                 name = row.get("name") or _title_case_slug(slug)
                 profile = {}
                 row["profile_verified"] = False
