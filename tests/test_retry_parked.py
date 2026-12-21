@@ -21,7 +21,7 @@ GMAIL_SOURCE = "gmail:0a1b2c3d4e5f6071"
 OUTAGE = "mila:rec-0001@hash-one"
 WHATSAPP_KEY = "whatsapp:chat-one:2026-01-05"
 WHATSAPP = f"{WHATSAPP_KEY}@digest-one"
-CURSOR = "slack_mcp:channel-one:1700000000.000200"
+CURSOR = "gchat:space-one:1700000000.000200"
 OTHER = "slack_mcp:channel-one:1700000000.000100"
 FAILING = "gmail:1111111111111111@2222222222222222"
 HELD = "gmail:3333333333333333@4444444444444444"
@@ -54,9 +54,9 @@ def ledger():
         WHATSAPP: parked("routine-a", "whatsapp", "follows_newer", 1,
                          "2026-01-04T08:00:00Z", "target dated after entry",
                          source_id=WHATSAPP_KEY),
-        CURSOR: parked("routine-a", "slack_mcp", "attempts", 5,
+        CURSOR: parked("routine-a", "gchat", "attempts", 5,
                        "2026-01-04T09:00:00Z", "store locked",
-                       source_id="slack_mcp:channel-one"),
+                       source_id="gchat:space-one"),
         OTHER: {"rule_id": "routine-a", "source_kind": "slack_mcp",
                 "processed_at": "2026-01-01T00:00:00Z",
                 "memory": "stored", "memory_entry_id": "entry-one",
@@ -150,8 +150,8 @@ class ListTest(Case):
         self.assertEqual(retry_line(WHATSAPP), "    retry: yes")
         self.assertEqual(
             retry_line(CURSOR),
-            "    retry: no, slack_mcp does not replay past its cursor; "
-            "re-capture it by hand or wait for new activity")
+            "    retry: no, gchat does not replay past its cursor; it is "
+            "captured again only when its source lists new activity for it")
 
     def test_reset_rows_not_tried_again_are_listed_as_retry_pending(self):
         _, out, _ = self.run_cli()
@@ -260,13 +260,12 @@ class SourceAllowlistTest(Case):
     def test_a_cursor_source_is_refused_up_front(self):
         code, _, err = self.run_cli(CURSOR)
         self.assertEqual(code, 1)
-        self.assertIn("slack_mcp does not replay past its cursor; "
-                      "re-capture it by hand or wait for new activity", err)
+        self.assertIn("gchat does not replay past its cursor; it is captured "
+                      "again only when its source lists new activity", err)
         self.assertEqual(self.ledger(), self.before)
 
     def test_every_source_outside_the_allowlist_is_refused(self):
-        for kind in ("gmail_mcp", "slack", "slack_mcp", "gchat", "zoom",
-                     "drive_docs", "whisper"):
+        for kind in ("slack", "gchat", "zoom", "drive_docs", "whisper"):
             row = parked("routine-a", kind, "attempts", 5,
                          "2026-01-04T09:00:00Z", "boom",
                          source_id=f"{kind}:thing")
@@ -311,7 +310,7 @@ class SourceAllowlistTest(Case):
         code, out, _ = self.run_cli("--all", "--yes")
         self.assertEqual(code, 0)
         self.assertIn("retrying 2 parked capture(s)", out)
-        self.assertIn(f"skipped {CURSOR}: slack_mcp does not replay", out)
+        self.assertIn(f"skipped {CURSOR}: gchat does not replay", out)
         self.assertIn(f"skipped {WHATSAPP}: the chat-day has changed", out)
         self.assert_unchanged_except(GMAIL, OUTAGE)
 
@@ -598,6 +597,79 @@ class StatusTest(Case):
                 self.base, [{"id": "routine-a", "enabled": True,
                              "source": {"kind": "gmail"}}], now=self.NOW)
         self.assertIn("Info: routine-a: 1 item(s) retry pending", text)
+
+
+class StoppedCallStatusTest(StatusTest):
+    """A model call stopped by its limit is waiting for another try: status
+    says so, and tells a setting that stops every call from one large item."""
+
+    test_counts_retry_pending_whatever_the_age_and_not_as_a_failure = None
+    test_a_plain_recent_failure_still_counts_as_one = None
+    test_alert_facts_do_not_re_raise_the_old_error = None
+    test_status_text_names_them = None
+
+    STOP = {"rule_id": "routine-a", "source_kind": "gmail",
+            "analyze_error": "claude run failed: result subtype "
+                             "error_max_budget_usd",
+            "processed_at": "2026-01-05T11:00:00Z"}
+
+    def text(self, ledger_rows):
+        state.save(self.base, ledger_rows)
+        with mock.patch.object(status, "probe_launchd",
+                               return_value={"loaded": False,
+                                             "detail": "test"}):
+            return status.render(
+                self.base, [{"id": "routine-a", "enabled": True,
+                             "source": {"kind": "gmail"}}], now=self.NOW)[0]
+
+    def test_a_stop_waiting_for_its_second_try(self):
+        counted = dict(self.STOP, analyze_attempts=1,
+                       analyze_first_attempt_at="2026-01-05T11:00:00Z")
+        unsettled = dict(self.STOP, analyze_unsettled=True)
+        row = self.rows({"a": counted, "b": unsettled})
+        self.assertEqual((row["stop_waiting"], row["stop_setting"]), (2, 0))
+        self.assertEqual(row["issues"], "-")  # the run's errors alert already
+        self.assertIn(
+            "Info: routine-a: 2 item(s) whose model call was stopped by its "
+            "limit, tried again on the next run (parked at its second "
+            "counted stop)",
+            self.text({"a": counted, "b": unsettled}))
+
+    def test_stops_a_run_did_not_count_point_at_the_setting(self):
+        exempt = dict(self.STOP, analyze_exempt_runs=2,
+                      analyze_exempt_first_at="2026-01-05T10:45:00Z",
+                      analyze_exempt_spend_usd=0.5)
+        rows = {"a": exempt, "b": dict(exempt), "c": dict(exempt)}
+        row = self.rows(rows)
+        self.assertEqual((row["stop_waiting"], row["stop_setting"]), (0, 3))
+        text = self.text(rows)
+        self.assertIn("Info: routine-a: 3 item(s) not captured because every "
+                      "model call of the run was stopped by its limit; check "
+                      "the limit the run's errors name (usually "
+                      "analyze.max_budget_usd)", text)
+        self.assertNotIn("whose model call was stopped", text)
+
+    def test_a_row_with_a_counted_stop_is_waiting_whatever_else_it_has(self):
+        # an uncounted run (or a run cut short) and then a counted stop: the
+        # last run showed the setting works, and the next stop parks it
+        both = dict(self.STOP, analyze_attempts=1,
+                    analyze_first_attempt_at="2026-01-05T11:00:00Z",
+                    analyze_exempt_runs=1,
+                    analyze_exempt_first_at="2026-01-05T10:45:00Z",
+                    analyze_exempt_spend_usd=0.25)
+        row = self.rows({"a": both})
+        self.assertEqual((row["stop_waiting"], row["stop_setting"]), (1, 0))
+        self.assertNotIn("every model call", self.text({"a": both}))
+
+    def test_an_old_row_and_a_settled_row_are_not_counted(self):
+        old = dict(self.STOP, processed_at="2025-12-01T00:00:00Z")
+        parked = {"rule_id": "routine-a", "source_kind": "gmail",
+                  "memory": "memory_error_parked",
+                  "memory_parked_stage": "analyze",
+                  "processed_at": "2026-01-05T11:00:00Z"}
+        row = self.rows({"a": old, "b": parked})
+        self.assertEqual((row["stop_waiting"], row["stop_setting"]), (0, 0))
+        self.assertEqual(row["issues"], "1 memory parked")
 
 
 if __name__ == "__main__":

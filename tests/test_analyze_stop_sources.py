@@ -135,6 +135,13 @@ class ManyCandidates:
     budget = None
     subtype = BUDGET
     settle_fails = False
+    # The memory step's own model call stops for "all" candidates, or for
+    # those whose id holds this text.
+    sink_stop = None
+    sink_settle_fails = False
+    forced_ok = None  # captures whose own forced summary came back
+    sink_fail = None  # captures that fail in the ordinary way
+    hold = False  # the capture is held by a budget or pause stop
 
     def routine(self):
         routine = base.AnalyzeStopTest.routine(self)
@@ -166,6 +173,17 @@ class ManyCandidates:
             return "A compact summary."
 
         def capture(routine, item, summary, dry_run=False):
+            if self.hold:
+                raise claude_bridge.GUARD_STOPS[0]("held")
+            if self.sink_stop == "all" or (
+                    self.sink_stop and self.sink_stop in item["id"]):
+                self.sink_calls += 1
+                raise claude_bridge.BridgeLimitStop(self.subtype)
+            if self.forced_ok and self.forced_ok in item["id"]:
+                # a forced summary of this capture came back
+                memory_sink._FORCED_SUMMARIES[0] += 1
+            if self.sink_fail and self.sink_fail in item["id"]:
+                raise RuntimeError(f"memory add failed for {item['id']}")
             self.captured.append(item["id"])
             return {"memory": "created", "memory_entry_id": "e1"}
 
@@ -176,10 +194,14 @@ class ManyCandidates:
         settle = runner._settle_analyze_stops
         if self.settle_fails:  # the run ends before its last step
             settle = mock.Mock(side_effect=RuntimeError("run cut short"))
+        sink_settle = runner._settle_sink_stops
+        if self.sink_settle_fails:
+            sink_settle = mock.Mock(side_effect=RuntimeError("run cut short"))
         with mock.patch.object(memory_sink, "capture", side_effect=capture), \
                 mock.patch.object(config, "validate", return_value=[]), \
                 mock.patch.object(runner.llm, "analyze", analyze), \
                 mock.patch.object(runner, "_settle_analyze_stops", settle), \
+                mock.patch.object(runner, "_settle_sink_stops", sink_settle), \
                 mock.patch.object(runner, "utc_now_iso", return_value=stamp), \
                 mock.patch.object(runner, "log", side_effect=self.logs.append):
             return runner.run(self.base, [self.routine()])
@@ -406,6 +428,214 @@ class RunCutShortTest(ManyCandidates, unittest.TestCase):
         self.assertEqual(self.calls, 15)
         self.run_once()
         self.assertEqual(self.calls, 15)  # parked: not paid for again
+
+
+class SinkStopTest(ManyCandidates, unittest.TestCase):
+    """The memory step's own model call, stopped on its limit: the same
+    end-of-run rule as the analyze step."""
+
+    names = ("one", "two", "three")
+    sink_stop = "all"
+    sink_calls = 0
+
+    def test_when_every_capture_stops_nothing_is_counted_or_parked(self):
+        for _run in range(3):
+            totals = self.run_once()
+            self.assertEqual(totals["errors"], 3)
+            self.assertEqual(self.parked(), [])
+        self.assertEqual(self.sink_calls, 9)  # still tried on every run
+        for item_id in self.ids():
+            row = self.rows()[item_id]
+            self.assertIn("error_max_budget_usd", row["memory_error"])
+            self.assertNotIn("memory_attempts", row)
+            self.assertNotIn("memory_stop_unsettled", row)
+            self.assertEqual(row["memory_stop_runs"], 3)
+            self.assertNotIn("memory_outage_runs", row)
+            self.assertAlmostEqual(row["memory_stop_spend_usd"], 0.75)
+        self.assertIn("treated as a setting problem", self.log_text())
+
+    def test_once_the_setting_is_fixed_the_backlog_is_captured(self):
+        self.run_once()
+        self.run_once()
+        self.sink_stop = None
+        totals = self.run_once()
+        self.assertEqual(totals["errors"], 0)
+        self.assertEqual(sorted(self.captured), sorted(self.ids()))
+        for item_id in self.ids():
+            row = self.rows()[item_id]
+            for key in ("memory_error", *runner._SINK_STOP_FIELDS):
+                self.assertNotIn(key, row)
+
+    def test_it_is_bounded_by_what_the_stops_have_cost(self):
+        for _run in range(3):
+            self.run_once()
+        self.assertEqual(self.parked(), [])
+        self.run_once()  # 4 at the default 0.25 is 1 USD
+        self.assertEqual(self.parked(), sorted(self.ids()))
+        row = self.rows()[self.ids()[0]]
+        self.assertEqual(row["memory_parked_reason"],
+                         "repeated stop (error_max_budget_usd)")
+        self.assertEqual(row["memory_attempts"], 4)
+        for key in runner._SINK_STOP_FIELDS:
+            self.assertNotIn(key, row)
+        calls = self.sink_calls
+        self.run_once()
+        self.assertEqual(self.sink_calls, calls)  # parked: not paid again
+
+    def test_a_large_budget_still_gets_its_second_run(self):
+        self.budget = 1.5
+        self.run_once()
+        self.assertEqual(self.parked(), [])
+        self.run_once()
+        self.assertEqual(self.parked(), sorted(self.ids()))
+
+    def test_stops_beside_a_call_that_came_back_are_the_candidates_own(self):
+        self.names = ("heavy-one", "heavy-two", "small")
+        self.sink_stop = "heavy"
+        self.forced_ok = "small"
+        self.run_once()
+        self.assertEqual(self.parked(), [])
+        for item_id in self.ids()[:2]:
+            self.assertEqual(self.rows()[item_id]["memory_attempts"], 1)
+        self.run_once()
+        self.assertEqual(self.parked(), sorted(self.ids()[:2]))
+        row = self.rows()[self.ids()[0]]
+        self.assertEqual(row["memory_parked_reason"],
+                         "model call stopped (error_max_budget_usd)")
+        self.assertEqual(row["memory_attempts"], 2)
+
+    def test_a_call_that_came_back_is_proof_even_if_its_capture_failed(self):
+        self.names = ("heavy-one", "heavy-two", "small")
+        self.sink_stop = "heavy"
+        self.forced_ok = self.sink_fail = "small"
+        self.run_once()
+        for item_id in self.ids()[:2]:
+            row = self.rows()[item_id]
+            self.assertEqual(row["memory_attempts"], 1)
+            self.assertNotIn("memory_stop_runs", row)
+
+    def test_a_row_parked_another_way_leaves_its_stops_behind(self):
+        # uncounted stops, then ordinary failures park the row: the stop
+        # counters go with the park, and a retry-parked row starts again
+        for _run in range(3):
+            self.run_once()
+        target = self.ids()[0]
+        self.assertEqual(self.rows()[target]["memory_stop_runs"], 3)
+        self.sink_stop, self.sink_fail = None, "example-one"
+        for _run in range(12):
+            self.run_once(after=datetime.timedelta(hours=3))
+            if self.parked():
+                break
+        self.assertEqual(self.parked(), [target])
+        row = self.rows()[target]
+        for key in runner._SINK_STOP_FIELDS:
+            self.assertNotIn(key, row)
+        # ... and a row parked before this rule held is cleaned on its reset
+        stale = dict(row, memory_stop_runs=3, memory_stop_spend_usd=0.75,
+                     memory_stop_first_at="2026-07-28T10:00:00Z",
+                     memory_stop_unsettled=True)
+        reset = retry_parked.reset_entry(stale)
+        for key in runner._SINK_STOP_FIELDS:
+            self.assertNotIn(key, reset)
+        self.assertIn("memory_error", reset)
+
+    def test_a_capture_that_made_no_such_call_proves_nothing(self):
+        # an ordinary capture never raises this stop: only a forced summary
+        # that came back shows the limit is workable
+        self.names = ("heavy-one", "heavy-two", "small")
+        self.sink_stop = "heavy"
+        self.run_once()
+        self.run_once()
+        self.assertEqual(self.parked(), [])
+        for item_id in self.ids()[:2]:
+            row = self.rows()[item_id]
+            self.assertNotIn("memory_attempts", row)
+            self.assertEqual(row["memory_stop_runs"], 2)
+
+    def test_runs_of_a_real_outage_bring_no_stop_closer_to_its_bounds(self):
+        # five outage runs a day old on each row, then every capture stops
+        # at a budget of 1.5: the first stop parks nothing
+        self.budget = 1.5
+        self.sink_stop = None
+        self.run_once()
+        rows = self.rows()
+        for item_id in self.ids():
+            rows[item_id] = {
+                "rule_id": "sweep", "source_kind": "gchat",
+                "source_id": item_id.split("@")[0],
+                "processed_at": "2026-07-28T08:00:00Z",
+                "memory_error": "store unreachable",
+                "memory_outage_runs": 5,
+                "memory_outage_first_at": "2026-07-26T08:00:00Z"}
+        state.save(self.base, rows)
+        self.captured = []
+        self.sink_stop = "all"
+        self.run_once()
+        self.assertEqual(self.parked(), [])
+        row = self.rows()[self.ids()[0]]
+        self.assertEqual(row["memory_outage_runs"], 5)  # kept as it was
+        self.assertEqual(row["memory_stop_runs"], 1)
+        self.run_once()
+        self.assertEqual(self.parked(), sorted(self.ids()))
+
+    def test_a_hold_keeps_the_stops_no_run_has_judged(self):
+        # runs cut short alternating with holds: still bounded by money
+        self.sink_settle_fails = True
+        for _round in range(4):
+            self.hold = False
+            self.run_once()
+            self.assertEqual(self.parked(), [])
+            self.hold = True
+            self.run_once()
+            row = self.rows()[self.ids()[0]]
+            self.assertTrue(row["memory_held"])
+            self.assertTrue(row["memory_stop_unsettled"])
+        self.hold = False
+        self.run_once()  # the four unjudged stops have cost 1 USD
+        self.assertEqual(self.parked(), sorted(self.ids()))
+        self.assertEqual(self.sink_calls, 15)
+
+    def test_one_stop_alone_parks_at_two(self):
+        self.names = ("one",)
+        self.run_once()
+        self.assertEqual(self.rows()[self.ids()[0]]["memory_attempts"], 1)
+        self.run_once()
+        self.assertEqual(self.parked(), self.ids())
+
+    def test_a_run_cut_short_counts_nothing(self):
+        self.sink_settle_fails = True
+        self.run_once()
+        for item_id in self.ids():
+            row = self.rows()[item_id]
+            self.assertTrue(row["memory_stop_unsettled"])
+            self.assertNotIn("memory_attempts", row)
+        self.sink_settle_fails = False
+        self.run_once()  # every capture stops again
+        self.assertEqual(self.parked(), [])
+        for item_id in self.ids():
+            row = self.rows()[item_id]
+            self.assertNotIn("memory_attempts", row)
+            self.assertEqual(row["memory_stop_runs"], 2)
+            self.assertAlmostEqual(row["memory_stop_spend_usd"], 0.5)
+
+    def test_runs_that_never_reach_their_end_are_bounded_by_money(self):
+        self.sink_settle_fails = True
+        for _run in range(4):
+            self.run_once()
+        self.assertEqual(self.parked(), [])
+        self.run_once()
+        self.assertEqual(self.parked(), sorted(self.ids()))
+        self.assertEqual(self.sink_calls, 15)
+
+    def test_another_kind_of_failure_is_counted_as_before(self):
+        # only the limit stop is judged at the end of the run
+        self.sink_stop = None
+        with mock.patch.object(runner, "_RUN_SINK_STOPS", []) as stops:
+            store = state.Store(self.base)
+            tally, reason = runner._memory_failure(
+                self.routine(), store, self.ids()[0], RuntimeError("boom"))
+            self.assertEqual((tally["count"], reason, stops), (1, None, []))
+        runner._RUN_MEMORY_FAILURES.clear()
 
 
 class ParkedRemedyTest(ManyCandidates, unittest.TestCase):

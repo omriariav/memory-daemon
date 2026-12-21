@@ -197,8 +197,9 @@ ids exactly, so none of these merge. Two things keep them from piling up:
 - **Open items are offered.** For a `slack` or `slack_mcp` item the runner
   lists the open todos and pending decisions whose source ids start with
   `slack:<same channel>:`, created or updated in the last 14 days (newest
-  first, at most 8; open means no entry follows them; entries tagged with the
-  personal tag are never listed). Each shows its id, type, title, due date and
+  first, at most 8; open as the store counts it, see
+  [When a todo counts as open](#when-a-todo-counts-as-open); entries tagged
+  with the personal tag are never listed). Each shows its id, type, title, due date and
   a one-line body excerpt, fenced as untrusted data in the extraction prompt.
   The lookup reads the store files; any failure offers nothing. The item's own
   anchor (and its `:auto` id) is not offered, and a reply-anchored item is
@@ -225,6 +226,54 @@ ids exactly, so none of these merge. Two things keep them from piling up:
   date, adds no second row.
   The store has no verb that only adds a source id to an existing entry, so
   the new source id is not recorded on it.
+
+### When a todo counts as open
+
+The store does not write a status into a `todo` or `pending-decision` entry:
+it derives it from the entries that link to the item. The daemon needs the
+same answer before it writes (which id to capture under, whether the store
+will refuse the add, which open items to show the model, whether a Google
+task is done), so it applies the store's rule itself, in one place
+(`memory_sink.open_item_ids`):
+
+- An item is resolved only by an entry that links to it **directly** and
+  closes it. Nothing reached through another entry settles it.
+- A follower closes the item when it names it in `closes`, `drops` or
+  `replaces`, whatever its type. A follower that states such outcomes closes
+  only the items it names: its plain `follows` to another open item closes
+  nothing.
+- Otherwise the follower closes the item when it is a `decision`, `todo`,
+  `note`, `event` or `achievement`, or has the item's own type (a newer
+  pending decision replaces a pending decision).
+- A `meeting`, `1on1`, `hiring`, `incident`, `feedback` or `summary` entry
+  after the item, and a pending decision after a todo, leave it **open**.
+- Followers in a shared graph and summary entries count like any other. A
+  follower that was removed no longer counts.
+
+Every reader uses that one rule: the hand-logged guard and the extra source
+ids of a capture (`capture_guard`, `linkable_extra_source_ids`), the self-link
+guard, the open items offered to a Slack extraction and its `duplicate_of`
+check, the routing of a chat-day or thread whose todo later entries follow,
+the Google Tasks sync, the Fibery export (both read the same loader) and the
+open threads of a person brief.
+
+`tests/test_memory_open_rule_cli_contract.py` seeds a scratch store, asks the
+real store CLI which items are open (`memory open`) and compares, for every
+follower type and link field. It needs a store checkout (a sibling of this
+repo, or `MEMORY_DAEMON_STORE_REPO=<path>`), so CI skips it: run it after
+updating the store checkout.
+
+**An older store checkout.** Until its "Open items resolve only from a direct
+closer" change, the store counted an item resolved once any entry followed
+it. The daemon cannot tell which rule a checkout applies without running it,
+so it always applies the current one. Against an older checkout the two
+disagree on an item that only a meeting, summary or pending decision follows
+(open for the daemon, resolved for that store). Nothing is refused or parked
+because of it: such an item is offered to the model as open, an extra source
+id it carries is not linked, a capture of another type under its source id is
+written beside it instead of becoming its outcome, its Google task stays open
+and it can be exported to Fibery. The contract test fails on such a checkout;
+update the checkout.
 
 ## Requirements
 
@@ -744,7 +793,13 @@ Open Google tasks are imported from the selected lists; new open memory todos
 on or after the required `outbound_since` boundary are created in the outbound
 list. Title, notes, due date, and completion state synchronize in both
 directions. Google completion creates a following memory note, while memory
-resolution completes the Google task. Historical completed Google tasks are
+resolution completes the Google task. A todo is resolved as the store counts
+it (see [When a todo counts as open](#when-a-todo-counts-as-open)): one that
+only a meeting or a summary follows is still open, and its Google task stays
+open. A linked task that an earlier version completed for such a todo is
+reported as a conflict (`task was reopened on one side`), since the two sides
+now differ: close the todo with a note that follows it, or reopen the task.
+Historical completed Google tasks are
 not imported during bootstrap. A configured `exclude_tags` match is an ongoing
 opt-out: even an already-linked entry is skipped without changing either side.
 A still-open Google task whose linked memory entry is no longer a `todo` (for
@@ -1085,7 +1140,9 @@ no write. Logs carry counts and block ids only, never task text or the secret.
 writes to an external system, so it is narrow by design. It exports at most
 `max_per_run` (default 5) open `todo` entries to an inbox section of the same
 Fibery document the inbound routine reads. Selection (all required): type
-`todo` and unresolved; `owner_slug` (required) among the entry's `people` and no
+`todo` and unresolved (as the store counts it, see
+[When a todo counts as open](#when-a-todo-counts-as-open): a todo that only a
+meeting follows is still open); `owner_slug` (required) among the entry's `people` and no
 `no-owner-action` tag (the sink only keeps a `todo` when the owner is
 affirmed); date on or after `outbound_since` (required, quoted `YYYY-MM-DD`); a
 source id starting with one of `from_sources` (default `slack:`, `mila:`;
@@ -1564,7 +1621,9 @@ memory:
   domain only.
 - **Brief.** One no-tools `llm.analyze` call (default `haiku`) turns the
   structured facts into 3-6 lines: role, team, first meeting (entry id and
-  date), open threads (entry ids). Output citing an entry id that was not in
+  date), open threads (entry ids of the person's todos and pending decisions
+  that the store counts open, see
+  [When a todo counts as open](#when-a-todo-counts-as-open)). Output citing an entry id that was not in
   the facts is rejected and replaced by a plain brief assembled from the facts.
   With no profile data and at most one cited entry, no model is called.
 - **Write.** `add --type note --title "Person brief: <name>" --people <slug>
@@ -2555,13 +2614,13 @@ id>:<YYYY-MM-DD>:<digest>` (`<digest>` is the part of the candidate id after
 the todo's id). The source id is distinct from the chat-day's and stable for
 that version of the day.
 
-Once an outcome follows the todo, the store counts the todo resolved, and an
+Once an outcome closes the todo, the store counts the todo resolved, and an
 add under the chat-day's id would rewrite that todo in place. So the sink looks
 in the **store** (not the ledger, which may be missing a row after a crash or an
 operator edit) before every capture of a chat-day: when the chat-day id (or its
 derived `:auto` id) anchors a todo / pending decision that an entry follows, the
 capture goes down the `follows` chain to its **leaf**, an entry that nothing
-follows (never to an entry that is itself resolved, such as an outcome that was
+follows (never to an entry the chain has moved past, such as an outcome that was
 retyped to a todo and then followed). The newest leaf (by `updated`, then
 `date`) that carries `<chat-day>:<suffix>` is refreshed in place under its own
 source id, so a day stays one entry across versions. A refresh **replaces that
@@ -2571,10 +2630,29 @@ an entry logged some other way (a hand-logged follower), the capture is created
 under the candidate's versioned id, following that leaf (or the deepest entry
 dated no later than the capture, since the store refuses a newer `--follows`
 target). The walk is cheap: one store scan finds the anchored todos (the plain
-and the `:auto` id together), one finds their followers and each further level
-costs one more; an entry dated after the capture counts as a follower but is
+and the `:auto` id together), one finds their followers, each further level
+costs one more and one last scan tells which of the chain's todos are still
+open; an entry dated after the capture counts as a follower but is
 not walked past (and is never refreshed); and a chain deeper than 10 levels
 creates a versioned entry following the deepest entry seen, with a log line.
+
+Not every follower closes a todo (see
+[When a todo counts as open](#when-a-todo-counts-as-open)): when the outcome
+entry is a `meeting`, an `incident` or a pending decision, say, the todo is
+still open in the store although the chain has moved on. The capture still
+goes down the chain, so the day stays one entry, and it also names in
+`--follows` the todos / pending decisions of the chain that no entry closed
+and that sit **above** the entry it writes: the ones that entry already
+descends from. A capture of a closing type then settles them, as the outcome
+re-add does for a todo that nothing follows yet; a capture of another type
+leaves them open, which is what the store says about them. The log line reads
+`also following <id> (still open: no entry closed it)`. An open item beside or
+below the written entry is never named (a reply captured again must not
+follow a todo raised after it: the store refuses a link to an entry that
+follows the one being written, or that is dated after it), nor is any when an
+entry outside the chain carries the id the capture is sent under. An open
+entry at the end of the chain is never named either: the store refuses an add
+that would rewrite it, and the outcome re-add follows it.
 The ledger row's `memory_thread_source_id` stays the chat-day id. If
 the store refuses the outcome add as well, the candidate is parked (see
 `memory.max_error_attempts`) instead of retrying forever.
@@ -2613,8 +2691,8 @@ the named `open_todo_anchor` refusal.
 
 The owner's manual Chat follow-up todo (`gmail:<thread id>:followup-open`) is
 never touched by an ordinary capture: it is never the leaf to refresh or the
-entry a capture follows (a follows link would close it). It still counts as
-settling the todo it follows, so the next ordinary capture of the thread
+entry a capture follows (a follows link could close it). It is a todo, so it
+closes the todo it follows, and the next ordinary capture of the thread
 creates `gmail:<thread id>:<message id>` following the thread's newest other
 chain entry (the todo itself when there is none), and the follow-up stays open.
 
@@ -3202,6 +3280,11 @@ model. Three config-driven guards, all safe by default:
       first. A candidate that already has a counted stop keeps counting. A
       handler that sets its own budget or model is judged by its own calls;
       handlers that share the routine's are judged together.
+    - **`status` shows the ones still waiting.** An `Info:` line counts
+      the items whose call was stopped and that get one more try, and
+      another the items no run has counted because every call stopped,
+      with the setting to check. Both look at the last 24 hours, so a
+      routine that has not run for a day shows neither.
     - **A run that ends early counts nothing.** A stop is counted at the
       end of its run. If the run is killed before that, the row keeps
       `analyze_unsettled: true` and that stop is later kept as an uncounted
@@ -3210,15 +3293,23 @@ model. Three config-driven guards, all safe by default:
     - **Bringing a parked one back.** Raise `analyze.max_budget_usd` for the
       routine and run `retry-parked`; to drop the item, exclude it in the
       source's query. `retry-parked` can re-drive `gmail`, `mila`,
-      `whatsapp` and `mi` items only. Every other source (`gchat`, `slack`,
-      `slack_mcp`, `gmail_mcp`, ...) has moved its cursor past the item, and
+      `whatsapp`, `mi`, `slack_mcp` and `gmail_mcp` items only. Every other
+      source (`gchat`, `slack`, `zoom`, ...) has moved past the item, and
       the log line says so in place of the `retry-parked` advice: such an
-      item has to be re-captured by hand.
-    - The same stop in the memory sink's own model call parks at two
-      attempts as well (`model call stopped (...)`). Any other failure of a
-      model call is not counted by this rule and is retried as before. A
-      row parked at the analyze step never reached a `memory add`, so it is
-      not part of a `memory-adds:` streak.
+      item is captured again only when its source lists new activity for it.
+    - The same stop in the memory sink's own model call (the forced
+      summary of a saved or operator-confirmed item; a stopped extraction is
+      stored as a plain note) follows the same rules: it parks at two
+      counted stops (`model call stopped (...)`), and when every such call
+      of a run stops and none comes back, the stops are not counted. They
+      have counters of their own (`memory_stop_runs`, `memory_stop_first_at`,
+      `memory_stop_spend_usd`), apart from an outage's, and the same two
+      bounds park them as `repeated stop (...)`. A stop whose run ended
+      early keeps `memory_stop_unsettled: true` and counts nothing. A Slack
+      saved thread still gives up after its own three failed runs, which can
+      come first. Any other failure of a model call is not counted by this
+      rule and is retried as before. A row parked at the analyze step never
+      reached a `memory add`, so it is not part of a `memory-adds:` streak.
   - **Per version.** The count is kept per candidate id, so a source that puts
     a version in its candidate ids (WhatsApp chat-days, Slack replies, Chat
     batches) starts again at 0 for a new version, and a success clears it. A
@@ -3290,30 +3381,75 @@ model. Three config-driven guards, all safe by default:
   - A retry only helps where the source offers the item again, so a row is
     retried only for `gmail` (the run replays failed rows), `whatsapp` (while
     the parked chat-day version is still the archive's current one), `mila`,
-    and `mi` (while its session is not terminal or past `retry_hours`). Any
-    other source moves a cursor past the item (`gmail_mcp`, `slack`,
-    `slack_mcp`, `gchat`, ...): its rows are refused with "does not replay
-    past its cursor; re-capture it by hand or wait for new activity". A row a
-    later settled capture of the same source has superseded is refused too,
-    as are an unknown id, a row that is not parked (saying what it is) and a
-    row of another routine; `--all` skips refused rows and says why. For
-    `gmail` any newer row of the same thread counts as superseding (retry the
-    newest). A reset row its source never lists again (a Mila recording later
+    `mi` (while its session is not terminal or past `retry_hours`), and
+    `slack_mcp` and `gmail_mcp` (see the next item). Any other source has
+    moved past the item (`slack`, `gchat`, `zoom`, `drive_docs`, `whisper`):
+    its rows are refused with "does not replay past its cursor; it is
+    captured again only when its source lists new activity for it". A Chat
+    or CLI Slack candidate is a digest of the messages its window showed, so
+    it cannot be offered again as the same item. A row a later settled
+    capture of the same source has superseded is refused too, as are an
+    unknown id, a row that is not parked (saying what it is) and a row of
+    another routine; `--all` skips refused rows and says why. For `gmail`,
+    `slack_mcp` and `gmail_mcp` any newer row of the same thread counts as
+    superseding (retry the newest). A reset row its source never lists again
+    (a Mila recording later
     excluded, a WhatsApp chat dropped by the filter, an MI reset just before
     `retry_hours`) stays visible as `retry pending` and clears only through a
     capture. Do not delete rows by hand.
+  - **`slack_mcp` and `gmail_mcp`: offered from the ledger, the cursor is not
+    moved.** These sources list from a cursor that is past a parked thread.
+    Moving the cursor back is not exact: a thread's version is the newest
+    message its listing window shows, and a wider window that the page cap
+    cuts (or that Gmail's window is narrowed for) can show a neighbour thread
+    under a version the ledger does not hold, which captures the neighbour a
+    second time. So:
+    - A failing, held or parked row of these sources keeps a `replay` field:
+      how its thread was listed (the cursor ids of its queries, message ids
+      and timestamps, at most 300 of each; no text, address or subject).
+    - `retry-parked` resets the row as for any source and marks it
+      (`replay_requested_at`). That is the only write: one atomic write of
+      the ledger under the run lock. No cursor and no other state file
+      changes, so there is no second write that a crash could separate from
+      the first: the row is either still parked or reset and marked.
+    - The next run's listing offers the marked row itself, under the same
+      candidate id, reading the same messages (Slack reads the thread, or the
+      DM session over the same span). Its search window is the usual one, so
+      no other thread is listed again and no search is added. At most 5
+      marked rows per source are offered in a run, oldest first, inside
+      `max_threads_per_run`; the log says how many wait.
+    - `memory_retry_requested_at` says only that no run has tried the reset
+      row yet, and is gone after the first try. The mark stays while the row
+      keeps failing, so the row is offered on every run (it holds no cursor)
+      until it is captured or parked again; parking removes the mark, and
+      `retry-parked` can be run again. The listing shows such rows as
+      `retried and failed again`.
+    - A thread that got a new message meanwhile is one candidate, the one
+      the window lists, under its new version: Slack reads the whole thread
+      anyway, and Gmail reads the parked messages together with the new
+      ones. Its capture clears the reset row. If that capture was already
+      made before the retry, the parked row is superseded and refused.
+    - Refused, with the reason: a row parked before the daemon kept the
+      `replay` field (or whose listing had more than 300 messages), a Slack
+      capture saved by reaction (the reaction look-back lists those, not a
+      cursor), a row whose query or channel its source no longer lists, an
+      excluded conversation, a DM session once `dm_sessions` is off, and a
+      row whose routine config cannot be read. A marked row that stops
+      qualifying later is not offered and stays a failing row: for an
+      excluded conversation or an unusable record the run logs `the retry
+      of <id> is not offered` with the reason; for a removed query or
+      channel it logs nothing (another source of the routine may be the one
+      that lists it), so put the query back or leave the row.
   - **Recovering a row `retry-parked` refuses.** An `open_todo_anchor` row of a
     source with no outcome path (Drive, Google Chat, Zoom, a Slack id that is
     not a plain id, ...) is parked at once: an open todo already holds that
-    source id. `gmail_mcp` is refused as well, because nothing offers a reset
-    row again: the ledger source kind is `gmail_mcp`, the replay of failed rows
-    covers only `gmail` sources, and its listing starts at a cursor that has
-    moved past the thread once the row is settled (a parked row counts as
-    done). To recover such a row, settle the open todo first (mark it done, or
-    log the outcome by hand as a new entry with `--follows <todo id>`), then
-    either wait for new activity on the item (a new version is a new candidate)
-    or re-log the capture by hand. Settling the todo does not make the source
-    offer the parked item again.
+    source id. To recover such a row, settle the open todo first (mark it
+    done, or log the outcome by hand as a new entry with `--follows <todo
+    id>`), then either wait for new activity on the item (a new version is a
+    new candidate) or re-log the capture by hand. Settling the todo does not
+    make the source offer the parked item again, except for the sources
+    `retry-parked` can re-drive (a `gmail_mcp` or `slack_mcp` row with its
+    `replay` field among them): run `retry-parked` for those.
 - **Extraction retry and fallback.** A schema or JSON failure is retried once
   with `Your previous JSON failed: <error>. Return corrected JSON only.`
   appended. If both answers are invalid and the item is a borderline chat item

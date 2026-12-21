@@ -124,6 +124,12 @@ that resumes right after the newest hit actually read. Because pages arrive
 oldest first, a capped search leaves a contiguous fully-read prefix, so every
 run makes progress.
 
+A capture `daemon.py retry-parked` reset is behind its cursors. They are not
+moved back for it: the listing offers the reset row from the ledger, under the
+same id, from the record a failing row keeps of how its thread was listed (see
+replay.py and the replay section below). A capture saved by reaction is not
+offered that way.
+
 Thread bodies are read lazily from `fetch()`, a batch of threads per bridge
 session, only for candidates the runner processes. A thread that cannot be
 parsed, or whose read fails three times, is recorded as unreadable in the
@@ -146,8 +152,8 @@ import time
 from pathlib import Path
 
 from . import (
-    claude_bridge, comms_inbox, comms_joined, slack_source, slack_watch,
-    sleepclock, state, watch_joins,
+    claude_bridge, comms_inbox, comms_joined, replay, slack_source,
+    slack_watch, sleepclock, state, watch_joins,
 )
 from .chat_text import (
     CONTEXT_END, CONTEXT_START, redact_secrets, slack_timestamp_iso,
@@ -467,6 +473,10 @@ def note_failure(candidate):
     Returns False when it cannot (the caller then fails the whole source).
     """
     raw = candidate.get("raw") or {}
+    if raw.get("replayed"):
+        # Offered from the ledger (see replay.py), not by a cursor: the
+        # ledger offers it again, and the cursors are free to move on.
+        return True
     runtime = (raw.get("_batch") or {}).get("runtime")
     keys = raw.get("keys")
     if runtime is None or not keys:
@@ -1812,6 +1822,163 @@ def _candidate(candidate_id, anchor_id, channel, root, group, batch,
     }
 
 
+# --- replay ------------------------------------------------------------------
+# A capture `retry-parked` reset is offered from its ledger row, because its
+# cursors are past it (see replay.py). The row keeps how the thread was
+# listed. A saved-by-reaction capture keeps nothing: the reaction look-back
+# lists it, not a cursor.
+
+_STAMP = r"\d{1,12}\.\d{1,6}"
+_REPLAY_ID = re.compile(
+    rf"\Aslack:([A-Z0-9]+):({_STAMP})@({_STAMP})(?:~({_STAMP}))?\Z")
+_STAMP_RE = re.compile(rf"\A{_STAMP}\Z")
+
+
+def replay_snapshot(source, candidate):
+    """How a candidate was listed, for the ledger row of its failed capture:
+    the cursor ids of the queries that found it and the timestamps of its
+    hits (for a DM session its span and the timestamps seen too), or None
+    when that does not fit a row or the candidate was saved by reaction."""
+    raw = candidate.get("raw") or {}
+    if raw.get("saved") or str(candidate.get("id")).startswith(SAVED_PREFIX):
+        return None
+    ids = cursor_ids(source)
+    cursors = {key: ids[key] for key in raw.get("keys") or () if key in ids}
+    hits = list(raw.get("hit_ts") or ())
+    seen = list(raw.get("seen_ts") or ())
+    if not cursors or max(len(hits), len(seen)) > replay.MAX_IDS:
+        return None
+    snapshot = {
+        "v": replay.VERSION,
+        "cursors": cursors,
+        "hits": hits,
+        "mention": bool(raw.get("via_mention")),
+        "replies": int(raw.get("reply_hint") or 0),
+        "root_seen": bool(raw.get("root_seen")),
+    }
+    if raw.get("dm_session"):
+        snapshot["dm"] = {
+            "first": raw.get("session_first"),
+            "last": raw.get("session_last"),
+            "thread": bool(raw.get("anchor_thread")),
+            "seen": seen,
+        }
+    return snapshot
+
+
+def _replay_group(item_id, snapshot):
+    """(channel, root, listing group) a row's record describes, or None when
+    unusable. Every timestamp is checked before it can reach a read call."""
+    def stamps(values):
+        return (isinstance(values, list) and len(values) <= replay.MAX_IDS
+                and all(isinstance(v, str) and _STAMP_RE.match(v)
+                        for v in values))
+
+    match = _REPLAY_ID.match(str(item_id))
+    if (
+        match is None or not isinstance(snapshot, dict)
+        or snapshot.get("v") != replay.VERSION
+        or not stamps(snapshot.get("hits"))
+        or type(snapshot.get("replies")) is not int
+        or snapshot["replies"] < 0
+    ):
+        return None
+    channel, root, version, _first = match.groups()
+    group = {
+        "ts": version, "normal_ts": version,
+        "mention": snapshot.get("mention") is True,
+        "replies": snapshot["replies"],
+        "keys": set(), "hit_ts": set(snapshot["hits"]),
+        "root_seen": snapshot.get("root_seen") is True,
+        "saved": False, "bare": False, "dm": False, "thread": False,
+        "session_first": None, "session_last": None, "session_seen": [],
+    }
+    session = snapshot.get("dm")
+    if session is not None:
+        if (
+            not isinstance(session, dict) or not stamps(session.get("seen"))
+            or not stamps([session.get("first"), session.get("last")])
+        ):
+            return None
+        group.update({
+            "dm": True, "thread": session.get("thread") is True,
+            "session_first": session["first"],
+            "session_last": session["last"],
+            "session_seen": list(session["seen"]),
+        })
+    return channel, root, group
+
+
+def _replay_refusal(cfg, ids, item_id, entry):
+    if str(item_id).startswith(SAVED_PREFIX):
+        return ("a capture saved by reaction is found by the reaction "
+                "look-back, not offered from the ledger")
+    snapshot = entry.get(replay.FIELD) if isinstance(entry, dict) else None
+    if snapshot is None:
+        return ("its row has no record of how the thread was listed (it was "
+                "parked before the daemon kept one, or its listing had more "
+                f"than {replay.MAX_IDS} messages)")
+    parsed = _replay_group(item_id, snapshot)
+    if parsed is None:
+        return "the record of how its thread was listed is not usable"
+    channel, _root, group = parsed
+    if channel in excluded_channels(cfg):
+        return "its conversation is excluded from capture now"
+    cursors = snapshot.get("cursors")
+    if not isinstance(cursors, dict) or not any(
+            ids.get(key) == value for key, value in cursors.items()):
+        return replay.NOT_LISTED_HERE
+    if group["dm"] and not (
+            cfg["dm_sessions"]["enabled"] and cfg["read_channel_tool"]):
+        return ("it is a DM session, and DM sessions are turned off for its "
+                "source now")
+    return None
+
+
+def replay_refusal(source, item_id, entry):
+    """Why a failing or parked row cannot be offered from the ledger, or None.
+
+    Shared by `retry-parked` (before it resets the row) and the listing
+    (before it offers it)."""
+    return _replay_refusal(
+        settings(source), cursor_ids(source), item_id, entry)
+
+
+def _replay_rows(source, cfg, processed):
+    """{thread source id: (mark, row id, channel, root, group)} of the marked
+    rows this source may offer again. A group's `keys` are the queries of the
+    row that this source still runs."""
+    ids = cursor_ids(source)
+    rows = {}
+    for item_id, entry in replay.marked(
+            processed, source.get("_routine_id"), "slack_mcp"):
+        reason = _replay_refusal(cfg, ids, item_id, entry)
+        if reason:
+            if reason != replay.NOT_LISTED_HERE:  # another source's, maybe
+                log(f"slack_mcp: the retry of {item_id} is not offered: "
+                    f"{reason}")
+            continue
+        channel, root, group = _replay_group(item_id, entry[replay.FIELD])
+        group["keys"] = {
+            key for key, value in entry[replay.FIELD]["cursors"].items()
+            if ids.get(key) == value
+        }
+        rows[f"slack:{channel}:{root}"] = (
+            entry[replay.MARK], item_id, channel, root, group)
+    return rows
+
+
+def _merge_replay(group, extra):
+    """`group` (listed in this run) with what a marked row of the same thread
+    listed: one candidate, under this run's version, with the evidence of
+    both listings."""
+    group["hit_ts"] |= extra["hit_ts"]
+    group["mention"] = group["mention"] or extra["mention"]
+    group["replies"] = max(group["replies"], extra["replies"])
+    group["root_seen"] = group["root_seen"] or extra["root_seen"]
+    return group
+
+
 def candidates(source):
     """List new or changed thread candidates; see the module docstring."""
     cfg = settings(source)
@@ -1995,6 +2162,9 @@ def candidates(source):
     ready, waiting = [], []
     saved_rows = []
     current = {}
+    # Rows `retry-parked` reset (see replay.py), by thread source id.
+    retried = _replay_rows(source, cfg, processed)
+    carried = {}  # candidate id -> the mark it carries
     for (channel, root), group in groups.items():
         anchor_id = f"slack:{channel}:{root}"
         saved_key = f"{SAVED_PREFIX}{anchor_id}"
@@ -2014,6 +2184,9 @@ def candidates(source):
             saved_rows.append((
                 float(group["ts"]), saved_key, anchor_id, channel, root, group,
             ))
+            # The saved capture reads the whole thread: it is the one
+            # candidate, and its own row says how the thread ended.
+            retried.pop(anchor_id, None)
             continue
         if not group["normal_ts"]:
             # Only a reaction listed it and that was already captured: replies
@@ -2039,6 +2212,12 @@ def candidates(source):
             # The saved capture already read this far; only a genuinely newer
             # reply is ordinary work.
             continue
+        if anchor_id in retried:
+            # The window offers the thread too: one candidate, this one, with
+            # the evidence of the reset row's listing and its mark.
+            carried[candidate_id], _row, _ch, _root, extra = retried.pop(
+                anchor_id)
+            _merge_replay(group, extra)
         row = (float(group["normal_ts"]), candidate_id, anchor_id, channel,
                root, group)
         (waiting if float(group["normal_ts"]) > settle_before
@@ -2052,6 +2231,22 @@ def candidates(source):
         log(f"slack_mcp: {len(saved_rows) - len(saved_take)} saved thread(s) "
             "over the per-run cap wait for the next run")
     room = max(0, budget - len(saved_take))
+    # The reset rows the window did not offer come from the ledger, oldest
+    # first, within the per-run cap (they take its slots: a run reads and
+    # analyzes no more threads than before).
+    replays = sorted(
+        (float(group["normal_ts"]), row_id, anchor_id, channel, root, group,
+         mark)
+        for anchor_id, (mark, row_id, channel, root, group) in retried.items()
+    )
+    replay_room = min(replay.MAX_PER_RUN, room)
+    if len(replays) > replay_room:
+        log(f"slack_mcp: {len(replays) - replay_room} retried thread(s) over "
+            f"the replay cap ({replay_room} a run) wait for the next run")
+    replays = replays[:replay_room]
+    for _ts, row_id, anchor_id, _ch, _root, _group_, _mark in replays:
+        current[anchor_id] = row_id
+    room -= len(replays)
     over = ready[room:]
     ready = ready[:room]
     batch = {
@@ -2067,6 +2262,14 @@ def candidates(source):
             candidate_id, anchor_id, channel, root, group, batch,
             saved=True, save_tag=cfg["save_reaction_tag"],
         ))
+    for _ts, row_id, anchor_id, channel, root, group, mark in replays:
+        batch["order"].append((channel, root))
+        candidate = _candidate(
+            row_id, anchor_id, channel, root, group, batch,
+            save_tag=_inherited_tag(cfg, processed, anchor_id),
+        )
+        candidate["raw"].update({"replayed": True, replay.MARK: mark})
+        out.append(candidate)
     for _ts, candidate_id, anchor_id, channel, root, group in ready:
         batch["order"].append((channel, root))
         out.append(_candidate(
@@ -2079,6 +2282,9 @@ def candidates(source):
             deferred=True,
             save_tag=_inherited_tag(cfg, processed, anchor_id),
         ))
+    for candidate in out:
+        if candidate["id"] in carried:
+            candidate["raw"][replay.MARK] = carried[candidate["id"]]
     # Watermarks: nothing at or after the oldest deferred thread, or past a
     # capped search's fully read prefix, may be committed.
     deferred_floor = min(
@@ -2112,6 +2318,7 @@ def candidates(source):
         f"{len(saved_take) + len(ready)} to process "
         f"({len(saved_take)} saved by reaction), {len(waiting)} settling, "
         f"{len(over)} over the per-run cap, {len(capped)} capped search(es)"
+        + (f", {len(replays)} retried from the ledger" if replays else "")
     )
     return out
 
