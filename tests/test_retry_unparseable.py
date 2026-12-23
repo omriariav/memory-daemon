@@ -330,6 +330,32 @@ class PlanTest(unittest.TestCase):
     def test_saves_alone_rewind_nothing(self):
         self.assertEqual(plan({SAVED_A: row()})["rewinds"], [])
 
+    def test_two_sources_keep_their_own_mention_and_dm_cursors(self):
+        other = dict(SOURCE, self_user_id="U0EXAMPLEB", channels=[CHAN3])
+        ids = slack_mcp.cursor_ids(other)
+        self.assertNotEqual(ids["me"], ME)
+        self.assertNotEqual(ids["dms"], DMS)
+        routines = {"routine-a": {"id": "routine-a",
+                                  "sources": [SOURCE, other]}}
+        records = dict(cursors())
+        for cursor_id in (ids["me"], ids["dms"]):
+            records.update([cursor("routine-a", cursor_id)])
+        found = plan({ORD_DM: row()}, records, routines=routines)
+        self.assertEqual(
+            {k for k, _o, _n in found["rewinds"]},
+            {f"routine-a:{i}" for i in (DMS, ME, ids["me"], ids["dms"])})
+
+    def test_a_channel_cursor_of_another_source_is_found(self):
+        other = dict(SOURCE, self_user_id="U0EXAMPLEB", channels=[CHAN4])
+        routines = {"routine-a": {"id": "routine-a",
+                                  "sources": [SOURCE, other]}}
+        own = slack_mcp.cursor_ids(other)[f"channels:{CHAN4}"]
+        records = dict(cursors())
+        records.update([cursor("routine-a", own)])
+        found = plan({ORD_MENTION: row()}, records, routines=routines)
+        self.assertEqual({k for k, _o, _n in found["rewinds"]},
+                         {f"routine-a:{own}"})
+
     def test_a_read_failed_dm_rewinds_like_an_ordinary_one(self):
         self.assertEqual(self.rewound({DM_FAILED: row("read failed")}),
                          {f"routine-a:{DMS}", f"routine-a:{ME}"})

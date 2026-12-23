@@ -682,14 +682,20 @@ def _rewinds(entries, cursors, since, routines, keys):
         by_rule.setdefault(str(entries[key].get("rule_id")), []).append(key)
     rewinds = []
     for rule, rows in sorted(by_rule.items()):
-        ids = {}
-        for source in _slack_sources(routines.get(rule)):
-            ids.update(slack_mcp.cursor_ids(source))
+        # One cursor-id map per source: two sources of a routine each have
+        # their own mentions and DM cursors, and a merged map would keep one.
+        maps = [slack_mcp.cursor_ids(source)
+                for source in _slack_sources(routines.get(rule))]
         channels = {_ordinary_parts(k)[0] for k in rows}
-        covered = {c for c in channels if f"channels:{c}" in ids}
-        wanted = {ids[f"channels:{c}"] for c in covered}
-        if channels - covered:
-            wanted |= {i for q, i in ids.items() if not q.startswith("channels:")}
+        covered = {c for c in channels
+                   if any(f"channels:{c}" in ids for ids in maps)}
+        wanted = set()
+        for ids in maps:
+            wanted |= {ids[f"channels:{c}"] for c in channels
+                       if f"channels:{c}" in ids}
+            if channels - covered:
+                wanted |= {i for q, i in ids.items()
+                           if not q.startswith("channels:")}
         for cursor_id in sorted(wanted):
             record = cursors.get(f"{rule}:{cursor_id}")
             if not isinstance(record, dict) or record.get("kind") != "slack_mcp":
