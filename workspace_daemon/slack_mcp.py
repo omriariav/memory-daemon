@@ -767,7 +767,19 @@ def parse_search(text):
 
 # --- thread parsing ----------------------------------------------------------
 
-_THREAD_MARKER = re.compile(r"\n\n=== THREAD REPLIES \((\d+) total\) ===\n\n")
+# Two spellings of the reply marker. The connector wrote `(N total)` until
+# about 9 Dec 2026, then `(K of M replies)`: K replies on this page, M in the
+# whole thread (M > K means earlier replies were not returned).
+_THREAD_MARKER = re.compile(
+    r"\n\n=== THREAD REPLIES \((?:(?P<total>\d+) total"
+    r"|(?P<page>\d+) of (?P<all>\d+) replies)\) ===\n\n"
+)
+# A line that looks like a reply marker or a reply block, however spelled. If
+# no marker we understand is present, a body holding one must not be read as a
+# parent alone: that would fold the replies into the parent's text.
+_THREAD_REPLY_LOOKALIKE = re.compile(
+    r"(?m)^(?:=== THREAD REPLIES\b|--- Reply \d+ of \d+ ---$)"
+)
 # Slack Connect members carry an org suffix: "(U0…, external: <org>)".
 _THREAD_AUTHOR = re.compile(
     r"^From: (?P<name>.*?)[ \t]*(?:<\[?EMAIL:[^>\n]*>[ \t]*)?"
@@ -818,9 +830,9 @@ def parse_thread(text, now=None, channel=None):
 
     The page holds the parent and the newest replies requested; the counts in
     its headers are per page. `more` means the connector reports earlier
-    replies it did not return. Reply timestamps must be after the parent's,
-    non-decreasing and not in the future. Exactly one consistent parse is
-    accepted.
+    replies it did not return (a cursor, or a marker saying M > K replies).
+    Reply timestamps must be after the parent's, non-decreasing and not in
+    the future. Exactly one consistent parse is accepted.
 
     A page may open with `Channel: <label> (<id>)` before the parent header
     (the connector's format since about 9 Dec 2026; the older bare format is
@@ -846,16 +858,25 @@ def parse_thread(text, now=None, channel=None):
     parses = []
     markers = list(_THREAD_MARKER.finditer(body))
     if not markers:
+        if _THREAD_REPLY_LOOKALIKE.search(body):
+            raise SlackMcpParseError("thread reply marker is not understood")
         parent = _thread_message(body.rstrip("\n"))
         if parent:
-            parses.append((parent, []))
+            parses.append((parent, [], False))
     for marker in markers:
-        replies = _reply_blocks(body[marker.end():], int(marker.group(1)))
+        if marker.group("total") is not None:
+            count, page_more = int(marker.group("total")), False
+        else:
+            count, whole = int(marker.group("page")), int(marker.group("all"))
+            if whole < count:
+                continue  # K of M with M < K cannot be a real marker
+            page_more = whole > count
+        replies = _reply_blocks(body[marker.end():], count)
         parent = _thread_message(body[:marker.start()].rstrip("\n"))
         if replies is not None and parent:
-            parses.append((parent, replies))
+            parses.append((parent, replies, page_more))
     valid = []
-    for parent, replies in parses:
+    for parent, replies, page_more in parses:
         first = float(parent["ts"])
         stamps = [float(r["ts"]) for r in replies]
         if (
@@ -864,13 +885,13 @@ def parse_thread(text, now=None, channel=None):
             and stamps == sorted(stamps)
             and all(t <= limit for t in stamps)
         ):
-            valid.append((parent, replies))
+            valid.append((parent, replies, page_more))
     if len(valid) != 1:
         raise SlackMcpParseError(
             "thread result is ambiguous" if valid
             else "thread result is malformed"
         )
-    return valid[0][0], valid[0][1], more
+    return valid[0][0], valid[0][1], more or valid[0][2]
 
 
 _CHANNEL_HEAD = re.compile(r"\AChannel: (?P<label>[^\n]*?) \((?P<id>[A-Z0-9]+)\)\n")
