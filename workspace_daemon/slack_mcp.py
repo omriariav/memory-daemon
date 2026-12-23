@@ -210,6 +210,10 @@ CHANNELS_PER_QUERY = 15
 SEARCH_LIMIT = 20
 THREADS_PER_SESSION = 8
 MAX_READ_ATTEMPTS = 3
+# Stamped on an `unreadable` ledger row: which reading of the connector's
+# thread format judged it. 1 = before the Channel line and the `(K of M
+# replies)` marker were read (a row of that time has no stamp at all); 2 = now.
+THREAD_PARSER_VERSION = 2
 # A thread read alone in its session that yields nothing, run after run.
 MAX_LONE_FAILURES = 6
 FUTURE_SLACK_SECONDS = 300
@@ -3244,6 +3248,7 @@ def _mark_unreadable(routine, candidate, batch, reason):
             "processed_at": utc_now_iso(),
             "slack_mcp": "unreadable",
             "reason": reason,
+            "parser_version": THREAD_PARSER_VERSION,
         })
     _clear_attempts(candidate["id"])
     log(f"slack_mcp: thread {candidate['raw']['channel']} "
@@ -3285,19 +3290,36 @@ def _read_threads(batch, wanted):
         if len(todo) == 1:
             batch["lone"] = wanted
         raise claude_bridge.BridgeError(batch["error"])
+    outcomes = {}
     for key, text in zip(todo, texts):
         if text is None:
-            batch["threads"][key] = {"status": "missing"}
+            outcomes[key] = {"status": "missing"}
             continue
         try:
             parsed = parse_thread(text, channel=key[0])
-        except SlackMcpParseError:
-            batch["threads"][key] = {"status": "invalid"}
+        except SlackMcpParseError as exc:
+            # The error kind and the channel id only, never message text.
+            log(f"slack_mcp: thread read for {key[0]} unparseable: {exc}")
+            outcomes[key] = {"status": "invalid"}
             continue
         if parsed[0]["ts"] != key[1]:
-            batch["threads"][key] = {"status": "invalid"}
+            log(f"slack_mcp: thread read for {key[0]} is not the anchor's")
+            outcomes[key] = {"status": "invalid"}
         else:
-            batch["threads"][key] = {"status": "ok", "parsed": parsed}
+            outcomes[key] = {"status": "ok", "parsed": parsed}
+    if (
+        len(todo) > 1
+        and not any(o["status"] == "ok" for o in outcomes.values())
+    ):
+        # Every thread of the session unreadable, and at least one of them
+        # unparseable (all-None returned above): the connector's format moved
+        # under us far more likely than every thread being bad. Fail for the
+        # run, record nothing, charge no thread; the next run reads them again.
+        batch["error"] = "thread reads were all unparseable"
+        log(f"slack_mcp: all {len(todo)} thread read(s) of the session were "
+            "unusable; treated as an outage, nothing recorded")
+        raise claude_bridge.BridgeError(batch["error"])
+    batch["threads"].update(outcomes)
 
 
 def _ts_bound(ts, delta):
@@ -3622,8 +3644,14 @@ def fetch(routine, candidate, source=None):
             raise
     outcome = batch["threads"][key]
     if outcome["status"] == "invalid":
-        _mark_unreadable(routine, candidate, batch, "unparseable")
-        raise SlackMcpError("thread result was unusable; recorded as unreadable")
+        # A thread read alone, or beside threads that did parse. A format
+        # change would not look like this twice, so it is tried again before
+        # it is given up on, like a read that failed.
+        if _bump_attempts(candidate["id"]) >= MAX_READ_ATTEMPTS:
+            _mark_unreadable(routine, candidate, batch, "unparseable")
+            raise SlackMcpError(
+                "thread result was unusable; recorded as unreadable")
+        raise SlackMcpError("thread result was unusable; will be read again")
     if outcome["status"] == "missing":
         if _bump_attempts(candidate["id"]) >= MAX_READ_ATTEMPTS:
             _mark_unreadable(routine, candidate, batch, "read failed")

@@ -1358,23 +1358,101 @@ class FetchTest(BridgeTestCase):
         item = self.fetch(slack_mcp.candidates(source())[0])
         self.assertIn("authored", item["frontmatter"]["slack_owner_evidence"])
 
-    def test_unparseable_thread_is_terminal_immediately(self):
+    def lone_listing(self, store):
+        self.connector.search = lambda a: search_text([{"ts": ROOT}])
+        return slack_mcp.candidates(source(_processed=store))[0]
+
+    def test_unparseable_thread_is_terminal_only_after_repeated_reads(self):
         store = mock.Mock(get=lambda i: None)
         self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
-        self.connector.search = lambda a: search_text([{"ts": ROOT}])
-        listing = slack_mcp.candidates(source(_processed=store))
-        with self.assertRaises(slack_mcp.SlackMcpError):
-            self.fetch(listing[0])
-        store.record.assert_called_once()
+        for attempt in range(1, slack_mcp.MAX_READ_ATTEMPTS + 1):
+            candidate = self.lone_listing(store)
+            with self.assertRaises(slack_mcp.SlackMcpError):
+                self.fetch(candidate)
+            self.assertEqual(store.record.call_count,
+                             int(attempt == slack_mcp.MAX_READ_ATTEMPTS))
+        entry = store.record.call_args[0][1]
+        self.assertEqual(entry["slack_mcp"], "unreadable")
+        self.assertEqual(entry["reason"], "unparseable")
+        self.assertEqual(entry["parser_version"],
+                         slack_mcp.THREAD_PARSER_VERSION)
 
-    def test_mismatched_parent_is_terminal(self):
+    def test_a_thread_that_reads_again_is_not_given_up_on(self):
+        store = mock.Mock(get=lambda i: None)
+        self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
+        with self.assertRaises(slack_mcp.SlackMcpError):
+            self.fetch(self.lone_listing(store))
+        self.connector.thread = lambda a: thread_text(channel_head=True)
+        item = self.fetch(self.lone_listing(store))
+        self.assertIn("parent text", item["body"])
+        store.record.assert_not_called()
+        self.assertEqual(slack_mcp._load_attempts(), {})
+
+    def test_mismatched_parent_is_terminal_after_repeated_reads(self):
         store = mock.Mock(get=lambda i: None)
         self.connector.thread = lambda a: thread_text(root=ts_at(1))
-        self.connector.search = lambda a: search_text([{"ts": ROOT}])
-        listing = slack_mcp.candidates(source(_processed=store))
-        with self.assertRaises(slack_mcp.SlackMcpError):
-            self.fetch(listing[0])
+        for _ in range(slack_mcp.MAX_READ_ATTEMPTS):
+            with self.assertRaises(slack_mcp.SlackMcpError):
+                self.fetch(self.lone_listing(store))
         store.record.assert_called_once()
+
+    def test_every_thread_of_a_session_unparseable_is_an_outage(self):
+        stamps = [ts_at(100), ts_at(200), ts_at(300)]
+        self.connector.search = lambda a: search_text(
+            [{"ts": ts} for ts in stamps])
+        store = mock.Mock(get=lambda i: None)
+        self.connector.thread = lambda a: thread_text(a["message_ts"]).replace(
+            "=== THREAD PARENT MESSAGE ===", "=== A NEW HEADER ===")
+        with mock.patch.object(slack_mcp, "log") as log:
+            listing = slack_mcp.candidates(source(_processed=store))
+            for candidate in listing:
+                with self.assertRaises(claude_bridge.BridgeError):
+                    self.fetch(candidate)
+        self.assertEqual(len([t for t in self.connector.tools_called()
+                              if t == THREAD]), 1)  # sticky for the run
+        store.record.assert_not_called()
+        self.assertEqual(slack_mcp._load_attempts(), {})
+        self.assertTrue(any("outage" in str(c) for c in log.call_args_list))
+
+    def test_one_unparseable_thread_beside_good_ones_is_tried_again(self):
+        stamps = [ts_at(100), ts_at(200), ts_at(300)]
+        self.connector.search = lambda a: search_text(
+            [{"ts": ts} for ts in stamps])
+        store = mock.Mock(get=lambda i: None)
+        self.connector.thread = lambda a: (
+            json.dumps({"messages": "garbage"}) if a["message_ts"] == stamps[1]
+            else thread_text(a["message_ts"]))
+        listing = slack_mcp.candidates(source(_processed=store))
+        self.assertIn("parent text", self.fetch(listing[0])["body"])
+        with self.assertRaisesRegex(slack_mcp.SlackMcpError, "read again"):
+            self.fetch(listing[1])
+        self.assertIn("parent text", self.fetch(listing[2])["body"])
+        store.record.assert_not_called()
+        self.assertEqual(
+            slack_mcp._load_attempts()[listing[1]["id"]]["n"], 1)
+
+    def test_the_log_names_the_error_kind_and_channel_never_the_text(self):
+        secret = "never-in-a-log-xyz"
+        store = mock.Mock(get=lambda i: None)
+        self.connector.thread = lambda a: thread_text(
+            parent_text=secret, channel_head=CHAN2)
+        with mock.patch.object(slack_mcp, "log") as log:
+            with self.assertRaises(slack_mcp.SlackMcpError):
+                self.fetch(self.lone_listing(store))
+        lines = " | ".join(str(c.args[0]) for c in log.call_args_list)
+        self.assertIn(f"thread read for {CHAN} unparseable", lines)
+        self.assertIn("another channel", lines)
+        self.assertNotIn(secret, lines)
+        self.assertNotIn(CHAN2, lines)
+
+    def test_a_read_failed_row_carries_the_parser_version_too(self):
+        store = mock.Mock(get=lambda i: None)
+        slack_mcp._mark_unreadable(
+            {"id": "r"}, self.lone_listing(store), {"processed": store},
+            "read failed")
+        entry = store.record.call_args[0][1]
+        self.assertEqual(entry["parser_version"],
+                         slack_mcp.THREAD_PARSER_VERSION)
 
     def test_session_failure_is_sticky_for_the_run(self):
         candidate = self.listing()[0]
@@ -1487,8 +1565,9 @@ class NewThreadShapeFetchTest(BridgeTestCase):
         self.connector.thread = lambda a: thread_text(
             replies=[(ts_at(200), BOB, "stray")], channel_head=CHAN2,
             whole=1)
-        with self.assertRaises(slack_mcp.SlackMcpError):
-            self.fetch(self.candidate())
+        for _ in range(slack_mcp.MAX_READ_ATTEMPTS):
+            with self.assertRaises(slack_mcp.SlackMcpError):
+                self.fetch(self.candidate())
         self.store.record.assert_called_once()
         entry = self.store.record.call_args[0][1]
         self.assertEqual(entry["slack_mcp"], "unreadable")
