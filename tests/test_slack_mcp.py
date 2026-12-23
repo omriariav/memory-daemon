@@ -1423,6 +1423,78 @@ class FetchTest(BridgeTestCase):
         self.assertEqual(item, expected)
 
 
+class NewThreadShapeFetchTest(BridgeTestCase):
+    """Captures of a thread read in the connector's shape since about 9 Dec
+    2026: a `Channel: <label> (<id>)` line, then the parent, then a
+    `(K of M replies)` marker. Synthetic text only."""
+
+    def setUp(self):
+        super().setUp()
+        self.store = mock.Mock(get=lambda i: None)
+
+    def candidate(self, **raw):
+        self.connector.search = lambda a: search_text([{"ts": ROOT, **raw}])
+        return slack_mcp.candidates(source(_processed=self.store))[0]
+
+    def fetch(self, candidate):
+        return slack_mcp.fetch({"id": "r"}, candidate, source())
+
+    def test_a_thread_without_replies_is_captured(self):
+        self.connector.thread = lambda a: thread_text(channel_head=True)
+        item = self.fetch(self.candidate())
+        self.assertEqual(item["title"], "parent text")
+        self.assertIn("Bob Example: parent text", item["body"])
+        self.store.record.assert_not_called()
+
+    def test_a_page_with_every_reply_is_captured(self):
+        replies = [(ts_at(200), BOB, "first reply"),
+                   (ts_at(300), BOB, "second reply")]
+        self.connector.thread = lambda a: thread_text(
+            replies=replies, channel_head=True, whole=2)
+        item = self.fetch(self.candidate())
+        self.assertEqual(item["title"], "parent text")
+        self.assertIn("first reply", item["body"])
+        self.assertIn("second reply", item["body"])
+        self.assertNotIn("earlier replies omitted", item["body"])
+        self.store.record.assert_not_called()
+
+    def test_a_page_with_fewer_replies_than_the_thread_notes_the_rest(self):
+        replies = [(ts_at(200), BOB, "newest reply")]
+        self.connector.thread = lambda a: thread_text(
+            replies=replies, channel_head=True, whole=5)
+        item = self.fetch(self.candidate())
+        self.assertIn("newest reply", item["body"])
+        self.assertIn("[earlier replies omitted]", item["body"])
+        self.store.record.assert_not_called()
+
+    def test_replies_never_land_in_the_parents_text(self):
+        # The regression of the format change: a body the parser did not take
+        # as parent plus replies was read as a parent alone, with the marker
+        # and the reply blocks inside its text.
+        replies = [(ts_at(200), BOB, "a reply")]
+        text = thread_text(replies=replies, channel_head=True, whole=1)
+        parent, got, _ = slack_mcp.parse_thread(text, now=NOW, channel=CHAN)
+        self.assertEqual(parent["text"], "parent text")
+        self.assertEqual([r["text"] for r in got], ["a reply"])
+        for marker in ("THREAD REPLIES", "--- Reply"):
+            self.assertNotIn(marker, parent["text"])
+        self.connector.thread = lambda a: text
+        item = self.fetch(self.candidate())
+        self.assertNotIn("THREAD REPLIES", item["body"])
+        self.assertNotIn("--- Reply", item["body"])
+
+    def test_a_result_for_another_channel_is_not_captured(self):
+        self.connector.thread = lambda a: thread_text(
+            replies=[(ts_at(200), BOB, "stray")], channel_head=CHAN2,
+            whole=1)
+        with self.assertRaises(slack_mcp.SlackMcpError):
+            self.fetch(self.candidate())
+        self.store.record.assert_called_once()
+        entry = self.store.record.call_args[0][1]
+        self.assertEqual(entry["slack_mcp"], "unreadable")
+        self.assertNotIn("stray", json.dumps(entry))
+
+
 class DmEvidenceTest(BridgeTestCase):
     def evidence(self, channel, label):
         self.connector.search = lambda a: (
