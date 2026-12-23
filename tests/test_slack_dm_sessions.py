@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 from workspace_daemon import (
-    comms_inbox,
+    claude_bridge, comms_inbox,
     config, count_only, runner, slack_mcp, slack_watch,
 )
 
@@ -18,6 +18,7 @@ from test_slack_save_reaction import EMOJI, saved_search
 DM = "D0EXAMPLE03"
 MPIM = "G0EXAMPLE04"
 CHANNEL_TOOL = "mcp__example_slack__slack_read_channel"
+THREAD_TOOL = "mcp__example_slack__slack_read_thread"
 SESSIONS = {"enabled": True}
 MIN = 60
 
@@ -366,6 +367,102 @@ class ReadTest(SessionCase):
 def slack_mcp_thread():
     from test_slack_mcp import THREAD
     return THREAD
+
+
+class ThreadParseTest(SessionCase):
+    """The thread read of a DM session whose anchor has replies."""
+    DM2 = "D0EXAMPLE05"
+
+    def setUp(self):
+        super().setUp()
+        from test_slack_mcp import thread_text
+        self.thread_text = thread_text
+        self.primed = False
+        self.connector.channel = lambda a: channel_text(
+            [(ts_at(100), BOB, "Bob Example", "anchor message")],
+            channel=a["channel_id"])
+
+    def candidates(self, channels):
+        """One session per channel whose anchor has a thread."""
+        channels = list(channels)
+        if not self.primed:  # the session's first run
+            first = [h for c in channels
+                     for h in (dm_hit(100, ch=c), dm_hit(160, ch=c))]
+            self.listing(first, channels=channels)
+            self.primed = True
+        later = [h for c in channels
+                 for h in (dm_hit(100, replies=1, ch=c), dm_hit(220, ch=c),
+                           dm_hit(300, root=ts_at(100), ch=c))]
+        out = self.listing(later, channels=channels)
+        self.assertEqual(len(out), len(channels))
+        for candidate in out:
+            self.assertTrue(candidate["raw"].get("anchor_thread"))
+        return out
+
+    def fetch(self, candidate, channels):
+        return slack_mcp.fetch(
+            {"id": "r"}, candidate, dm_source(channels=list(channels)))
+
+    def test_the_new_thread_shape_is_read_into_the_session(self):
+        self.connector.thread = lambda a: self.thread_text(
+            root=ts_at(100), parent_text="anchor message", whole=1,
+            replies=[(ts_at(300), BOB, "a reply in the thread")],
+            channel_head=a["channel_id"])
+        (candidate,) = self.candidates([DM])
+        item = self.fetch(candidate, [DM])
+        self.assertIn("a reply in the thread", item["body"])
+        self.assertIn("anchor message", item["body"])
+
+    def test_an_unparseable_thread_read_is_tried_again_then_recorded(self):
+        self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
+        store = _Ledger()
+        for attempt in range(1, slack_mcp.MAX_READ_ATTEMPTS + 1):
+            (candidate,) = self.candidates([DM])
+            candidate["raw"]["_batch"]["processed"] = store
+            with self.assertRaises(slack_mcp.SlackMcpError):
+                self.fetch(candidate, [DM])
+            self.assertEqual(candidate["id"] in store,
+                             attempt == slack_mcp.MAX_READ_ATTEMPTS)
+        row = store[candidate["id"]]
+        self.assertEqual((row["slack_mcp"], row["reason"]),
+                         ("unreadable", "unparseable"))
+        self.assertEqual(row["parser_version"], slack_mcp.THREAD_PARSER_VERSION)
+
+    def test_a_thread_read_that_returns_nothing_stays_a_read_failure(self):
+        self.connector.errors = lambda tool, a: tool == THREAD_TOOL
+        store = _Ledger()
+        for _ in range(slack_mcp.MAX_READ_ATTEMPTS):
+            (candidate,) = self.candidates([DM])
+            candidate["raw"]["_batch"]["processed"] = store
+            with self.assertRaises(slack_mcp.SlackMcpError):
+                self.fetch(candidate, [DM])
+        self.assertEqual(store[candidate["id"]]["reason"], "read failed")
+
+    def test_every_session_unparseable_is_an_outage(self):
+        self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
+        store = _Ledger()
+        channels = [DM, self.DM2]
+        listing = self.candidates(channels)
+        self.assertEqual(len(listing), 2)
+        for candidate in listing:
+            candidate["raw"]["_batch"]["processed"] = store
+            with self.assertRaises(claude_bridge.BridgeError):
+                self.fetch(candidate, channels)
+        self.assertEqual(dict(store), {})
+        self.assertEqual(slack_mcp._load_attempts(), {})
+
+    def test_the_log_names_the_error_kind_and_channel_only(self):
+        body_text = "never-in-a-log-xyz"
+        self.connector.thread = lambda a: self.thread_text(
+            root=ts_at(100), parent_text=body_text, channel_head=self.DM2)
+        (candidate,) = self.candidates([DM])
+        with mock.patch.object(slack_mcp, "log") as log:
+            with self.assertRaises(slack_mcp.SlackMcpError):
+                self.fetch(candidate, [DM])
+        lines = " | ".join(str(c.args[0]) for c in log.call_args_list)
+        self.assertIn(f"thread read for {DM} unparseable", lines)
+        self.assertNotIn(body_text, lines)
+        self.assertNotIn(self.DM2, lines)
 
 
 class InteractionTest(SessionCase):

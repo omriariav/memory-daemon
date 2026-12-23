@@ -3413,32 +3413,47 @@ def _read_dm_sessions(batch, wanted):
     except claude_bridge.BridgeError as exc:
         batch["error"] = str(exc)
         raise
+    outcomes = {}
     for key in todo:
         if key in batch["threads"]:
             continue
         messages = list(pages[key])
         more = bool(cursors[key])
         if key in thread_texts:
+            if thread_texts[key] is None:
+                outcomes[key] = {"status": "missing"}
+                continue
             try:
-                if thread_texts[key] is None:
-                    raise SlackMcpParseError("no thread result")
                 parent, replies, thread_more = parse_thread(
                     thread_texts[key], channel=key[0])
                 if parent["ts"] != key[1]:
                     raise SlackMcpParseError("thread is not the anchor's")
-            except SlackMcpParseError:
-                batch["threads"][key] = {"status": "missing"}
+            except SlackMcpParseError as exc:
+                # The error kind and the channel id only, never message text.
+                log(f"slack_mcp: DM session thread read for {key[0]} "
+                    f"unparseable: {exc}")
+                outcomes[key] = {"status": "invalid"}
                 continue
             messages.extend([parent] + replies)
             more = more or thread_more
         by_ts = {}
         for message in messages:
             by_ts.setdefault(message["ts"], message)
-        batch["threads"][key] = {
+        outcomes[key] = {
             "status": "ok",
             "parsed": (sorted(by_ts.values(), key=lambda m: float(m["ts"])),
                        more),
         }
+    read = [outcomes[k]["status"] for k in thread_texts if k in outcomes]
+    if len(read) > 1 and "ok" not in read and "invalid" in read:
+        # As for plain threads (_read_threads): every thread read of the
+        # session unusable and some unparseable is the connector's format
+        # moving, not every session being bad. Record nothing, charge nobody.
+        batch["error"] = "thread reads were all unparseable"
+        log(f"slack_mcp: all {len(read)} DM session thread read(s) were "
+            "unusable; treated as an outage, nothing recorded")
+        raise claude_bridge.BridgeError(batch["error"])
+    batch["threads"].update(outcomes)
 
 
 def _lone(batch, key):
