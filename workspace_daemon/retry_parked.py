@@ -640,13 +640,15 @@ def plan_unparseable(entries, cursors, since, routines=None, now=None,
             plan["older"].append(key)
         elif kind == "saved":
             # The save search lists back `save_reaction_lookback_days` from
-            # now, by the message's date; a routine with no save reactions
-            # does not search for saves at all.
+            # the time it runs, by the message's date; a routine with no
+            # save reactions does not search for saves at all.
             days = [
                 slack_mcp.settings(src)["save_reaction_lookback_days"]
                 for src in sources if src.get("save_reactions")
             ]
-            if days and parts[1] >= now - min(days) * 86400:
+            # One day short of the look-back: the search is run a little
+            # after "now", and a root at the very edge may be out of it.
+            if days and parts[1] >= now - (min(days) - 1) * 86400:
                 plan["saved"].append(key)
             else:
                 plan["saved_stale"].append(key)

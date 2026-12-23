@@ -238,6 +238,15 @@ class PlanTest(unittest.TestCase):
         self.assertIn(SAVED_STALE, found["saved"])
         self.assertEqual(found["saved_stale"], [])
 
+    def test_a_save_at_the_edge_of_the_look_back_is_kept(self):
+        # Dropped only when its root is a day inside the look-back (13 of 14).
+        inside = f"saved:slack:{CHAN}:{ts(NOW - 12 * DAY - 3600)}"
+        edge = f"saved:slack:{CHAN}:{ts(NOW - 13 * DAY - 3600)}"
+        exact = f"saved:slack:{CHAN}:{ts(NOW - 14 * DAY)}"
+        found = plan({inside: row(), edge: row(), exact: row()})
+        self.assertEqual(found["saved"], [inside])
+        self.assertEqual(found["saved_stale"], sorted([edge, exact]))
+
     def test_a_routine_that_searches_no_saves_lists_none_again(self):
         plain = {k: v for k, v in SOURCE.items() if k != "save_reactions"}
         found = plan(routines={"routine-a": {"id": "routine-a",
