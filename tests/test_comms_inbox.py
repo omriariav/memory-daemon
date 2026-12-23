@@ -824,6 +824,20 @@ class FollowTest(InboxTestCase):
         )
 
 
+    def test_an_unparseable_poll_is_logged_by_kind_and_channel_only(self):
+        self.table[MINE] = [{"ch": OTHER, "uid": ME, "ts": ts_at(10)}]
+        self.connector.thread = lambda a: json.dumps(
+            {"messages": "never-in-a-log-xyz"})
+        with mock.patch.object(slack_mcp, "log") as log:
+            self.run_once()
+        lines = " | ".join(str(c.args[0]) for c in log.call_args_list)
+        self.assertIn(f"comms inbox thread read for {OTHER} unparseable",
+                      lines)
+        self.assertIn("read 0/1 followed thread(s), 1 without a usable result",
+                      lines)
+        self.assertNotIn("never-in-a-log-xyz", lines)
+
+
 class ReviewFixTest(InboxTestCase):
     def test_failed_inbox_search_does_not_mark_the_listing_partial(self):
         def search(args):

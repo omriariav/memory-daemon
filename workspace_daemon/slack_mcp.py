@@ -2654,10 +2654,15 @@ def _poll_threads(cfg, follow, now):
             continue
         try:
             parent, replies, more = parse_thread(text, channel=channel)
-        except SlackMcpParseError:
+        except SlackMcpParseError as exc:
+            # The error kind and the channel id only, never message text.
+            log(f"slack_mcp: comms inbox thread read for {channel} "
+                f"unparseable: {exc}")
             bad += 1
             continue
         if parent["ts"] != root:
+            log(f"slack_mcp: comms inbox thread read for {channel} "
+                "is not the root's")
             bad += 1
             continue
         read += 1
