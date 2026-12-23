@@ -27,7 +27,7 @@ SINCE = calendar.timegm((2026, 12, 20, 0, 0, 0))
 NEW = f"{SINCE + 86400}.000100"
 OLD = f"{SINCE - 86400}.000100"
 ROOT = "1766000000.000100"
-SECRET = "text-that-must-never-be-printed"
+BODY_TEXT = "text-that-must-never-be-printed"
 
 SAVED_A = f"saved:slack:{CHAN}:{ROOT}"
 SAVED_B = f"saved:slack:{DM}:1766000100.000100"
@@ -50,7 +50,7 @@ def unreadable(reason="unparseable", rule="routine-a", **extra):
     row = {
         "rule_id": rule, "source_kind": "slack_mcp",
         "source_id": "slack:thread", "processed_at": "2026-12-14T08:00:00Z",
-        "slack_mcp": "unreadable", "reason": reason, "summary": SECRET,
+        "slack_mcp": "unreadable", "reason": reason, "summary": BODY_TEXT,
     }
     row.update(extra)
     return row
@@ -235,7 +235,7 @@ class DryRunTest(Case):
         self.assertIn(f"cursor routine-a:slack_mcp:channel:{CHAN}:v1: "
                       f"{LATE} -> {TARGET}", out)
         self.assertIn("nothing changed", out)
-        self.assertNotIn(SECRET, out + err)
+        self.assertNotIn(BODY_TEXT, out + err)
         self.assertEqual(self.ledger_text(), ledger_before)
         self.assertEqual(self.cursor_text(), cursors_before)
         self.assertEqual(self.backups("processed.json"), [])
@@ -276,7 +276,7 @@ class ApplyTest(Case):
         code, out, err = self.run_cli("--apply")
         self.assertEqual(code, 0, err)
         self.assertIn("dropped 6 row(s), rewound 3 cursor(s)", out)
-        self.assertNotIn(SECRET, out + err)
+        self.assertNotIn(BODY_TEXT, out + err)
         gone = {SAVED_A, SAVED_B, SAVED_OLD, ORD_NEW, ORD_DM, ORD_OTHER}
         after = self.ledger()
         self.assertEqual(set(after), set(self.before) - gone)

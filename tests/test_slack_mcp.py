@@ -1432,17 +1432,17 @@ class FetchTest(BridgeTestCase):
             slack_mcp._load_attempts()[listing[1]["id"]]["n"], 1)
 
     def test_the_log_names_the_error_kind_and_channel_never_the_text(self):
-        secret = "never-in-a-log-xyz"
+        body_text = "never-in-a-log-xyz"
         store = mock.Mock(get=lambda i: None)
         self.connector.thread = lambda a: thread_text(
-            parent_text=secret, channel_head=CHAN2)
+            parent_text=body_text, channel_head=CHAN2)
         with mock.patch.object(slack_mcp, "log") as log:
             with self.assertRaises(slack_mcp.SlackMcpError):
                 self.fetch(self.lone_listing(store))
         lines = " | ".join(str(c.args[0]) for c in log.call_args_list)
         self.assertIn(f"thread read for {CHAN} unparseable", lines)
         self.assertIn("another channel", lines)
-        self.assertNotIn(secret, lines)
+        self.assertNotIn(body_text, lines)
         self.assertNotIn(CHAN2, lines)
 
     def test_a_read_failed_row_carries_the_parser_version_too(self):
