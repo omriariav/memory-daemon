@@ -4050,10 +4050,14 @@ failed or rate-limited listing, or any failed item, still holds the cursors.
 A thread whose read fails three times, or whose result cannot be parsed three
 times, is recorded in the ledger as unreadable (`slack_mcp: unreadable`, no
 message text, with the `parser_version` that judged it) so it cannot block the
-cursor; a later reply makes a new version that is tried again. A session whose
-threads all fail to parse is an outage (the connector's format moved): nothing
-is recorded and no thread is charged. The ledger stores ids and outcomes, never
-message bodies.
+cursor; a later reply makes a new version that is tried again. A session in which
+no thread read comes back usable (each is missing or unparseable, and at least
+one did not parse) is an outage, since the connector's format has probably
+moved: nothing is recorded and no thread is charged. In a DM-session batch the
+sessions that parsed, or had no thread to read, are kept; a threaded session
+that did not parse is held for the next run, with no charge, while no thread
+read of the batch parsed. The ledger stores ids and outcomes, never message
+bodies.
 
 If the connector changes its thread format and threads were recorded as
 `unparseable` before the parser caught up, fix the parser, then run
@@ -4064,9 +4068,10 @@ takes the run lock, saves a copy of `state/processed.json` (and
 only rows written before the fix (no `parser_version`, or an older one), of a
 routine whose config has a `slack_mcp` source:
 - A save by reaction (`saved:slack:...`) whose root is inside the routine's
-  `save_reaction_lookback_days` (default 14): the row is dropped, and the save
-  search lists the thread again every run. An older root is not listed again:
-  its row is kept and the dry run counts it as "may not be listed again".
+  `save_reaction_lookback_days` (default 14), a day inside it to be safe (13
+  of 14): the row is dropped, and the save search lists the thread again every
+  run. An older root is not listed again: its row is kept and the dry run
+  counts it as "may not be listed again".
 - An ordinary thread or DM session (`slack:<channel>:<root>@<version>`) whose
   version, the newest message its listing showed, is newer than `--since`
   (default `3d`; a duration, a date or an RFC3339 instant; more than 14 days
