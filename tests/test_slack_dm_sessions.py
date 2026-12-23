@@ -451,6 +451,80 @@ class ThreadParseTest(SessionCase):
         self.assertEqual(dict(store), {})
         self.assertEqual(slack_mcp._load_attempts(), {})
 
+    DM3 = "D0EXAMPLE06"
+
+    def mixed(self):
+        """Two sessions with a thread on the anchor, one without."""
+        threaded = [DM, self.DM2]
+        channels = threaded + [self.DM3]
+        first = [h for c in channels
+                 for h in (dm_hit(100, ch=c), dm_hit(160, ch=c))]
+        self.listing(first, channels=channels)
+        later = [h for c in threaded
+                 for h in (dm_hit(100, replies=1, ch=c), dm_hit(220, ch=c),
+                           dm_hit(300, root=ts_at(100), ch=c))]
+        later += [dm_hit(220, ch=self.DM3)]
+        out = self.listing(later, channels=channels)
+        self.assertEqual(len(out), 3)
+        return {c["raw"]["channel"]: c for c in out}, channels
+
+    def test_good_sessions_are_kept_when_threaded_ones_fail_to_parse(self):
+        self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
+        by_channel, channels = self.mixed()
+        self.assertFalse(by_channel[self.DM3]["raw"].get("anchor_thread"))
+        store = _Ledger()
+        for candidate in by_channel.values():
+            candidate["raw"]["_batch"]["processed"] = store
+        item = self.fetch(by_channel[self.DM3], channels)
+        self.assertEqual(item["frontmatter"]["slack_capture_mode"],
+                         "dm_session")
+        for channel in (DM, self.DM2):
+            with self.assertRaisesRegex(slack_mcp.SlackMcpError, "held"):
+                self.fetch(by_channel[channel], channels)
+        # held: nothing recorded, nobody charged
+        self.assertEqual(dict(store), {})
+        self.assertEqual(slack_mcp._load_attempts(), {})
+
+    def test_held_sessions_are_read_again_and_captured_once_they_parse(self):
+        self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
+        by_channel, channels = self.mixed()
+        self.fetch(by_channel[self.DM3], channels)  # reads all three
+        with self.assertRaises(slack_mcp.SlackMcpError):
+            self.fetch(by_channel[DM], channels)
+        self.connector.thread = lambda a: self.thread_text(
+            root=ts_at(100), parent_text="anchor message", whole=1,
+            replies=[(ts_at(300), BOB, "a reply in the thread")],
+            channel_head=a["channel_id"])
+        by_channel, channels = self.listing_again(channels)
+        item = self.fetch(by_channel[DM], channels)
+        self.assertIn("a reply in the thread", item["body"])
+
+    def listing_again(self, channels):
+        later = [h for c in (DM, self.DM2)
+                 for h in (dm_hit(100, replies=1, ch=c), dm_hit(220, ch=c),
+                           dm_hit(300, root=ts_at(100), ch=c))]
+        later += [dm_hit(220, ch=self.DM3)]
+        out = self.listing(later, channels=channels)
+        return {c["raw"]["channel"]: c for c in out}, channels
+
+    def test_a_threaded_session_that_fails_beside_one_that_parsed_is_charged(self):
+        def thread(args):
+            if args["channel_id"] == DM:
+                return json.dumps({"messages": "garbage"})
+            return self.thread_text(
+                root=ts_at(100), parent_text="anchor message", whole=1,
+                replies=[(ts_at(300), BOB, "a reply")],
+                channel_head=args["channel_id"])
+
+        self.connector.thread = thread
+        by_channel, channels = self.mixed()
+        self.assertIn("a reply", self.fetch(by_channel[self.DM2],
+                                            channels)["body"])
+        with self.assertRaisesRegex(slack_mcp.SlackMcpError, "read again"):
+            self.fetch(by_channel[DM], channels)
+        self.assertEqual(
+            slack_mcp._load_attempts()[by_channel[DM]["id"]]["n"], 1)
+
     def test_the_log_names_the_error_kind_and_channel_only(self):
         body_text = "never-in-a-log-xyz"
         self.connector.thread = lambda a: self.thread_text(

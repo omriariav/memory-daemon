@@ -3449,15 +3449,26 @@ def _read_dm_sessions(batch, wanted):
             "parsed": (sorted(by_ts.values(), key=lambda m: float(m["ts"])),
                        more),
         }
-    read = [outcomes[k]["status"] for k in thread_texts if k in outcomes]
-    if len(read) > 1 and "ok" not in read and "invalid" in read:
-        # As for plain threads (_read_threads): every thread read of the
-        # session unusable and some unparseable is the connector's format
-        # moving, not every session being bad. Record nothing, charge nobody.
+    statuses = [o["status"] for o in outcomes.values()]
+    if len(outcomes) > 1 and "ok" not in statuses and "invalid" in statuses:
+        # As for plain threads (_read_threads): nothing in the whole batch
+        # came back usable and some thread did not parse: the connector's
+        # format moved, not every session being bad. Record nothing, charge
+        # nobody.
         batch["error"] = "thread reads were all unparseable"
-        log(f"slack_mcp: all {len(read)} DM session thread read(s) were "
+        log(f"slack_mcp: all {len(outcomes)} DM session read(s) were "
             "unusable; treated as an outage, nothing recorded")
         raise claude_bridge.BridgeError(batch["error"])
+    threaded = [outcomes[k]["status"] for k in thread_texts if k in outcomes]
+    if len(outcomes) > 1 and "invalid" in statuses and "ok" not in threaded:
+        # Good sessions are kept. No thread read parsed, so a thread that did
+        # not is no proof of a bad thread: hold it (no charge, no record) and
+        # read it again next run.
+        for outcome in outcomes.values():
+            if outcome["status"] == "invalid":
+                outcome["status"] = "held"
+        log("slack_mcp: DM session thread read(s) that did not parse are held "
+            "for the next run; the other sessions are kept")
     batch["threads"].update(outcomes)
 
 
@@ -3667,6 +3678,8 @@ def fetch(routine, candidate, source=None):
                 ) from None
             raise
     outcome = batch["threads"][key]
+    if outcome["status"] == "held":
+        raise SlackMcpError("thread read held; it will be read again")
     if outcome["status"] == "invalid":
         # A thread read alone, or beside threads that did parse. A format
         # change would not look like this twice, so it is tried again before
