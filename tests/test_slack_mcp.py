@@ -497,6 +497,38 @@ class ThreadMarkerTest(unittest.TestCase):
         self.assertEqual(parent["text"], forged)
         self.assertFalse(more)
 
+    def test_a_marker_for_no_replies_ends_the_body(self):
+        # Not seen in real results (a thread with no reply has no marker), but
+        # read: the marker closes the body with one newline, or two.
+        for tail in ("\n=== THREAD REPLIES (0 of 0 replies) ===\n",
+                     "\n=== THREAD REPLIES (0 of 0 replies) ===\n\n",
+                     "\n=== THREAD REPLIES (0 total) ===\n"):
+            with self.subTest(tail=tail):
+                data = json.loads(thread_text(channel_head=True))
+                data["messages"] += tail
+                parent, replies, more = self.parse(json.dumps(data))
+                self.assertEqual(parent["text"], "parent text")
+                self.assertEqual((replies, more), ([], False))
+
+    def test_a_closing_marker_with_replies_promised_is_refused(self):
+        data = json.loads(thread_text(channel_head=True))
+        data["messages"] += "\n=== THREAD REPLIES (2 of 2 replies) ===\n"
+        with self.assertRaises(slack_mcp.SlackMcpParseError):
+            self.parse(json.dumps(data))
+
+    def test_one_reply_reads_with_either_wording(self):
+        # The connector writes `1 of 1 replies`; the singular is read too.
+        base = thread_text(replies=self.REPLIES[:1], channel_head=True,
+                           whole=1)
+        self.assertIn("(1 of 1 replies)", base)
+        for text in (base, base.replace("(1 of 1 replies)", "(1 of 1 reply)")):
+            with self.subTest(text=text[-80:]):
+                parent, replies, more = self.parse(text)
+                self.assertEqual([r["text"] for r in replies], ["first"])
+                self.assertFalse(more)
+        later = base.replace("(1 of 1 replies)", "(1 of 3 reply)")
+        self.assertTrue(self.parse(later)[2])
+
     def test_an_unknown_marker_never_folds_replies_into_the_parent(self):
         good = thread_text(replies=self.REPLIES, whole=2)
         for bad in (

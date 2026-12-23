@@ -773,10 +773,14 @@ def parse_search(text):
 
 # Two spellings of the reply marker. The connector wrote `(N total)` until
 # about 9 Dec 2026, then `(K of M replies)`: K replies on this page, M in the
-# whole thread (M > K means earlier replies were not returned).
+# whole thread (M > K means earlier replies were not returned). Seen in real
+# results: `(1 of 1 replies)`, `(2 of 5 replies)`; a thread with no reply has
+# no marker at all. `reply` and a marker that ends the body (`(0 of 0
+# replies)` and one newline) are not seen but are read, so a small change in
+# the wording does not lose the thread again.
 _THREAD_MARKER = re.compile(
     r"\n\n=== THREAD REPLIES \((?:(?P<total>\d+) total"
-    r"|(?P<page>\d+) of (?P<all>\d+) replies)\) ===\n\n"
+    r"|(?P<page>\d+) of (?P<all>\d+) repl(?:y|ies))\) ===(?:\n\n|\n*\Z)"
 )
 # A line that looks like a reply marker or a reply block, however spelled. If
 # no marker we understand is present, a body holding one must not be read as a
