@@ -813,7 +813,7 @@ def _reply_blocks(text, total):
     return out if len(out) == total else None
 
 
-def parse_thread(text, now=None):
+def parse_thread(text, now=None, channel=None):
     """Parse one read_thread page into (parent, replies, more).
 
     The page holds the parent and the newest replies requested; the counts in
@@ -821,6 +821,11 @@ def parse_thread(text, now=None):
     replies it did not return. Reply timestamps must be after the parent's,
     non-decreasing and not in the future. Exactly one consistent parse is
     accepted.
+
+    A page may open with `Channel: <label> (<id>)` before the parent header
+    (the connector's format since about 9 Dec 2026; the older bare format is
+    still read). When it does, the id must be the requested `channel`; a
+    mismatch, or no channel to compare with, is a parse error.
     """
     data = _json_object(text)
     body = data.get("messages")
@@ -829,6 +834,11 @@ def parse_thread(text, now=None):
     pagination = data.get("pagination_info")
     more = isinstance(pagination, str) and bool(_CURSOR.search(pagination))
     head = "=== THREAD PARENT MESSAGE ===\n"
+    label = _CHANNEL_HEAD.match(body.lstrip("\n"))
+    if label:
+        if channel is None or label.group("id") != channel:
+            raise SlackMcpParseError("thread result is for another channel")
+        body = body.lstrip("\n")[label.end():].lstrip("\n")
     if not body.startswith(head):
         raise SlackMcpParseError("thread result has an unknown shape")
     body = body[len(head):]
@@ -2614,7 +2624,7 @@ def _poll_threads(cfg, follow, now):
             bad += 1
             continue
         try:
-            parent, replies, more = parse_thread(text)
+            parent, replies, more = parse_thread(text, channel=channel)
         except SlackMcpParseError:
             bad += 1
             continue
@@ -3259,7 +3269,7 @@ def _read_threads(batch, wanted):
             batch["threads"][key] = {"status": "missing"}
             continue
         try:
-            parsed = parse_thread(text)
+            parsed = parse_thread(text, channel=key[0])
         except SlackMcpParseError:
             batch["threads"][key] = {"status": "invalid"}
             continue
@@ -3365,7 +3375,8 @@ def _read_dm_sessions(batch, wanted):
             try:
                 if thread_texts[key] is None:
                     raise SlackMcpParseError("no thread result")
-                parent, replies, thread_more = parse_thread(thread_texts[key])
+                parent, replies, thread_more = parse_thread(
+                    thread_texts[key], channel=key[0])
                 if parent["ts"] != key[1]:
                     raise SlackMcpParseError("thread is not the anchor's")
             except SlackMcpParseError:
