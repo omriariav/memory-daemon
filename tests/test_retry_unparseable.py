@@ -1,7 +1,7 @@
 """`daemon.py retry-unparseable`: Slack captures recorded as unparseable.
 
-Synthetic ledgers and cursors in temp dirs only; no real state is read or
-written.
+Synthetic ledgers, cursors and routine config in temp dirs only; no real state
+is read or written.
 """
 import calendar
 import contextlib
@@ -21,52 +21,88 @@ from workspace_daemon import retry_parked, slack_mcp, state
 CHAN = "C0EXAMPLE01"
 CHAN2 = "C0EXAMPLE02"
 CHAN3 = "C0EXAMPLE03"
+CHAN4 = "C0EXAMPLE04"  # no channel cursor in the config: found by a mention
 DM = "D0EXAMPLE01"
 SINCE_TEXT = "2026-12-20"
 SINCE = calendar.timegm((2026, 12, 20, 0, 0, 0))
-NEW = f"{SINCE + 86400}.000100"
-OLD = f"{SINCE - 86400}.000100"
-ROOT = "1766000000.000100"
+NOW = SINCE + 3 * 86400
+DAY = 86400
+
+
+def ts(epoch, micro=100):
+    return f"{int(epoch)}.{micro:06d}"
+
+
+NEW = ts(SINCE + DAY)            # a version inside the window
+OLD = ts(SINCE - DAY)            # a version before it
+IN_LOOKBACK = ts(NOW - 10 * DAY)   # a root the save search still lists
+OUT_LOOKBACK = ts(NOW - 20 * DAY)  # a root it no longer lists
 BODY_TEXT = "text-that-must-never-be-printed"
 
-SAVED_A = f"saved:slack:{CHAN}:{ROOT}"
-SAVED_B = f"saved:slack:{DM}:1766000100.000100"
-SAVED_FAILED = f"saved:slack:{CHAN}:1766000200.000100"
-SAVED_DONE = f"saved:slack:{CHAN}:1766000300.000100"
-SAVED_OLD = f"saved:slack:{CHAN}:1760000000.000100"  # saves have no cutoff
-ORD_NEW = f"slack:{CHAN}:{ROOT}@{NEW}"
-ORD_DM = f"slack:{DM}:1766000400.000100@{NEW}~1766000400.000100"
-ORD_OTHER = f"slack:{CHAN2}:1766000500.000100@{NEW}"
-ORD_OLD = f"slack:{CHAN}:1766000600.000100@{OLD}"
-ORD_FAILED = f"slack:{CHAN}:1766000700.000100@{NEW}"
-ORD_DONE = f"slack:{CHAN}:1766000800.000100@{NEW}"
+SAVED_A = f"saved:slack:{CHAN}:{IN_LOOKBACK}"
+SAVED_B = f"saved:slack:{DM}:{ts(NOW - 9 * DAY, 200)}"
+SAVED_STALE = f"saved:slack:{CHAN}:{OUT_LOOKBACK}"
+SAVED_V2 = f"saved:slack:{CHAN}:{ts(NOW - 8 * DAY, 300)}"
+SAVED_FAILED = f"saved:slack:{CHAN}:{ts(NOW - 7 * DAY, 400)}"
+SAVED_DONE = f"saved:slack:{CHAN}:{ts(NOW - 6 * DAY, 500)}"
+SAVED_ELSEWHERE = f"saved:slack:{CHAN}:{ts(NOW - 5 * DAY, 600)}"
+ORD_NEW = f"slack:{CHAN}:{ts(SINCE, 1)}@{NEW}"
+ORD_DM = f"slack:{DM}:{ts(SINCE, 2)}@{NEW}~{ts(SINCE, 2)}"
+ORD_OTHER = f"slack:{CHAN2}:{ts(SINCE, 3)}@{NEW}"
+ORD_MENTION = f"slack:{CHAN4}:{ts(SINCE, 4)}@{NEW}"
+ORD_OLD = f"slack:{CHAN}:{ts(SINCE, 5)}@{OLD}"
+ORD_FAILED = f"slack:{CHAN}:{ts(SINCE, 6)}@{NEW}"
+ORD_V2 = f"slack:{CHAN}:{ts(SINCE, 7)}@{NEW}"
+ORD_DONE = f"slack:{CHAN}:{ts(SINCE, 8)}@{NEW}"
+DM_FAILED = f"slack:{DM}:{ts(SINCE, 9)}@{NEW}"
+DM_FAILED_EARLY = f"slack:{DM}:{ts(SINCE, 10)}@{NEW}"
+DM_FAILED_V2 = f"slack:{DM}:{ts(SINCE, 11)}@{NEW}"
+DM_FAILED_OLD = f"slack:{DM}:{ts(SINCE, 12)}@{OLD}"
+ROW_NO_SOURCE = f"slack:{CHAN}:{ts(SINCE, 13)}@{NEW}"
 GMAIL = "gmail:1111111111111111@2222222222222222"
 LATE = "2026-12-23T10:00:00Z"
 EARLY = "2026-12-10T10:00:00Z"
 TARGET = "2026-12-20T00:00:00Z"
+FAILED_AT = "2026-12-14T08:00:00Z"
+
+SOURCE = {
+    "kind": "slack_mcp", "channels": [CHAN, CHAN2, CHAN3],
+    "self_user_id": "U0EXAMPLEA", "search_tool": "mcp__example__search",
+    "read_thread_tool": "mcp__example__thread", "include_mentions": True,
+    "all_dms": True, "save_reactions": ["floppy_disk"],
+}
+ROUTINES = {"routine-a": {"id": "routine-a", "source": SOURCE}}
+IDS = slack_mcp.cursor_ids(SOURCE)
+CH1, CH2, CH3 = (IDS[f"channels:{c}"] for c in (CHAN, CHAN2, CHAN3))
+DMS, ME = IDS["dms"], IDS["me"]
 
 
-def unreadable(reason="unparseable", rule="routine-a", **extra):
-    row = {
+def row(reason="unparseable", rule="routine-a", at=FAILED_AT, **extra):
+    entry = {
         "rule_id": rule, "source_kind": "slack_mcp",
-        "source_id": "slack:thread", "processed_at": "2026-12-14T08:00:00Z",
+        "source_id": "slack:thread", "processed_at": at,
         "slack_mcp": "unreadable", "reason": reason, "summary": BODY_TEXT,
     }
-    row.update(extra)
-    return row
+    entry.update(extra)
+    return entry
 
 
 def ledger():
     done = {"rule_id": "routine-a", "source_kind": "slack_mcp",
             "processed_at": "2026-12-12T08:00:00Z", "summary": "captured"}
     return {
-        SAVED_A: unreadable(), SAVED_B: unreadable(parser_version=1),
-        SAVED_OLD: unreadable(),
-        SAVED_FAILED: unreadable("read failed"), SAVED_DONE: dict(done),
-        ORD_NEW: unreadable(), ORD_DM: unreadable(), ORD_OTHER: unreadable(),
-        ORD_OLD: unreadable(), ORD_FAILED: unreadable("read failed"),
-        ORD_DONE: dict(done),
-        GMAIL: {"rule_id": "routine-b", "source_kind": "gmail",
+        SAVED_A: row(), SAVED_B: row(parser_version=1),
+        SAVED_STALE: row(), SAVED_V2: row(parser_version=2),
+        SAVED_FAILED: row("read failed"), SAVED_DONE: dict(done),
+        ORD_NEW: row(), ORD_DM: row(), ORD_OTHER: row(), ORD_MENTION: row(),
+        ORD_OLD: row(), ORD_FAILED: row("read failed"),
+        ORD_V2: row(parser_version=2), ORD_DONE: dict(done),
+        DM_FAILED: row("read failed"),
+        DM_FAILED_EARLY: row("read failed", at="2026-12-01T08:00:00Z"),
+        DM_FAILED_V2: row("read failed", parser_version=2),
+        DM_FAILED_OLD: row("read failed"),
+        ROW_NO_SOURCE: row(rule="routine-b"),
+        GMAIL: {"rule_id": "routine-c", "source_kind": "gmail",
                 "processed_at": "2026-12-10T08:00:00Z"},
     }
 
@@ -78,14 +114,25 @@ def cursor(routine, cursor_id, at=LATE):
 
 def cursors():
     return dict([
-        cursor("routine-a", f"slack_mcp:channel:{CHAN}:v1"),
-        cursor("routine-a", f"slack_mcp:channel:{CHAN2}:v1", EARLY),
-        cursor("routine-a", f"slack_mcp:channel:{CHAN3}:v1"),
-        cursor("routine-a", "slack_mcp:dms:abc123"),
-        cursor("routine-a", "slack_mcp:me:abc123"),
-        cursor("routine-b", f"slack_mcp:channel:{CHAN}:v1"),
+        cursor("routine-a", CH1), cursor("routine-a", CH2, EARLY),
+        cursor("routine-a", CH3), cursor("routine-a", DMS),
+        cursor("routine-a", ME),
+        cursor("routine-a", f"slack_mcp:channel:{CHAN4}:v1"),  # not in config
+        cursor("routine-b", CH1),
         ("routine-a:gmail", {"kind": "gmail", "last_successful_scan_at": LATE}),
     ])
+
+
+DROPPED = {SAVED_A, SAVED_B, ORD_NEW, ORD_DM, ORD_OTHER, ORD_MENTION,
+           DM_FAILED}
+
+
+def plan(entries=None, records=None, since=SINCE, routines=None,
+         failed_since=calendar.timegm((2026, 12, 9, 0, 0, 0))):
+    return retry_parked.plan_unparseable(
+        ledger() if entries is None else entries,
+        cursors() if records is None else records, since,
+        ROUTINES if routines is None else routines, NOW, failed_since)
 
 
 class Case(unittest.TestCase):
@@ -101,15 +148,21 @@ class Case(unittest.TestCase):
              rec["last_successful_scan_at"])
             for key, rec in self.cursors_before.items()
         ])
-        patcher = mock.patch("daemon.BASE_DIR", self.base)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.routines = ROUTINES
+        for patcher in (
+            mock.patch("daemon.BASE_DIR", self.base),
+            mock.patch.object(daemon_cli, "_routines_by_id",
+                              lambda: self.routines),
+            mock.patch.object(retry_parked.time, "time", return_value=NOW),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
-    def run_cli(self, *argv):
+    def run_cli(self, *argv, since=SINCE_TEXT):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = daemon_cli.main(
-                ["retry-unparseable", "--since", SINCE_TEXT, *argv])
+                ["retry-unparseable", "--since", since, *argv])
         return code, out.getvalue(), err.getvalue()
 
     def ledger_text(self):
@@ -146,76 +199,137 @@ class SinceTest(unittest.TestCase):
 
 
 class PlanTest(unittest.TestCase):
-    def plan(self, entries=None, records=None, since=SINCE):
-        return retry_parked.plan_unparseable(
-            ledger() if entries is None else entries,
-            cursors() if records is None else records, since)
+    def test_what_is_chosen(self):
+        found = plan()
+        self.assertEqual(found["saved"], sorted([SAVED_A, SAVED_B]))
+        self.assertEqual(found["ordinary"], sorted(
+            [ORD_NEW, ORD_DM, ORD_OTHER, ORD_MENTION]))
+        self.assertEqual(found["dm_read_failed"], [DM_FAILED])
 
-    def test_all_saves_and_the_ordinary_rows_inside_the_window(self):
-        plan = self.plan()
-        self.assertEqual(plan["saved"], sorted([SAVED_A, SAVED_B, SAVED_OLD]))
-        self.assertEqual(plan["ordinary"],
-                         sorted([ORD_NEW, ORD_DM, ORD_OTHER]))
-        self.assertEqual(plan["older"], [ORD_OLD])
+    def test_only_rows_of_an_older_reading_are_chosen(self):
+        found = plan()
+        chosen = {k for kind in retry_parked.KINDS for k in found[kind]}
+        for key in (SAVED_V2, ORD_V2, DM_FAILED_V2):
+            self.assertNotIn(key, chosen)
+        self.assertIn(SAVED_B, chosen)  # parser_version 1 < current
+        entries = {ORD_NEW: row(parser_version=slack_mcp.THREAD_PARSER_VERSION)}
+        self.assertEqual(plan(entries)["ordinary"], [])
+        entries = {ORD_NEW: row(parser_version=slack_mcp.THREAD_PARSER_VERSION
+                                + 1)}
+        self.assertEqual(plan(entries)["ordinary"], [])
+        entries = {ORD_NEW: row(parser_version="x")}
+        self.assertEqual(plan(entries)["ordinary"], [ORD_NEW])
+
+    def test_a_save_older_than_the_look_back_is_kept_and_reported(self):
+        found = plan()
+        self.assertEqual(found["saved_stale"], [SAVED_STALE])
+        self.assertNotIn(SAVED_STALE, found["saved"])
+
+    def test_the_look_back_is_the_routines(self):
+        short = dict(SOURCE, save_reaction_lookback_days=7)
+        found = plan(routines={"routine-a": {"id": "routine-a",
+                                             "source": short}})
+        self.assertEqual(found["saved"], [])  # both are 9 and 10 days old
+        self.assertEqual(sorted(found["saved_stale"]),
+                         sorted([SAVED_A, SAVED_B, SAVED_STALE]))
+        wide = dict(SOURCE, save_reaction_lookback_days=30)
+        found = plan(routines={"routine-a": {"id": "routine-a",
+                                             "source": wide}})
+        self.assertIn(SAVED_STALE, found["saved"])
+        self.assertEqual(found["saved_stale"], [])
+
+    def test_a_routine_that_searches_no_saves_lists_none_again(self):
+        plain = {k: v for k, v in SOURCE.items() if k != "save_reactions"}
+        found = plan(routines={"routine-a": {"id": "routine-a",
+                                             "source": plain}})
+        self.assertEqual(found["saved"], [])
+        self.assertIn(SAVED_A, found["saved_stale"])
+
+    def test_a_routine_without_a_slack_source_is_left_alone(self):
+        self.assertEqual(plan()["unconfigured"], [ROW_NO_SOURCE])
+        found = plan(routines={})
+        self.assertEqual(
+            {k for kind in retry_parked.KINDS for k in found[kind]}, set())
+        self.assertIn(ORD_NEW, found["unconfigured"])
+        self.assertEqual(found["rewinds"], [])
+
+    def test_read_failed_dm_rows_need_the_date_and_no_newer_reading(self):
+        self.assertEqual(plan()["dm_read_failed"], [DM_FAILED])
+        self.assertNotIn(DM_FAILED_EARLY, plan()["dm_read_failed"])
+        later = calendar.timegm((2026, 12, 20, 0, 0, 0))
+        self.assertEqual(plan(failed_since=later)["dm_read_failed"], [])
+        self.assertEqual(plan(failed_since=None)["dm_read_failed"], [])
+        # a read-failed row of a plain channel is a real read failure
+        self.assertNotIn(ORD_FAILED, plan()["dm_read_failed"])
+
+    def test_read_failed_dm_rows_follow_the_window_rules(self):
+        found = plan()
+        self.assertIn(DM_FAILED_OLD, found["older"])
+        self.assertNotIn(DM_FAILED_OLD, found["dm_read_failed"])
 
     def test_counts_per_kind_and_channel_type(self):
-        plan = self.plan()
-        self.assertEqual(plan["types"]["saved"], {"channel": 2, "dm": 1})
-        self.assertEqual(plan["types"]["ordinary"], {"channel": 2, "dm": 1})
+        types = plan()["types"]
+        self.assertEqual(types["saved"], {"channel": 1, "dm": 1})
+        self.assertEqual(types["ordinary"], {"channel": 3, "dm": 1})
+        self.assertEqual(types["dm_read_failed"], {"dm": 1})
 
     def test_the_window_is_by_version_not_by_processed_at(self):
-        # Every row was processed on 14 Dec; the cutoff reads the version.
-        wide = self.plan(since=SINCE - 2 * 86400)
+        wide = plan(since=SINCE - 2 * DAY)
         self.assertIn(ORD_OLD, wide["ordinary"])
-        self.assertEqual(self.plan(since=SINCE + 10 * 86400)["ordinary"], [])
+        self.assertEqual(plan(since=SINCE + 10 * DAY)["ordinary"], [])
 
     def test_other_rows_are_never_selected(self):
-        chosen = set(self.plan()["saved"] + self.plan()["ordinary"])
+        found = plan()
+        chosen = {k for kind in retry_parked.KINDS for k in found[kind]}
         for key in (SAVED_FAILED, SAVED_DONE, ORD_FAILED, ORD_DONE, GMAIL):
             self.assertNotIn(key, chosen)
-        self.assertEqual(self.plan({SAVED_A: "text", ORD_NEW: None})["saved"],
-                         [])
+        self.assertEqual(plan({SAVED_A: "text", ORD_NEW: None})["saved"], [])
 
     def test_a_malformed_ordinary_id_is_left_alone(self):
-        key = f"slack:{CHAN}:{ROOT}"  # no @version
-        plan = self.plan({key: unreadable()})
-        self.assertEqual((plan["ordinary"], plan["older"]), ([], [key]))
+        key = f"slack:{CHAN}:{IN_LOOKBACK}"  # no @version
+        found = plan({key: row()})
+        self.assertEqual((found["ordinary"], found["older"]), ([], [key]))
 
-    def test_covered_channels_rewind_their_own_cursor_only(self):
-        # Rows in a channel that has its own cursor.
-        entries = {ORD_NEW: unreadable()}
-        rewound = {k for k, _o, _n in self.plan(entries)["rewinds"]}
-        self.assertEqual(rewound, {f"routine-a:slack_mcp:channel:{CHAN}:v1"})
+    def rewound(self, entries):
+        return {k for k, _o, _n in plan(entries)["rewinds"]}
+
+    def test_a_covered_channel_rewinds_its_own_cursor_only(self):
+        self.assertEqual(self.rewound({ORD_NEW: row()}), {f"routine-a:{CH1}"})
 
     def test_an_uncovered_thread_rewinds_the_cursors_that_are_not_a_channel(self):
-        entries = {ORD_DM: unreadable()}
-        rewound = {k for k, _o, _n in self.plan(entries)["rewinds"]}
-        self.assertEqual(rewound, {"routine-a:slack_mcp:dms:abc123",
-                                   "routine-a:slack_mcp:me:abc123"})
+        self.assertEqual(self.rewound({ORD_DM: row()}),
+                         {f"routine-a:{DMS}", f"routine-a:{ME}"})
+
+    def test_coverage_is_the_configs_cursor_ids_not_the_cursors_in_the_file(self):
+        # CHAN4 has a cursor record in the file, but the config no longer
+        # searches it by itself: its thread was found by another query.
+        rewound = self.rewound({ORD_MENTION: row()})
+        self.assertEqual(rewound, {f"routine-a:{DMS}", f"routine-a:{ME}"})
+        self.assertNotIn(f"routine-a:slack_mcp:channel:{CHAN4}:v1", rewound)
 
     def test_only_cursors_past_the_cutoff_move_and_never_forward(self):
-        plan = self.plan({ORD_OTHER: unreadable()})  # CHAN2: cursor is older
-        self.assertEqual(plan["rewinds"], [])
-        for _key, old, new in self.plan()["rewinds"]:
+        self.assertEqual(self.rewound({ORD_OTHER: row()}), set())  # CHAN2 early
+        for _key, old, new in plan()["rewinds"]:
             self.assertEqual((old, new), (LATE, TARGET))
 
     def test_other_routines_and_kinds_are_untouched(self):
-        rewound = {k for k, _o, _n in self.plan()["rewinds"]}
-        self.assertNotIn(f"routine-b:slack_mcp:channel:{CHAN}:v1", rewound)
+        rewound = {k for k, _o, _n in plan()["rewinds"]}
+        self.assertNotIn(f"routine-b:{CH1}", rewound)
         self.assertNotIn("routine-a:gmail", rewound)
-        self.assertNotIn(f"routine-a:slack_mcp:channel:{CHAN3}:v1", rewound)
+        self.assertNotIn(f"routine-a:{CH3}", rewound)
 
     def test_saves_alone_rewind_nothing(self):
-        self.assertEqual(self.plan({SAVED_A: unreadable()})["rewinds"], [])
+        self.assertEqual(plan({SAVED_A: row()})["rewinds"], [])
+
+    def test_a_read_failed_dm_rewinds_like_an_ordinary_one(self):
+        self.assertEqual(self.rewound({DM_FAILED: row("read failed")}),
+                         {f"routine-a:{DMS}", f"routine-a:{ME}"})
 
     def test_the_cursor_ids_are_the_ones_the_source_uses(self):
-        ids = slack_mcp.cursor_ids({
-            "kind": "slack_mcp", "channels": [CHAN], "self_user_id": "U0EX",
-            "search_tool": "t", "read_thread_tool": "r", "all_dms": True})
         self.assertEqual(
-            ids[f"channels:{CHAN}"],
+            IDS[f"channels:{CHAN}"],
             f"slack_mcp:channel:{CHAN}:v{slack_mcp.CURSOR_SCHEMA}")
-        self.assertTrue(ids["dms"].startswith("slack_mcp:dms:"))
+        self.assertTrue(DMS.startswith("slack_mcp:dms:"))
 
 
 class DryRunTest(Case):
@@ -223,17 +337,26 @@ class DryRunTest(Case):
         ledger_before, cursors_before = self.ledger_text(), self.cursor_text()
         code, out, err = self.run_cli()
         self.assertEqual(code, 0, err)
-        self.assertIn("saved by reaction: 3 (channel: 2, dm: 1)", out)
-        self.assertIn("ordinary threads in the window: 3 (channel: 2, dm: 1)",
+        self.assertIn(
+            "saved by reaction, root inside the look-back: 2 "
+            "(channel: 1, dm: 1)", out)
+        self.assertIn(
+            "ordinary threads and DM sessions in the window: 4 "
+            "(channel: 3, dm: 1)", out)
+        self.assertIn("DM sessions recorded as read failed, in the window: 1",
                       out)
-        self.assertIn("older, left as they are: 1", out)
-        for key in (SAVED_A, SAVED_B, ORD_NEW, ORD_DM, ORD_OTHER):
+        self.assertIn("may not be listed again (save older than its "
+                      "look-back, kept): 1", out)
+        self.assertIn("older than the cutoff, left as they are: 2", out)
+        self.assertIn("no slack_mcp source in the config, left as they are: 1",
+                      out)
+        for key in DROPPED:
             self.assertIn(key, out)
+        self.assertIn(f"kept (may not be listed again) {SAVED_STALE}", out)
         for kept in (SAVED_FAILED, SAVED_DONE, ORD_OLD, ORD_FAILED, ORD_DONE,
-                     GMAIL):
+                     ORD_V2, SAVED_V2, DM_FAILED_EARLY, DM_FAILED_V2, GMAIL):
             self.assertNotIn(kept, out)
-        self.assertIn(f"cursor routine-a:slack_mcp:channel:{CHAN}:v1: "
-                      f"{LATE} -> {TARGET}", out)
+        self.assertIn(f"cursor routine-a:{CH1}: {LATE} -> {TARGET}", out)
         self.assertIn("nothing changed", out)
         self.assertNotIn(BODY_TEXT, out + err)
         self.assertEqual(self.ledger_text(), ledger_before)
@@ -245,23 +368,42 @@ class DryRunTest(Case):
         with state.RunLock(self.base, name="run"):
             code, out, _ = self.run_cli()
         self.assertEqual(code, 0)
-        self.assertIn("saved by reaction: 3", out)
+        self.assertIn("saved by reaction", out)
 
     def test_a_bad_since_is_refused(self):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = daemon_cli.main(["retry-unparseable", "--since", "soon"])
+        code, _, err = self.run_cli(since="soon")
         self.assertEqual(code, 2)
-        self.assertIn("refused", err.getvalue())
+        self.assertIn("refused", err)
+
+    def test_a_since_beyond_fourteen_days_needs_force(self):
+        code, out, err = self.run_cli(since="15d")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("--force", err)
+        self.assertEqual(self.backups("processed.json"), [])
+        code, out, _ = self.run_cli("--force", since="15d")
+        self.assertEqual(code, 0)
+        self.assertIn("ordinary threads", out)
+        self.assertEqual(self.run_cli(since="14d")[0], 0)
 
     def test_the_default_window_is_three_days(self):
         self.assertEqual(retry_parked.DEFAULT_SINCE, "3d")
-        with mock.patch.object(retry_parked.time, "time",
-                               return_value=SINCE + 3 * 86400):
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                daemon_cli.main(["retry-unparseable"])
-        self.assertIn("ordinary threads in the window: 3", out.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            daemon_cli.main(["retry-unparseable"])
+        self.assertIn("in the window: 4", out.getvalue())
+
+    def test_read_failed_dm_rows_can_be_switched_off_or_moved(self):
+        _, out, _ = self.run_cli("--include-read-failed-since", "off")
+        self.assertIn("recorded as read failed, in the window: 0", out)
+        _, out, _ = self.run_cli("--include-read-failed-since", "2026-11-30")
+        self.assertIn("recorded as read failed, in the window: 2", out)
+
+    def test_an_unreadable_config_changes_nothing(self):
+        self.routines = {}
+        _, out, _ = self.run_cli("--apply")
+        self.assertIn("nothing to retry", out)
+        self.assertEqual(self.ledger(), self.before)
+        self.assertEqual(self.backups("processed.json"), [])
 
     def test_nothing_to_do(self):
         state.save(self.base, {SAVED_DONE: self.before[SAVED_DONE]})
@@ -275,20 +417,18 @@ class ApplyTest(Case):
     def test_drops_only_the_chosen_rows(self):
         code, out, err = self.run_cli("--apply")
         self.assertEqual(code, 0, err)
-        self.assertIn("dropped 6 row(s), rewound 3 cursor(s)", out)
+        self.assertIn("dropped 7 row(s), rewound 3 cursor(s)", out)
         self.assertNotIn(BODY_TEXT, out + err)
-        gone = {SAVED_A, SAVED_B, SAVED_OLD, ORD_NEW, ORD_DM, ORD_OTHER}
         after = self.ledger()
-        self.assertEqual(set(after), set(self.before) - gone)
+        self.assertEqual(set(after), set(self.before) - DROPPED)
         for key, value in after.items():
             self.assertEqual(value, self.before[key], key)
+        self.assertIn(SAVED_STALE, after)  # kept, not deleted
 
     def test_rewinds_only_the_cursors_that_listed_them(self):
         self.run_cli("--apply")
         after = self.cursors()
-        rewound = {
-            f"routine-a:slack_mcp:channel:{CHAN}:v1",
-            "routine-a:slack_mcp:dms:abc123", "routine-a:slack_mcp:me:abc123"}
+        rewound = {f"routine-a:{CH1}", f"routine-a:{DMS}", f"routine-a:{ME}"}
         self.assertEqual(set(after), set(self.cursors_before))
         for key, record in after.items():
             expected = (TARGET if key in rewound
@@ -313,11 +453,16 @@ class ApplyTest(Case):
         ledger_after, cursors_after = self.ledger_text(), self.cursor_text()
         code, out, _ = self.run_cli("--apply")
         self.assertEqual(code, 0)
-        self.assertIn("older, left as they are: 1", out)
         self.assertIn("nothing to retry", out)
         self.assertEqual(self.ledger_text(), ledger_after)
         self.assertEqual(self.cursor_text(), cursors_after)
         self.assertEqual(len(self.backups("processed.json")), 1)
+
+    def test_a_row_the_new_reading_judged_is_never_dropped(self):
+        self.run_cli("--apply")
+        after = self.ledger()
+        for key in (SAVED_V2, ORD_V2, DM_FAILED_V2):
+            self.assertIn(key, after)
 
     def test_saves_alone_leave_the_cursors_and_their_file_alone(self):
         state.save(self.base, {SAVED_A: self.before[SAVED_A]})
@@ -342,33 +487,35 @@ class ApplyTest(Case):
         self.assertEqual(self.backups("processed.json"), [])
 
     def test_both_files_are_loaded_inside_the_lock(self):
-        late = f"saved:slack:{CHAN}:1766000900.000100"
+        late = f"saved:slack:{CHAN}:{ts(NOW - 4 * DAY, 700)}"
         real = retry_parked.state.load
 
         def load_after_a_run_added_a_row(base_dir):
             data = real(base_dir)
-            data[late] = unreadable()
+            data[late] = row()
             return data
 
         with mock.patch.object(retry_parked.state, "load",
                                load_after_a_run_added_a_row):
-            plan, _ = retry_parked.retry_unparseable(
-                self.base, apply=True, since=SINCE_TEXT)
-        self.assertIn(late, plan["saved"])
+            found, _ = retry_parked.retry_unparseable(
+                self.base, apply=True, since=SINCE_TEXT, now=NOW,
+                routines=ROUTINES)
+        self.assertIn(late, found["saved"])
 
     def test_a_crash_after_the_cursors_leaves_the_rows_and_a_rerun_finishes(self):
         with mock.patch.object(retry_parked.state, "save",
                                side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 retry_parked.retry_unparseable(
-                    self.base, apply=True, since=SINCE_TEXT)
+                    self.base, apply=True, since=SINCE_TEXT, now=NOW,
+                    routines=ROUTINES)
         self.assertEqual(self.ledger(), self.before)  # no row lost
         self.assertEqual(
-            self.cursors()[f"routine-a:slack_mcp:channel:{CHAN}:v1"]
-            ["last_successful_scan_at"], TARGET)
+            self.cursors()[f"routine-a:{CH1}"]["last_successful_scan_at"],
+            TARGET)
         code, out, _ = self.run_cli("--apply")
         self.assertEqual(code, 0)
-        self.assertIn("dropped 6 row(s)", out)
+        self.assertIn("dropped 7 row(s)", out)
         self.assertNotIn(ORD_NEW, self.ledger())
 
     def test_a_corrupt_ledger_is_refused_untouched(self):
@@ -383,26 +530,21 @@ class ApplyTest(Case):
 class RerunPickupTest(Case):
     """What the next listing sees after --apply."""
 
-    def source(self):
-        return {"kind": "slack_mcp", "channels": [CHAN], "self_user_id": "U0EX",
-                "search_tool": "t", "read_thread_tool": "r"}
-
     def test_the_channel_query_lists_from_the_cutoff_and_the_rows_are_new(self):
         self.run_cli("--apply")
-        cursor_id = slack_mcp.cursor_ids(self.source())[f"channels:{CHAN}"]
         checkpoint = state.CursorStore(self.base).checkpoint(
-            "routine-a", cursor_id, "slack_mcp")
+            "routine-a", CH1, "slack_mcp")
         self.assertEqual(checkpoint, TARGET)
-        listed_from = slack_mcp.since_for(self.source(), checkpoint)
+        listed_from = slack_mcp.since_for(SOURCE, checkpoint)
         overlap = slack_mcp._seconds(slack_mcp.DEFAULTS["overlap"])
-        self.assertEqual(
-            listed_from, slack_mcp._rfc3339(SINCE - overlap))
+        self.assertEqual(listed_from, slack_mcp._rfc3339(SINCE - overlap))
         processed = state.Store(self.base, dry_run=True)
         self.assertFalse(slack_mcp._already_done(processed, ORD_NEW))
         self.assertFalse(slack_mcp._saved_done(processed, SAVED_A))
         self.assertTrue(slack_mcp._already_done(processed, ORD_DONE))
         self.assertTrue(slack_mcp._already_done(processed, ORD_OLD))
         self.assertTrue(slack_mcp._already_done(processed, ORD_FAILED))
+        self.assertTrue(slack_mcp._saved_done(processed, SAVED_STALE))
 
 
 if __name__ == "__main__":

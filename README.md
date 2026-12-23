@@ -4058,20 +4058,31 @@ message bodies.
 If the connector changes its thread format and threads were recorded as
 `unparseable` before the parser caught up, fix the parser, then run
 `python3 daemon.py retry-unparseable [--since 3d]`. It is a dry run: it prints
-the counts (saves by reaction, ordinary threads in the window, per channel type)
-and the ledger keys, no text. `--apply` takes the run lock, saves a copy of
-`state/processed.json` (and `state/cursors.json`) beside it, drops the rows and
-writes the ledger atomically. Saves by reaction (`saved:slack:...`) are all
-included: the look-back lists them again every run. An ordinary row
-(`slack:<channel>:<root>@<version>`) is included when its version, the newest
-message its listing showed, is newer than `--since` (default `3d`; a duration, a
-date or an RFC3339 instant), and older rows stay as they are. The search cursors
-had moved past those threads, so the same step rewinds the cursors that listed
-them (the channel's own, and the person, mention and DM cursors for a thread no
-channel cursor covers) to the cutoff, never forward. The next runs list that
-window again: captured threads are done in the ledger and skipped, the dropped
-ones are read up to `max_threads_per_run` a run, oldest first, and the
-watermark of the deferred rest holds each cursor, as after a first run.
+the counts (per kind and channel type) and the ledger keys, no text. `--apply`
+takes the run lock, saves a copy of `state/processed.json` (and
+`state/cursors.json`) beside it, and writes the ledger atomically. It chooses
+only rows written before the fix (no `parser_version`, or an older one), of a
+routine whose config has a `slack_mcp` source:
+- A save by reaction (`saved:slack:...`) whose root is inside the routine's
+  `save_reaction_lookback_days` (default 14): the row is dropped, and the save
+  search lists the thread again every run. An older root is not listed again:
+  its row is kept and the dry run counts it as "may not be listed again".
+- An ordinary thread or DM session (`slack:<channel>:<root>@<version>`) whose
+  version, the newest message its listing showed, is newer than `--since`
+  (default `3d`; a duration, a date or an RFC3339 instant; more than 14 days
+  needs `--force`). Older rows stay as they are. The search cursors had moved
+  past these threads, so the same step rewinds the cursors that listed them to
+  the cutoff, never forward: the channel's own cursor when the routine's
+  config searches that channel by itself, and the person, mention and DM
+  cursors for a thread no channel cursor covers.
+- A DM session recorded as `read failed` since `--include-read-failed-since`
+  (default 2026-12-09; `off` skips them), within the same `--since` window: a
+  DM session whose thread could not be parsed was counted as a failed read
+  before the fix.
+The next runs list that window again: captured threads are done in the ledger
+and skipped, the dropped ones are read up to `max_threads_per_run` a run,
+oldest first, and the watermark of the deferred rest holds each cursor, as
+after a first run.
 
 Security: validation accepts only exact `mcp__<server>__slack_search_*` /
 `slack_read_*` tool names without send, schedule, create, update, add, delete,
