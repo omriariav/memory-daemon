@@ -4047,10 +4047,31 @@ start, the newest message of the oldest deferred thread, and, for a search that
 hit `max_search_pages`, the point right after the last hit read (oldest-first
 paging leaves a contiguous prefix, so the next run continues from there). A
 failed or rate-limited listing, or any failed item, still holds the cursors.
-A thread whose read fails three times, or whose result cannot be parsed, is
-recorded in the ledger as unreadable (`slack_mcp: unreadable`, no message text)
-so it cannot block the cursor; a later reply makes a new version that is tried
-again. The ledger stores ids and outcomes, never message bodies.
+A thread whose read fails three times, or whose result cannot be parsed three
+times, is recorded in the ledger as unreadable (`slack_mcp: unreadable`, no
+message text, with the `parser_version` that judged it) so it cannot block the
+cursor; a later reply makes a new version that is tried again. A session whose
+threads all fail to parse is an outage (the connector's format moved): nothing
+is recorded and no thread is charged. The ledger stores ids and outcomes, never
+message bodies.
+
+If the connector changes its thread format and threads were recorded as
+`unparseable` before the parser caught up, fix the parser, then run
+`python3 daemon.py retry-unparseable [--since 3d]`. It is a dry run: it prints
+the counts (saves by reaction, ordinary threads in the window, per channel type)
+and the ledger keys, no text. `--apply` takes the run lock, saves a copy of
+`state/processed.json` (and `state/cursors.json`) beside it, drops the rows and
+writes the ledger atomically. Saves by reaction (`saved:slack:...`) are all
+included: the look-back lists them again every run. An ordinary row
+(`slack:<channel>:<root>@<version>`) is included when its version, the newest
+message its listing showed, is newer than `--since` (default `3d`; a duration, a
+date or an RFC3339 instant), and older rows stay as they are. The search cursors
+had moved past those threads, so the same step rewinds the cursors that listed
+them (the channel's own, and the person, mention and DM cursors for a thread no
+channel cursor covers) to the cutoff, never forward. The next runs list that
+window again: captured threads are done in the ledger and skipped, the dropped
+ones are read up to `max_threads_per_run` a run, oldest first, and the
+watermark of the deferred rest holds each cursor, as after a first run.
 
 Security: validation accepts only exact `mcp__<server>__slack_search_*` /
 `slack_read_*` tool names without send, schedule, create, update, add, delete,

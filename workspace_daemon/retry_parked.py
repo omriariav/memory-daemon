@@ -41,10 +41,14 @@ Only the chosen rows change, in one atomic write under the run lock; every
 other row is kept. No cursor and no other state file is written for a cursor
 source, so there are no two writes for a crash to come between.
 """
+import calendar
 import contextlib
+import re
+import shutil
 import time
+from pathlib import Path
 
-from . import config, mi_source, replay, runner, state, whatsapp_source
+from . import config, mi_source, replay, runner, slack_mcp, state, whatsapp_source
 from .shell import utc_now_iso
 
 # Fields that mark a row as parked (runner._park_record). The attempt counters
@@ -489,3 +493,175 @@ def retry(base_dir, candidate_id=None, routine=None, everything=False,
             item_id: reset_entry(entry, stamp) for item_id, entry in chosen
         })
     return [item_id for item_id, _entry in chosen], skipped
+
+
+# --- Slack captures recorded as unparseable -------------------------------------
+#
+# Until the thread-format fix, a Slack thread whose read could not be parsed was
+# recorded at once as `slack_mcp: unreadable, reason: unparseable`:
+#  - a thread saved by reaction, under `saved:slack:<channel>:<root>`. The row
+#    reads as done, so no later save of the thread was captured. Slack's
+#    look-back lists a save again every run, so dropping its row is enough.
+#  - an ordinary thread (or DM session), under `slack:<channel>:<root>@<ver>`,
+#    <ver> being the newest message the listing showed. Dropping the row is not
+#    enough: the search cursors moved past the thread when it was recorded. The
+#    cursors that listed it are rewound to the cutoff as well, so the next runs
+#    list the window again; threads already captured are done in the ledger and
+#    skipped, the dropped ones are new work, read at most `max_threads_per_run`
+#    a run, oldest first, and the watermark of the deferred rest holds each
+#    cursor, exactly as after a first run (`bootstrap`).
+# Rows whose thread activity is older than the cutoff are left as they are.
+
+SAVED_UNPARSEABLE_PREFIX = slack_mcp.SAVED_PREFIX + "slack:"
+ORDINARY_PREFIX = "slack:"
+DEFAULT_SINCE = "3d"
+_CHANNEL_CURSOR = "slack_mcp:channel:"
+_CHANNEL_TYPES = {"C": "channel", "G": "group", "D": "dm"}
+
+
+def parse_since(text, now=None):
+    """Epoch seconds of a cutoff: `3d`, `72h`, a date or an RFC3339 instant."""
+    now = time.time() if now is None else now
+    text = str(text).strip()
+    match = re.fullmatch(r"(\d+)([dh])", text)
+    if match:
+        return now - int(match.group(1)) * (
+            86400 if match.group(2) == "d" else 3600)
+    try:
+        if re.fullmatch(r"\d{4}-\d\d-\d\d", text):
+            return calendar.timegm(time.strptime(text, "%Y-%m-%d"))
+        return slack_mcp.slack_source._rfc3339_epoch(text)
+    except (ValueError, TypeError):
+        raise RetryRefused(
+            f"--since {text!r}: use 3d, 72h, a date (2026-12-20) or an "
+            "RFC3339 instant")
+
+
+def is_unparseable(entry):
+    return (
+        isinstance(entry, dict)
+        and entry.get("slack_mcp") == "unreadable"
+        and entry.get("reason") == "unparseable"
+    )
+
+
+def channel_type(channel):
+    return _CHANNEL_TYPES.get(str(channel)[:1], "other")
+
+
+def _ordinary_parts(key):
+    """(channel, version ts) of `slack:<ch>:<root>@<ver>[~<first>]`, or None."""
+    match = re.fullmatch(
+        r"slack:([A-Z0-9]+):(\d+\.\d+)@(\d+\.\d+)(?:~\d+\.\d+)?", key)
+    return (match.group(1), float(match.group(3))) if match else None
+
+
+def plan_unparseable(entries, cursors, since):
+    """What retry-unparseable would do, as plain data (no text, keys only).
+
+    {"saved": [keys], "ordinary": [keys], "older": [keys left alone],
+     "types": {"saved"|"ordinary": {channel type: count}},
+     "rewinds": [(cursor key, checkpoint, new checkpoint)]}.
+    `cursors` is the cursor store's {key: record}; `since` an epoch.
+    """
+    saved, ordinary, older = [], [], []
+    for key, entry in sorted(entries.items()):
+        if not isinstance(key, str) or not is_unparseable(entry):
+            continue
+        if key.startswith(SAVED_UNPARSEABLE_PREFIX):
+            saved.append(key)
+        elif key.startswith(ORDINARY_PREFIX):
+            parts = _ordinary_parts(key)
+            (ordinary if parts and parts[1] >= since else older).append(key)
+    types = {"saved": {}, "ordinary": {}}
+    for kind, keys in (("saved", saved), ("ordinary", ordinary)):
+        for key in keys:
+            channel = key.split(":")[2 if kind == "saved" else 1]
+            kind_types = types[kind]
+            kind_types[channel_type(channel)] = kind_types.get(
+                channel_type(channel), 0) + 1
+    target = slack_mcp._rfc3339(since)
+    rewinds = []
+    rule_of = {k: str(entries[k].get("rule_id")) for k in ordinary}
+    for rule in sorted(set(rule_of.values())):
+        mine = [k for k in ordinary if rule_of[k] == rule]
+        channels = {_ordinary_parts(k)[0] for k in mine}
+        prefix = f"{rule}:slack_mcp:"
+        records = {
+            key: record for key, record in cursors.items()
+            if isinstance(key, str) and key.startswith(prefix)
+            and isinstance(record, dict) and record.get("kind") == "slack_mcp"
+        }
+        covered = {
+            c for c in channels
+            if any(k.startswith(f"{rule}:{_CHANNEL_CURSOR}{c}:")
+                   for k in records)
+        }
+        for key, record in sorted(records.items()):
+            cursor_id = key[len(rule) + 1:]
+            if cursor_id.startswith(_CHANNEL_CURSOR):
+                chosen = cursor_id.split(":")[2] in channels
+            else:
+                # A thread no channel cursor covers (a DM, a mention, a
+                # person's thread) was listed by one of the others.
+                chosen = bool(channels - covered)
+            checkpoint = record.get("last_successful_scan_at")
+            try:
+                later = slack_mcp.slack_source._rfc3339_epoch(checkpoint) > since
+            except (ValueError, TypeError):
+                later = False
+            if chosen and later:
+                rewinds.append((key, checkpoint, target))
+    return {"saved": saved, "ordinary": ordinary, "older": older,
+            "types": types, "rewinds": rewinds}
+
+
+def backup_path(path, now=None):
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+    path = Path(path)
+    return path.with_name(f"{path.name}.bak-{stamp}")
+
+
+def retry_unparseable(base_dir, apply=False, since=DEFAULT_SINCE, now=None):
+    """(plan, backups): what was found, and the backup files written.
+
+    A dry run (the default) reads the ledger and the cursors and writes
+    nothing. With `apply` the run lock is taken (both files are rewritten
+    whole), both are loaded inside it, a copy of each file to change is saved
+    beside it, the cursors are rewound first, then the rows dropped, each in
+    one atomic write. A crash between the two leaves the rows in place and
+    the cursors rewound: running it again finishes the job. No row, no write
+    and no backup. state.AlreadyRunning means a run holds the lock; nothing
+    is changed then.
+    """
+    cutoff = parse_since(since, now)
+    if not apply:
+        return plan_unparseable(
+            state.Store(base_dir, dry_run=True).entries,
+            state.CursorStore(base_dir, dry_run=True).entries, cutoff), []
+    with state.RunLock(base_dir, name="run", wait=30):
+        entries = state.load(base_dir)
+        cursor_store = state.CursorStore(base_dir)
+        plan = plan_unparseable(entries, cursor_store.entries, cutoff)
+        drop = set(plan["saved"]) | set(plan["ordinary"])
+        if not drop:
+            return plan, []
+        backups = []
+        if plan["rewinds"]:
+            backups.append(_backup(state.cursor_file(base_dir), now))
+            cursor_store.mark_successful_at([
+                (key.split(":slack_mcp:", 1)[0],
+                 "slack_mcp:" + key.split(":slack_mcp:", 1)[1],
+                 "slack_mcp", new)
+                for key, _old, new in plan["rewinds"]
+            ])
+        backups.append(_backup(state.state_file(base_dir), now))
+        state.save(base_dir, {k: v for k, v in entries.items() if k not in drop})
+    return plan, backups
+
+
+def _backup(path, now=None):
+    backup = backup_path(path, now)
+    shutil.copy2(path, backup)
+    backup.chmod(0o600)
+    return backup

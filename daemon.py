@@ -22,6 +22,11 @@ Every routine is a drop-in file in routines/*.yaml. Adding one is never a code c
                                        followups was turned on (no memory write)
   daemon.py retry-parked [ID | --all --yes] [--routine ID] [--list] [-n]
                                        list parked memory captures, or retry them
+  daemon.py retry-unparseable [--since 3d] [--apply]
+                                       Slack captures recorded as unparseable:
+                                       list them (a dry run), or --apply: drop
+                                       their rows and rewind the search cursors
+                                       so the next runs capture them again
 """
 import argparse
 import contextlib
@@ -393,6 +398,49 @@ def cmd_retry_parked(args):
         print("no parked capture can be retried; nothing changed")
     show_skipped(skipped, sys.stdout)
     return 0
+
+
+def cmd_retry_unparseable(args):
+    try:
+        plan, backups = retry_parked.retry_unparseable(
+            BASE_DIR, apply=args.apply, since=args.since)
+    except retry_parked.RetryRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    except state.AlreadyRunning as exc:
+        print(f"{exc}; retry later", file=sys.stderr)
+        return 1
+    except state.StateError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
+    saved, ordinary = plan["saved"], plan["ordinary"]
+    print(f"cutoff: threads with activity since {args.since} "
+          f"(saves have none: all are included)")
+    print(f"saved by reaction: {len(saved)}"
+          + _types_text(plan["types"]["saved"]))
+    print(f"ordinary threads in the window: {len(ordinary)}"
+          + _types_text(plan["types"]["ordinary"]))
+    print(f"older, left as they are: {len(plan['older'])}")
+    for key in saved + ordinary:
+        print(f"  {key}")
+    for key, old, new in plan["rewinds"]:
+        print(f"  cursor {key}: {old} -> {new}")
+    if not saved and not ordinary:
+        print("nothing to retry")
+    elif args.apply:
+        print(f"dropped {len(saved) + len(ordinary)} row(s), rewound "
+              f"{len(plan['rewinds'])} cursor(s). Copies before: "
+              + ", ".join(str(b) for b in backups))
+        print("the next runs read them again, up to max_threads_per_run a run")
+    else:
+        print("nothing changed. Add --apply to drop these rows and rewind "
+              "these cursors.")
+    return 0
+
+
+def _types_text(types):
+    return (" (" + ", ".join(f"{t}: {n}" for t, n in sorted(types.items()))
+            + ")") if types else ""
 
 
 def _routines_by_id():
@@ -1164,6 +1212,23 @@ def main(argv=None):
     p_rp.add_argument("-n", "--dry-run", action="store_true",
                       help="show what would be retried; write nothing")
     p_rp.set_defaults(func=cmd_retry_parked)
+    p_ru = sub.add_parser(
+        "retry-unparseable",
+        help="list Slack captures recorded as unparseable (a dry run), or "
+             "drop their ledger rows and rewind the search cursors so the "
+             "next runs capture them again",
+    )
+    p_ru.add_argument("--since", default=retry_parked.DEFAULT_SINCE,
+                      metavar="WHEN",
+                      help="ordinary threads whose last activity is newer than "
+                           "this (3d, 72h, a date, an RFC3339 instant; default "
+                           "%(default)s); older ones are left as they are. "
+                           "Saves by reaction are all included")
+    p_ru.add_argument("--apply", action="store_true",
+                      help="rewrite the ledger and cursors (under the run "
+                           "lock, with a backup copy of each); without it "
+                           "nothing changes")
+    p_ru.set_defaults(func=cmd_retry_unparseable)
     p_tr = sub.add_parser(
         "triage-report",
         help="agreement of the local triage label with the paid outcome",
