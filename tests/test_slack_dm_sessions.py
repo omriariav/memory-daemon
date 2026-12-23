@@ -277,14 +277,16 @@ class ReadTest(SessionCase):
             "authored", item["frontmatter"]["slack_owner_evidence"]
         )
 
-    def test_unparseable_result_is_recorded_unreadable(self):
+    def test_unparseable_result_is_recorded_unreadable_after_repeated_reads(self):
         self.connector.channel = lambda a: "not json"
-        listing = self.listing([dm_hit(100)])
         store = _Ledger()
-        batch = listing[0]["raw"]["_batch"]
-        batch["processed"] = store
-        with self.assertRaises(slack_mcp.SlackMcpError):
-            slack_mcp.fetch({"id": "r"}, listing[0], dm_source())
+        for attempt in range(1, slack_mcp.MAX_READ_ATTEMPTS + 1):
+            listing = self.listing([dm_hit(100)])
+            listing[0]["raw"]["_batch"]["processed"] = store
+            with self.assertRaises(slack_mcp.SlackMcpError):
+                slack_mcp.fetch({"id": "r"}, listing[0], dm_source())
+            self.assertEqual(listing[0]["id"] in store,
+                             attempt == slack_mcp.MAX_READ_ATTEMPTS)
         self.assertEqual(
             store[listing[0]["id"]]["slack_mcp"], "unreadable"
         )
