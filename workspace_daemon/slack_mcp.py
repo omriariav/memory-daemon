@@ -775,12 +775,14 @@ def parse_search(text):
 # about 9 Dec 2026, then `(K of M replies)`: K replies on this page, M in the
 # whole thread (M > K means earlier replies were not returned). Seen in real
 # results: `(1 of 1 replies)`, `(2 of 5 replies)`; a thread with no reply has
-# no marker at all. `reply` and a marker that ends the body (`(0 of 0
-# replies)` and one newline) are not seen but are read, so a small change in
-# the wording does not lose the thread again.
+# no marker at all. `reply`, and a marker that ends the body when it says no
+# replies (`(0 of 0 replies)` and one newline), are not seen but are read, so
+# a small change in the wording does not lose the thread again. A marker that
+# ends the body and promises replies is no marker.
 _THREAD_MARKER = re.compile(
     r"\n\n=== THREAD REPLIES \((?:(?P<total>\d+) total"
-    r"|(?P<page>\d+) of (?P<all>\d+) repl(?:y|ies))\) ===(?:\n\n|\n*\Z)"
+    r"|(?P<page>\d+) of (?P<all>\d+) repl(?:y|ies))\) ==="
+    r"(?:\n\n|(?P<closing>\n*\Z))"
 )
 # A line that looks like a reply marker or a reply block, however spelled. If
 # no marker we understand is present, a body holding one must not be read as a
@@ -879,6 +881,8 @@ def parse_thread(text, now=None, channel=None):
             if whole < count:
                 continue  # K of M with M < K cannot be a real marker
             page_more = whole > count
+        if marker.group("closing") is not None and count:
+            continue  # a marker that ends the body can only say 0 replies
         replies = _reply_blocks(body[marker.end():], count)
         parent = _thread_message(body[:marker.start()].rstrip("\n"))
         if replies is not None and parent:

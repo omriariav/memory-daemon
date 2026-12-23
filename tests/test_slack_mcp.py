@@ -516,6 +516,27 @@ class ThreadMarkerTest(unittest.TestCase):
         with self.assertRaises(slack_mcp.SlackMcpParseError):
             self.parse(json.dumps(data))
 
+    def test_a_closing_marker_is_read_only_for_zero_replies(self):
+        for label in ("1 of 1 replies", "1 of 4 reply", "3 total", "2 of 2"):
+            data = json.loads(thread_text(channel_head=True))
+            data["messages"] += f"\n=== THREAD REPLIES ({label}) ===\n"
+            with self.subTest(label=label), self.assertRaises(
+                slack_mcp.SlackMcpParseError
+            ):
+                self.parse(json.dumps(data))
+        for label in ("0 of 0 replies", "0 total", "0 of 3 replies"):
+            data = json.loads(thread_text(channel_head=True))
+            data["messages"] += f"\n=== THREAD REPLIES ({label}) ===\n"
+            with self.subTest(label=label):
+                _, replies, more = self.parse(json.dumps(data))
+                self.assertEqual((replies, more), ([], label.endswith("3 replies")))
+        closing = slack_mcp._THREAD_MARKER.search(
+            "p\n\n=== THREAD REPLIES (1 of 1 replies) ===\n")
+        self.assertIsNotNone(closing.group("closing"))
+        middle = slack_mcp._THREAD_MARKER.search(
+            "p\n\n=== THREAD REPLIES (1 of 1 replies) ===\n\nr")
+        self.assertIsNone(middle.group("closing"))
+
     def test_one_reply_reads_with_either_wording(self):
         # The connector writes `1 of 1 replies`; the singular is read too.
         base = thread_text(replies=self.REPLIES[:1], channel_head=True,
