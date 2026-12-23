@@ -22,6 +22,11 @@ Every routine is a drop-in file in routines/*.yaml. Adding one is never a code c
                                        followups was turned on (no memory write)
   daemon.py retry-parked [ID | --all --yes] [--routine ID] [--list] [-n]
                                        list parked memory captures, or retry them
+  daemon.py retry-unparseable [--since 3d] [--force] [--apply]
+                                       Slack captures recorded as unparseable:
+                                       list them (a dry run), or --apply: drop
+                                       their rows and rewind the search cursors
+                                       so the next runs capture them again
 """
 import argparse
 import contextlib
@@ -393,6 +398,63 @@ def cmd_retry_parked(args):
         print("no parked capture can be retried; nothing changed")
     show_skipped(skipped, sys.stdout)
     return 0
+
+
+def cmd_retry_unparseable(args):
+    routines = _routines_by_id()
+    try:
+        plan, backups = retry_parked.retry_unparseable(
+            BASE_DIR, apply=args.apply, since=args.since, routines=routines,
+            force=args.force,
+            read_failed_since=args.include_read_failed_since)
+    except retry_parked.RetryRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    except state.AlreadyRunning as exc:
+        print(f"{exc}; retry later", file=sys.stderr)
+        return 1
+    except state.StateError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
+    labels = {
+        "saved": "saved by reaction, root inside the look-back",
+        "ordinary": "ordinary threads and DM sessions in the window",
+        "dm_read_failed": "DM sessions recorded as read failed, in the window",
+    }
+    print(f"cutoff: thread activity since {args.since}")
+    dropped = 0
+    for kind in retry_parked.KINDS:
+        dropped += len(plan[kind])
+        print(f"{labels[kind]}: {len(plan[kind])}"
+              + _types_text(plan["types"][kind]))
+    print(f"may not be listed again (save older than its look-back, kept): "
+          f"{len(plan['saved_stale'])}")
+    print(f"older than the cutoff, left as they are: {len(plan['older'])}")
+    print(f"routine has no slack_mcp source in the config, left as they are: "
+          f"{len(plan['unconfigured'])}")
+    for kind in retry_parked.KINDS:
+        for key in plan[kind]:
+            print(f"  {key}")
+    for key in plan["saved_stale"]:
+        print(f"  kept (may not be listed again) {key}")
+    for key, old, new in plan["rewinds"]:
+        print(f"  cursor {key}: {old} -> {new}")
+    if not dropped:
+        print("nothing to retry")
+    elif args.apply:
+        print(f"dropped {dropped} row(s), rewound "
+              f"{len(plan['rewinds'])} cursor(s). Copies before: "
+              + ", ".join(str(b) for b in backups))
+        print("the next runs read them again, up to max_threads_per_run a run")
+    else:
+        print("nothing changed. Add --apply to drop these rows and rewind "
+              "these cursors.")
+    return 0
+
+
+def _types_text(types):
+    return (" (" + ", ".join(f"{t}: {n}" for t, n in sorted(types.items()))
+            + ")") if types else ""
 
 
 def _routines_by_id():
@@ -1164,6 +1226,32 @@ def main(argv=None):
     p_rp.add_argument("-n", "--dry-run", action="store_true",
                       help="show what would be retried; write nothing")
     p_rp.set_defaults(func=cmd_retry_parked)
+    p_ru = sub.add_parser(
+        "retry-unparseable",
+        help="list Slack captures recorded as unparseable (a dry run), or "
+             "drop their ledger rows and rewind the search cursors so the "
+             "next runs capture them again",
+    )
+    p_ru.add_argument("--since", default=retry_parked.DEFAULT_SINCE,
+                      metavar="WHEN",
+                      help="ordinary threads whose last activity is newer than "
+                           "this (3d, 72h, a date, an RFC3339 instant; default "
+                           "%(default)s); older ones are left as they are. "
+                           "Saves by reaction are all included")
+    p_ru.add_argument("--force", action="store_true",
+                      help=f"allow a --since more than "
+                           f"{retry_parked.MAX_SINCE_DAYS} days back")
+    p_ru.add_argument("--include-read-failed-since", metavar="DATE",
+                      default=retry_parked.DEFAULT_READ_FAILED_SINCE,
+                      help="also retry DM sessions recorded as read failed "
+                           "since this date (their thread read could not be "
+                           "parsed before the fix; default %(default)s; "
+                           "'off' to skip them)")
+    p_ru.add_argument("--apply", action="store_true",
+                      help="rewrite the ledger and cursors (under the run "
+                           "lock, with a backup copy of each); without it "
+                           "nothing changes")
+    p_ru.set_defaults(func=cmd_retry_unparseable)
     p_tr = sub.add_parser(
         "triage-report",
         help="agreement of the local triage label with the paid outcome",

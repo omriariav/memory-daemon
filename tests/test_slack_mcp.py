@@ -85,14 +85,26 @@ def search_text(hits, cursor=None, tail=""):
 
 
 def thread_text(root=ROOT, replies=(), parent_text="parent text",
-                more=False, parent_id=BOB):
+                more=False, parent_id=BOB, channel_head=None, whole=None):
+    """A read_thread result. `channel_head` adds the `Channel: <label> (<id>)`
+    line the connector puts first since about 9 Dec 2026: True for CHAN, or
+    the channel id to name. `whole` (the thread's reply total) writes the
+    marker of the same format, `(K of M replies)`, instead of `(N total)`."""
     out = (
+        f"Channel: #example ({CHAN if channel_head is True else channel_head})\n"
+        if channel_head else ""
+    )
+    out += (
         "=== THREAD PARENT MESSAGE ===\nFrom: Bob Example <[EMAIL:***]> "
         f"({parent_id})\nTime: 2023-11-14 22:13:20 IST\nMessage TS: {root}\n"
         f"{parent_text}\n"
     )
     if replies:
-        out += f"\n=== THREAD REPLIES ({len(replies)} total) ===\n"
+        out += (
+            f"\n=== THREAD REPLIES ({len(replies)} of {whole} replies) ===\n"
+            if whole is not None
+            else f"\n=== THREAD REPLIES ({len(replies)} total) ===\n"
+        )
         for i, (ts, who, text) in enumerate(replies, 1):
             uid, name, email, suffix = (
                 (tuple(who) + ("", "", ""))[:4] if isinstance(who, tuple)
@@ -372,6 +384,183 @@ class ParserTest(unittest.TestCase):
         ):
             with self.assertRaises(slack_mcp.SlackMcpParseError):
                 slack_mcp.parse_thread(text, now=NOW)
+
+
+class ThreadChannelHeadTest(unittest.TestCase):
+    """The `Channel: <label> (<id>)` line a thread result may open with."""
+
+    def parse(self, text, channel=CHAN):
+        return slack_mcp.parse_thread(text, now=NOW, channel=channel)
+
+    def test_head_is_read_and_the_old_bare_format_still_is(self):
+        replies = [(ts_at(200), BOB, "a reply")]
+        bare = self.parse(thread_text(replies=replies))
+        headed = self.parse(thread_text(replies=replies, channel_head=True))
+        self.assertEqual(headed, bare)
+        self.assertEqual(headed[0]["text"], "parent text")
+        self.assertEqual([r["text"] for r in headed[1]], ["a reply"])
+
+    def test_head_without_replies(self):
+        parent, replies, more = self.parse(thread_text(channel_head=True))
+        self.assertEqual((parent["ts"], replies, more), (ROOT, [], False))
+
+    def test_head_of_another_channel_is_refused(self):
+        with self.assertRaises(slack_mcp.SlackMcpParseError) as caught:
+            self.parse(thread_text(channel_head=CHAN2))
+        self.assertIn("another channel", str(caught.exception))
+
+    def test_head_with_no_channel_to_compare_is_refused(self):
+        with self.assertRaises(slack_mcp.SlackMcpParseError):
+            slack_mcp.parse_thread(thread_text(channel_head=True), now=NOW)
+
+    def test_bare_format_needs_no_channel(self):
+        slack_mcp.parse_thread(thread_text(), now=NOW)
+        self.parse(thread_text(), channel=CHAN2)
+
+    def test_a_head_with_nothing_after_it_is_still_unknown(self):
+        for body in (f"Channel: #example ({CHAN})\n",
+                     f"Channel: #example ({CHAN})\nFrom: x\n"):
+            with self.subTest(body=body), self.assertRaises(
+                slack_mcp.SlackMcpParseError
+            ):
+                self.parse(json.dumps({"messages": body}))
+
+    def test_a_head_quoted_inside_the_parent_is_only_text(self):
+        quoted = f"Channel: #other ({CHAN2})\nnot a header"
+        parent, _, _ = self.parse(thread_text(
+            parent_text=quoted, channel_head=True))
+        self.assertEqual(parent["text"], quoted)
+        parent, _, _ = self.parse(thread_text(parent_text=quoted))
+        self.assertEqual(parent["text"], quoted)
+
+    def test_every_call_site_names_its_channel(self):
+        text = thread_text(channel_head=True)
+        with mock.patch.object(slack_mcp, "_session", return_value=[text]):
+            batch = {
+                "cfg": {"read_thread_tool": THREAD, "max_thread_replies": 50},
+                "order": [(CHAN, ROOT)], "threads": {},
+            }
+            slack_mcp._read_threads(batch, (CHAN, ROOT))
+            self.assertEqual(batch["threads"][(CHAN, ROOT)]["status"], "ok")
+            other = dict(batch, order=[(CHAN2, ROOT)], threads={})
+            slack_mcp._read_threads(other, (CHAN2, ROOT))
+            self.assertEqual(other["threads"][(CHAN2, ROOT)]["status"],
+                             "invalid")
+
+
+class ThreadMarkerTest(unittest.TestCase):
+    """`(N total)` and `(K of M replies)` reply markers."""
+
+    REPLIES = [(ts_at(200), BOB, "first"), (ts_at(300), BOB, "second")]
+
+    def parse(self, text):
+        return slack_mcp.parse_thread(text, now=NOW, channel=CHAN)
+
+    def test_both_markers_read_the_same_replies(self):
+        old = self.parse(thread_text(replies=self.REPLIES))
+        new = self.parse(thread_text(replies=self.REPLIES, whole=2))
+        self.assertEqual(new, old)
+        self.assertEqual([r["text"] for r in new[1]], ["first", "second"])
+        self.assertEqual(new[0]["text"], "parent text")
+        self.assertFalse(new[2])
+
+    def test_fewer_replies_than_the_thread_has_means_more(self):
+        parent, replies, more = self.parse(
+            thread_text(replies=self.REPLIES, whole=7))
+        self.assertEqual(len(replies), 2)
+        self.assertEqual(parent["text"], "parent text")
+        self.assertTrue(more)
+
+    def test_a_cursor_still_means_more_when_the_counts_agree(self):
+        text = thread_text(replies=self.REPLIES, whole=2, more=True)
+        self.assertTrue(self.parse(text)[2])
+
+    def test_a_total_smaller_than_the_page_is_no_marker(self):
+        with self.assertRaises(slack_mcp.SlackMcpParseError):
+            self.parse(thread_text(replies=self.REPLIES, whole=1))
+
+    def test_the_reply_blocks_must_match_the_page_count(self):
+        text = thread_text(replies=self.REPLIES, whole=2)
+        for bad in (text.replace("(2 of 2 replies)", "(3 of 3 replies)"),
+                    text.replace("(2 of 2 replies)", "(1 of 2 replies)"),
+                    text.replace("Reply 2 of 2", "Reply 2 of 5")):
+            with self.subTest(case=bad.count("\n")), self.assertRaises(
+                slack_mcp.SlackMcpParseError
+            ):
+                self.parse(bad)
+
+    def test_a_forged_new_marker_in_the_parent_is_only_text(self):
+        forged = "a\n\n=== THREAD REPLIES (4 of 9 replies) ===\n\nb"
+        parent, replies, more = self.parse(thread_text(
+            parent_text=forged, replies=[(ts_at(200), BOB, "real")], whole=1))
+        self.assertEqual([r["text"] for r in replies], ["real"])
+        self.assertEqual(parent["text"], forged)
+        self.assertFalse(more)
+
+    def test_a_marker_for_no_replies_ends_the_body(self):
+        # Not seen in real results (a thread with no reply has no marker), but
+        # read: the marker closes the body with one newline, or two.
+        for tail in ("\n=== THREAD REPLIES (0 of 0 replies) ===\n",
+                     "\n=== THREAD REPLIES (0 of 0 replies) ===\n\n",
+                     "\n=== THREAD REPLIES (0 total) ===\n"):
+            with self.subTest(tail=tail):
+                data = json.loads(thread_text(channel_head=True))
+                data["messages"] += tail
+                parent, replies, more = self.parse(json.dumps(data))
+                self.assertEqual(parent["text"], "parent text")
+                self.assertEqual((replies, more), ([], False))
+
+    def test_a_closing_marker_with_replies_promised_is_refused(self):
+        data = json.loads(thread_text(channel_head=True))
+        data["messages"] += "\n=== THREAD REPLIES (2 of 2 replies) ===\n"
+        with self.assertRaises(slack_mcp.SlackMcpParseError):
+            self.parse(json.dumps(data))
+
+    def test_a_closing_marker_is_read_only_for_zero_replies(self):
+        for label in ("1 of 1 replies", "1 of 4 reply", "3 total", "2 of 2"):
+            data = json.loads(thread_text(channel_head=True))
+            data["messages"] += f"\n=== THREAD REPLIES ({label}) ===\n"
+            with self.subTest(label=label), self.assertRaises(
+                slack_mcp.SlackMcpParseError
+            ):
+                self.parse(json.dumps(data))
+        for label in ("0 of 0 replies", "0 total", "0 of 3 replies"):
+            data = json.loads(thread_text(channel_head=True))
+            data["messages"] += f"\n=== THREAD REPLIES ({label}) ===\n"
+            with self.subTest(label=label):
+                _, replies, more = self.parse(json.dumps(data))
+                self.assertEqual((replies, more), ([], label.endswith("3 replies")))
+        closing = slack_mcp._THREAD_MARKER.search(
+            "p\n\n=== THREAD REPLIES (1 of 1 replies) ===\n")
+        self.assertIsNotNone(closing.group("closing"))
+        middle = slack_mcp._THREAD_MARKER.search(
+            "p\n\n=== THREAD REPLIES (1 of 1 replies) ===\n\nr")
+        self.assertIsNone(middle.group("closing"))
+
+    def test_one_reply_reads_with_either_wording(self):
+        # The connector writes `1 of 1 replies`; the singular is read too.
+        base = thread_text(replies=self.REPLIES[:1], channel_head=True,
+                           whole=1)
+        self.assertIn("(1 of 1 replies)", base)
+        for text in (base, base.replace("(1 of 1 replies)", "(1 of 1 reply)")):
+            with self.subTest(text=text[-80:]):
+                parent, replies, more = self.parse(text)
+                self.assertEqual([r["text"] for r in replies], ["first"])
+                self.assertFalse(more)
+        later = base.replace("(1 of 1 replies)", "(1 of 3 reply)")
+        self.assertTrue(self.parse(later)[2])
+
+    def test_an_unknown_marker_never_folds_replies_into_the_parent(self):
+        good = thread_text(replies=self.REPLIES, whole=2)
+        for bad in (
+            good.replace("(2 of 2 replies)", "(2 replies shown of 2)"),
+            good.replace("(2 of 2 replies)", "(2 of 2)"),
+            good.replace("=== THREAD REPLIES", "=== THREAD ANSWERS"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(
+                slack_mcp.SlackMcpParseError
+            ):
+                self.parse(bad)
 
 
 class ListingTest(BridgeTestCase):
@@ -1222,23 +1411,101 @@ class FetchTest(BridgeTestCase):
         item = self.fetch(slack_mcp.candidates(source())[0])
         self.assertIn("authored", item["frontmatter"]["slack_owner_evidence"])
 
-    def test_unparseable_thread_is_terminal_immediately(self):
+    def lone_listing(self, store):
+        self.connector.search = lambda a: search_text([{"ts": ROOT}])
+        return slack_mcp.candidates(source(_processed=store))[0]
+
+    def test_unparseable_thread_is_terminal_only_after_repeated_reads(self):
         store = mock.Mock(get=lambda i: None)
         self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
-        self.connector.search = lambda a: search_text([{"ts": ROOT}])
-        listing = slack_mcp.candidates(source(_processed=store))
-        with self.assertRaises(slack_mcp.SlackMcpError):
-            self.fetch(listing[0])
-        store.record.assert_called_once()
+        for attempt in range(1, slack_mcp.MAX_READ_ATTEMPTS + 1):
+            candidate = self.lone_listing(store)
+            with self.assertRaises(slack_mcp.SlackMcpError):
+                self.fetch(candidate)
+            self.assertEqual(store.record.call_count,
+                             int(attempt == slack_mcp.MAX_READ_ATTEMPTS))
+        entry = store.record.call_args[0][1]
+        self.assertEqual(entry["slack_mcp"], "unreadable")
+        self.assertEqual(entry["reason"], "unparseable")
+        self.assertEqual(entry["parser_version"],
+                         slack_mcp.THREAD_PARSER_VERSION)
 
-    def test_mismatched_parent_is_terminal(self):
+    def test_a_thread_that_reads_again_is_not_given_up_on(self):
+        store = mock.Mock(get=lambda i: None)
+        self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
+        with self.assertRaises(slack_mcp.SlackMcpError):
+            self.fetch(self.lone_listing(store))
+        self.connector.thread = lambda a: thread_text(channel_head=True)
+        item = self.fetch(self.lone_listing(store))
+        self.assertIn("parent text", item["body"])
+        store.record.assert_not_called()
+        self.assertEqual(slack_mcp._load_attempts(), {})
+
+    def test_mismatched_parent_is_terminal_after_repeated_reads(self):
         store = mock.Mock(get=lambda i: None)
         self.connector.thread = lambda a: thread_text(root=ts_at(1))
-        self.connector.search = lambda a: search_text([{"ts": ROOT}])
-        listing = slack_mcp.candidates(source(_processed=store))
-        with self.assertRaises(slack_mcp.SlackMcpError):
-            self.fetch(listing[0])
+        for _ in range(slack_mcp.MAX_READ_ATTEMPTS):
+            with self.assertRaises(slack_mcp.SlackMcpError):
+                self.fetch(self.lone_listing(store))
         store.record.assert_called_once()
+
+    def test_every_thread_of_a_session_unparseable_is_an_outage(self):
+        stamps = [ts_at(100), ts_at(200), ts_at(300)]
+        self.connector.search = lambda a: search_text(
+            [{"ts": ts} for ts in stamps])
+        store = mock.Mock(get=lambda i: None)
+        self.connector.thread = lambda a: thread_text(a["message_ts"]).replace(
+            "=== THREAD PARENT MESSAGE ===", "=== A NEW HEADER ===")
+        with mock.patch.object(slack_mcp, "log") as log:
+            listing = slack_mcp.candidates(source(_processed=store))
+            for candidate in listing:
+                with self.assertRaises(claude_bridge.BridgeError):
+                    self.fetch(candidate)
+        self.assertEqual(len([t for t in self.connector.tools_called()
+                              if t == THREAD]), 1)  # sticky for the run
+        store.record.assert_not_called()
+        self.assertEqual(slack_mcp._load_attempts(), {})
+        self.assertTrue(any("outage" in str(c) for c in log.call_args_list))
+
+    def test_one_unparseable_thread_beside_good_ones_is_tried_again(self):
+        stamps = [ts_at(100), ts_at(200), ts_at(300)]
+        self.connector.search = lambda a: search_text(
+            [{"ts": ts} for ts in stamps])
+        store = mock.Mock(get=lambda i: None)
+        self.connector.thread = lambda a: (
+            json.dumps({"messages": "garbage"}) if a["message_ts"] == stamps[1]
+            else thread_text(a["message_ts"]))
+        listing = slack_mcp.candidates(source(_processed=store))
+        self.assertIn("parent text", self.fetch(listing[0])["body"])
+        with self.assertRaisesRegex(slack_mcp.SlackMcpError, "read again"):
+            self.fetch(listing[1])
+        self.assertIn("parent text", self.fetch(listing[2])["body"])
+        store.record.assert_not_called()
+        self.assertEqual(
+            slack_mcp._load_attempts()[listing[1]["id"]]["n"], 1)
+
+    def test_the_log_names_the_error_kind_and_channel_never_the_text(self):
+        body_text = "never-in-a-log-xyz"
+        store = mock.Mock(get=lambda i: None)
+        self.connector.thread = lambda a: thread_text(
+            parent_text=body_text, channel_head=CHAN2)
+        with mock.patch.object(slack_mcp, "log") as log:
+            with self.assertRaises(slack_mcp.SlackMcpError):
+                self.fetch(self.lone_listing(store))
+        lines = " | ".join(str(c.args[0]) for c in log.call_args_list)
+        self.assertIn(f"thread read for {CHAN} unparseable", lines)
+        self.assertIn("another channel", lines)
+        self.assertNotIn(body_text, lines)
+        self.assertNotIn(CHAN2, lines)
+
+    def test_a_read_failed_row_carries_the_parser_version_too(self):
+        store = mock.Mock(get=lambda i: None)
+        slack_mcp._mark_unreadable(
+            {"id": "r"}, self.lone_listing(store), {"processed": store},
+            "read failed")
+        entry = store.record.call_args[0][1]
+        self.assertEqual(entry["parser_version"],
+                         slack_mcp.THREAD_PARSER_VERSION)
 
     def test_session_failure_is_sticky_for_the_run(self):
         candidate = self.listing()[0]
@@ -1285,6 +1552,79 @@ class FetchTest(BridgeTestCase):
             {BOB: "Bob Example"}, source(), self_id=ME, source_people=[],
         )
         self.assertEqual(item, expected)
+
+
+class NewThreadShapeFetchTest(BridgeTestCase):
+    """Captures of a thread read in the connector's shape since about 9 Dec
+    2026: a `Channel: <label> (<id>)` line, then the parent, then a
+    `(K of M replies)` marker. Synthetic text only."""
+
+    def setUp(self):
+        super().setUp()
+        self.store = mock.Mock(get=lambda i: None)
+
+    def candidate(self, **raw):
+        self.connector.search = lambda a: search_text([{"ts": ROOT, **raw}])
+        return slack_mcp.candidates(source(_processed=self.store))[0]
+
+    def fetch(self, candidate):
+        return slack_mcp.fetch({"id": "r"}, candidate, source())
+
+    def test_a_thread_without_replies_is_captured(self):
+        self.connector.thread = lambda a: thread_text(channel_head=True)
+        item = self.fetch(self.candidate())
+        self.assertEqual(item["title"], "parent text")
+        self.assertIn("Bob Example: parent text", item["body"])
+        self.store.record.assert_not_called()
+
+    def test_a_page_with_every_reply_is_captured(self):
+        replies = [(ts_at(200), BOB, "first reply"),
+                   (ts_at(300), BOB, "second reply")]
+        self.connector.thread = lambda a: thread_text(
+            replies=replies, channel_head=True, whole=2)
+        item = self.fetch(self.candidate())
+        self.assertEqual(item["title"], "parent text")
+        self.assertIn("first reply", item["body"])
+        self.assertIn("second reply", item["body"])
+        self.assertNotIn("earlier replies omitted", item["body"])
+        self.store.record.assert_not_called()
+
+    def test_a_page_with_fewer_replies_than_the_thread_notes_the_rest(self):
+        replies = [(ts_at(200), BOB, "newest reply")]
+        self.connector.thread = lambda a: thread_text(
+            replies=replies, channel_head=True, whole=5)
+        item = self.fetch(self.candidate())
+        self.assertIn("newest reply", item["body"])
+        self.assertIn("[earlier replies omitted]", item["body"])
+        self.store.record.assert_not_called()
+
+    def test_replies_never_land_in_the_parents_text(self):
+        # The regression of the format change: a body the parser did not take
+        # as parent plus replies was read as a parent alone, with the marker
+        # and the reply blocks inside its text.
+        replies = [(ts_at(200), BOB, "a reply")]
+        text = thread_text(replies=replies, channel_head=True, whole=1)
+        parent, got, _ = slack_mcp.parse_thread(text, now=NOW, channel=CHAN)
+        self.assertEqual(parent["text"], "parent text")
+        self.assertEqual([r["text"] for r in got], ["a reply"])
+        for marker in ("THREAD REPLIES", "--- Reply"):
+            self.assertNotIn(marker, parent["text"])
+        self.connector.thread = lambda a: text
+        item = self.fetch(self.candidate())
+        self.assertNotIn("THREAD REPLIES", item["body"])
+        self.assertNotIn("--- Reply", item["body"])
+
+    def test_a_result_for_another_channel_is_not_captured(self):
+        self.connector.thread = lambda a: thread_text(
+            replies=[(ts_at(200), BOB, "stray")], channel_head=CHAN2,
+            whole=1)
+        for _ in range(slack_mcp.MAX_READ_ATTEMPTS):
+            with self.assertRaises(slack_mcp.SlackMcpError):
+                self.fetch(self.candidate())
+        self.store.record.assert_called_once()
+        entry = self.store.record.call_args[0][1]
+        self.assertEqual(entry["slack_mcp"], "unreadable")
+        self.assertNotIn("stray", json.dumps(entry))
 
 
 class DmEvidenceTest(BridgeTestCase):

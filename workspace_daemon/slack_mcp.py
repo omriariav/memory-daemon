@@ -210,6 +210,10 @@ CHANNELS_PER_QUERY = 15
 SEARCH_LIMIT = 20
 THREADS_PER_SESSION = 8
 MAX_READ_ATTEMPTS = 3
+# Stamped on an `unreadable` ledger row: which reading of the connector's
+# thread format judged it. 1 = before the Channel line and the `(K of M
+# replies)` marker were read (a row of that time has no stamp at all); 2 = now.
+THREAD_PARSER_VERSION = 2
 # A thread read alone in its session that yields nothing, run after run.
 MAX_LONE_FAILURES = 6
 FUTURE_SLACK_SECONDS = 300
@@ -767,7 +771,25 @@ def parse_search(text):
 
 # --- thread parsing ----------------------------------------------------------
 
-_THREAD_MARKER = re.compile(r"\n\n=== THREAD REPLIES \((\d+) total\) ===\n\n")
+# Two spellings of the reply marker. The connector wrote `(N total)` until
+# about 9 Dec 2026, then `(K of M replies)`: K replies on this page, M in the
+# whole thread (M > K means earlier replies were not returned). Seen in real
+# results: `(1 of 1 replies)`, `(2 of 5 replies)`; a thread with no reply has
+# no marker at all. `reply`, and a marker that ends the body when it says no
+# replies (`(0 of 0 replies)` and one newline), are not seen but are read, so
+# a small change in the wording does not lose the thread again. A marker that
+# ends the body and promises replies is no marker.
+_THREAD_MARKER = re.compile(
+    r"\n\n=== THREAD REPLIES \((?:(?P<total>\d+) total"
+    r"|(?P<page>\d+) of (?P<all>\d+) repl(?:y|ies))\) ==="
+    r"(?:\n\n|(?P<closing>\n*\Z))"
+)
+# A line that looks like a reply marker or a reply block, however spelled. If
+# no marker we understand is present, a body holding one must not be read as a
+# parent alone: that would fold the replies into the parent's text.
+_THREAD_REPLY_LOOKALIKE = re.compile(
+    r"(?m)^(?:=== THREAD REPLIES\b|--- Reply \d+ of \d+ ---$)"
+)
 # Slack Connect members carry an org suffix: "(U0…, external: <org>)".
 _THREAD_AUTHOR = re.compile(
     r"^From: (?P<name>.*?)[ \t]*(?:<\[?EMAIL:[^>\n]*>[ \t]*)?"
@@ -813,14 +835,19 @@ def _reply_blocks(text, total):
     return out if len(out) == total else None
 
 
-def parse_thread(text, now=None):
+def parse_thread(text, now=None, channel=None):
     """Parse one read_thread page into (parent, replies, more).
 
     The page holds the parent and the newest replies requested; the counts in
     its headers are per page. `more` means the connector reports earlier
-    replies it did not return. Reply timestamps must be after the parent's,
-    non-decreasing and not in the future. Exactly one consistent parse is
-    accepted.
+    replies it did not return (a cursor, or a marker saying M > K replies).
+    Reply timestamps must be after the parent's, non-decreasing and not in
+    the future. Exactly one consistent parse is accepted.
+
+    A page may open with `Channel: <label> (<id>)` before the parent header
+    (the connector's format since about 9 Dec 2026; the older bare format is
+    still read). When it does, the id must be the requested `channel`; a
+    mismatch, or no channel to compare with, is a parse error.
     """
     data = _json_object(text)
     body = data.get("messages")
@@ -829,6 +856,11 @@ def parse_thread(text, now=None):
     pagination = data.get("pagination_info")
     more = isinstance(pagination, str) and bool(_CURSOR.search(pagination))
     head = "=== THREAD PARENT MESSAGE ===\n"
+    label = _CHANNEL_HEAD.match(body.lstrip("\n"))
+    if label:
+        if channel is None or label.group("id") != channel:
+            raise SlackMcpParseError("thread result is for another channel")
+        body = body.lstrip("\n")[label.end():].lstrip("\n")
     if not body.startswith(head):
         raise SlackMcpParseError("thread result has an unknown shape")
     body = body[len(head):]
@@ -836,16 +868,27 @@ def parse_thread(text, now=None):
     parses = []
     markers = list(_THREAD_MARKER.finditer(body))
     if not markers:
+        if _THREAD_REPLY_LOOKALIKE.search(body):
+            raise SlackMcpParseError("thread reply marker is not understood")
         parent = _thread_message(body.rstrip("\n"))
         if parent:
-            parses.append((parent, []))
+            parses.append((parent, [], False))
     for marker in markers:
-        replies = _reply_blocks(body[marker.end():], int(marker.group(1)))
+        if marker.group("total") is not None:
+            count, page_more = int(marker.group("total")), False
+        else:
+            count, whole = int(marker.group("page")), int(marker.group("all"))
+            if whole < count:
+                continue  # K of M with M < K cannot be a real marker
+            page_more = whole > count
+        if marker.group("closing") is not None and count:
+            continue  # a marker that ends the body can only say 0 replies
+        replies = _reply_blocks(body[marker.end():], count)
         parent = _thread_message(body[:marker.start()].rstrip("\n"))
         if replies is not None and parent:
-            parses.append((parent, replies))
+            parses.append((parent, replies, page_more))
     valid = []
-    for parent, replies in parses:
+    for parent, replies, page_more in parses:
         first = float(parent["ts"])
         stamps = [float(r["ts"]) for r in replies]
         if (
@@ -854,13 +897,13 @@ def parse_thread(text, now=None):
             and stamps == sorted(stamps)
             and all(t <= limit for t in stamps)
         ):
-            valid.append((parent, replies))
+            valid.append((parent, replies, page_more))
     if len(valid) != 1:
         raise SlackMcpParseError(
             "thread result is ambiguous" if valid
             else "thread result is malformed"
         )
-    return valid[0][0], valid[0][1], more
+    return valid[0][0], valid[0][1], more or valid[0][2]
 
 
 _CHANNEL_HEAD = re.compile(r"\AChannel: (?P<label>[^\n]*?) \((?P<id>[A-Z0-9]+)\)\n")
@@ -2614,11 +2657,16 @@ def _poll_threads(cfg, follow, now):
             bad += 1
             continue
         try:
-            parent, replies, more = parse_thread(text)
-        except SlackMcpParseError:
+            parent, replies, more = parse_thread(text, channel=channel)
+        except SlackMcpParseError as exc:
+            # The error kind and the channel id only, never message text.
+            log(f"slack_mcp: comms inbox thread read for {channel} "
+                f"unparseable: {exc}")
             bad += 1
             continue
         if parent["ts"] != root:
+            log(f"slack_mcp: comms inbox thread read for {channel} "
+                "is not the root's")
             bad += 1
             continue
         read += 1
@@ -3213,6 +3261,7 @@ def _mark_unreadable(routine, candidate, batch, reason):
             "processed_at": utc_now_iso(),
             "slack_mcp": "unreadable",
             "reason": reason,
+            "parser_version": THREAD_PARSER_VERSION,
         })
     _clear_attempts(candidate["id"])
     log(f"slack_mcp: thread {candidate['raw']['channel']} "
@@ -3254,19 +3303,36 @@ def _read_threads(batch, wanted):
         if len(todo) == 1:
             batch["lone"] = wanted
         raise claude_bridge.BridgeError(batch["error"])
+    outcomes = {}
     for key, text in zip(todo, texts):
         if text is None:
-            batch["threads"][key] = {"status": "missing"}
+            outcomes[key] = {"status": "missing"}
             continue
         try:
-            parsed = parse_thread(text)
-        except SlackMcpParseError:
-            batch["threads"][key] = {"status": "invalid"}
+            parsed = parse_thread(text, channel=key[0])
+        except SlackMcpParseError as exc:
+            # The error kind and the channel id only, never message text.
+            log(f"slack_mcp: thread read for {key[0]} unparseable: {exc}")
+            outcomes[key] = {"status": "invalid"}
             continue
         if parsed[0]["ts"] != key[1]:
-            batch["threads"][key] = {"status": "invalid"}
+            log(f"slack_mcp: thread read for {key[0]} is not the anchor's")
+            outcomes[key] = {"status": "invalid"}
         else:
-            batch["threads"][key] = {"status": "ok", "parsed": parsed}
+            outcomes[key] = {"status": "ok", "parsed": parsed}
+    if (
+        len(todo) > 1
+        and not any(o["status"] == "ok" for o in outcomes.values())
+    ):
+        # Every thread of the session unreadable, and at least one of them
+        # unparseable (all-None returned above): the connector's format moved
+        # under us far more likely than every thread being bad. Fail for the
+        # run, record nothing, charge no thread; the next run reads them again.
+        batch["error"] = "thread reads were all unparseable"
+        log(f"slack_mcp: all {len(todo)} thread read(s) of the session were "
+            "unusable; treated as an outage, nothing recorded")
+        raise claude_bridge.BridgeError(batch["error"])
+    batch["threads"].update(outcomes)
 
 
 def _ts_bound(ts, delta):
@@ -3356,31 +3422,58 @@ def _read_dm_sessions(batch, wanted):
     except claude_bridge.BridgeError as exc:
         batch["error"] = str(exc)
         raise
+    outcomes = {}
     for key in todo:
         if key in batch["threads"]:
             continue
         messages = list(pages[key])
         more = bool(cursors[key])
         if key in thread_texts:
+            if thread_texts[key] is None:
+                outcomes[key] = {"status": "missing"}
+                continue
             try:
-                if thread_texts[key] is None:
-                    raise SlackMcpParseError("no thread result")
-                parent, replies, thread_more = parse_thread(thread_texts[key])
+                parent, replies, thread_more = parse_thread(
+                    thread_texts[key], channel=key[0])
                 if parent["ts"] != key[1]:
                     raise SlackMcpParseError("thread is not the anchor's")
-            except SlackMcpParseError:
-                batch["threads"][key] = {"status": "missing"}
+            except SlackMcpParseError as exc:
+                # The error kind and the channel id only, never message text.
+                log(f"slack_mcp: DM session thread read for {key[0]} "
+                    f"unparseable: {exc}")
+                outcomes[key] = {"status": "invalid"}
                 continue
             messages.extend([parent] + replies)
             more = more or thread_more
         by_ts = {}
         for message in messages:
             by_ts.setdefault(message["ts"], message)
-        batch["threads"][key] = {
+        outcomes[key] = {
             "status": "ok",
             "parsed": (sorted(by_ts.values(), key=lambda m: float(m["ts"])),
                        more),
         }
+    statuses = [o["status"] for o in outcomes.values()]
+    if len(outcomes) > 1 and "ok" not in statuses and "invalid" in statuses:
+        # As for plain threads (_read_threads): nothing in the whole batch
+        # came back usable and some thread did not parse: the connector's
+        # format moved, not every session being bad. Record nothing, charge
+        # nobody.
+        batch["error"] = "thread reads were all unparseable"
+        log(f"slack_mcp: all {len(outcomes)} DM session read(s) were "
+            "unusable; treated as an outage, nothing recorded")
+        raise claude_bridge.BridgeError(batch["error"])
+    threaded = [outcomes[k]["status"] for k in thread_texts if k in outcomes]
+    if len(outcomes) > 1 and "invalid" in statuses and "ok" not in threaded:
+        # Good sessions are kept. No thread read parsed, so a thread that did
+        # not is no proof of a bad thread: hold it (no charge, no record) and
+        # read it again next run.
+        for outcome in outcomes.values():
+            if outcome["status"] == "invalid":
+                outcome["status"] = "held"
+        log("slack_mcp: DM session thread read(s) that did not parse are held "
+            "for the next run; the other sessions are kept")
+    batch["threads"].update(outcomes)
 
 
 def _lone(batch, key):
@@ -3589,9 +3682,17 @@ def fetch(routine, candidate, source=None):
                 ) from None
             raise
     outcome = batch["threads"][key]
+    if outcome["status"] == "held":
+        raise SlackMcpError("thread read held; it will be read again")
     if outcome["status"] == "invalid":
-        _mark_unreadable(routine, candidate, batch, "unparseable")
-        raise SlackMcpError("thread result was unusable; recorded as unreadable")
+        # A thread read alone, or beside threads that did parse. A format
+        # change would not look like this twice, so it is tried again before
+        # it is given up on, like a read that failed.
+        if _bump_attempts(candidate["id"]) >= MAX_READ_ATTEMPTS:
+            _mark_unreadable(routine, candidate, batch, "unparseable")
+            raise SlackMcpError(
+                "thread result was unusable; recorded as unreadable")
+        raise SlackMcpError("thread result was unusable; will be read again")
     if outcome["status"] == "missing":
         if _bump_attempts(candidate["id"]) >= MAX_READ_ATTEMPTS:
             _mark_unreadable(routine, candidate, batch, "read failed")
