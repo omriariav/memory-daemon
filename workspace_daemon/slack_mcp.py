@@ -216,6 +216,10 @@ MAX_READ_ATTEMPTS = 3
 THREAD_PARSER_VERSION = 2
 # A thread read alone in its session that yields nothing, run after run.
 MAX_LONE_FAILURES = 6
+# A thread or DM session held, or caught in an unparseable-batch outage, run
+# after run: the same bad candidate each time. Looser than a lone failure,
+# because a connector format change looks the same, for a while.
+MAX_HELD_ATTEMPTS = MAX_LONE_FAILURES * 4
 FUTURE_SLACK_SECONDS = 300
 BRIDGE_TIMEOUT = 180
 BRIDGE_ATTEMPTS = 2
@@ -876,13 +880,14 @@ def parse_thread(text, now=None, channel=None):
     for marker in markers:
         if marker.group("total") is not None:
             count, page_more = int(marker.group("total")), False
+            whole = count
         else:
             count, whole = int(marker.group("page")), int(marker.group("all"))
             if whole < count:
                 continue  # K of M with M < K cannot be a real marker
             page_more = whole > count
-        if marker.group("closing") is not None and count:
-            continue  # a marker that ends the body can only say 0 replies
+        if marker.group("closing") is not None and whole:
+            continue  # a marker that ends the body can only say 0 of 0
         replies = _reply_blocks(body[marker.end():], count)
         parent = _thread_message(body[:marker.start()].rstrip("\n"))
         if replies is not None and parent:
@@ -3189,7 +3194,8 @@ def _attempts_path():
 
 def _load_attempts():
     """{candidate id: {"n": failed with batch-mates ok, "lone": failed runs
-    while alone in a session, "at": last update epoch}}."""
+    while alone in a session, "held": runs held or lost in an outage of
+    unparseable reads, "at": last update epoch}}."""
     if _base_dir is None:
         return {}
     try:
@@ -3200,7 +3206,7 @@ def _load_attempts():
         return {}
     return {
         key: value if isinstance(value, dict)
-        else {"n": int(value), "lone": 0, "at": 0}
+        else {"n": int(value), "lone": 0, "held": 0, "at": 0}
         for key, value in data.items() if isinstance(value, (dict, int))
     }
 
@@ -3220,7 +3226,7 @@ def _save_attempts(data):
 
 def _bump_attempts(candidate_id, field="n"):
     data = _load_attempts()
-    entry = data.setdefault(candidate_id, {"n": 0, "lone": 0, "at": 0})
+    entry = data.setdefault(candidate_id, {"n": 0, "lone": 0, "held": 0, "at": 0})
     entry[field] = int(entry.get(field, 0)) + 1
     entry["at"] = _now()
     _save_attempts(data)
@@ -3329,6 +3335,7 @@ def _read_threads(batch, wanted):
         # under us far more likely than every thread being bad. Fail for the
         # run, record nothing, charge no thread; the next run reads them again.
         batch["error"] = "thread reads were all unparseable"
+        batch.setdefault("unparsed", set()).update(todo)
         log(f"slack_mcp: all {len(todo)} thread read(s) of the session were "
             "unusable; treated as an outage, nothing recorded")
         raise claude_bridge.BridgeError(batch["error"])
@@ -3460,6 +3467,7 @@ def _read_dm_sessions(batch, wanted):
         # format moved, not every session being bad. Record nothing, charge
         # nobody.
         batch["error"] = "thread reads were all unparseable"
+        batch.setdefault("unparsed", set()).update(outcomes)
         log(f"slack_mcp: all {len(outcomes)} DM session read(s) were "
             "unusable; treated as an outage, nothing recorded")
         raise claude_bridge.BridgeError(batch["error"])
@@ -3653,6 +3661,15 @@ def _render_dm_session(candidate, outcome, batch, source):
     return item
 
 
+def _charge_held(routine, candidate, batch):
+    """Count one run this candidate was held, or lost in an outage of
+    unparseable reads; past MAX_HELD_ATTEMPTS it is recorded as unreadable.
+    Returns normally while it is still tried again."""
+    if _bump_attempts(candidate["id"], "held") >= MAX_HELD_ATTEMPTS:
+        _mark_unreadable(routine, candidate, batch, "unparseable")
+        raise SlackMcpError("thread unreadable after repeated holds")
+
+
 def fetch(routine, candidate, source=None):
     """Render one thread from its connector read."""
     raw = candidate["raw"]
@@ -3661,6 +3678,8 @@ def fetch(routine, candidate, source=None):
     is_session = bool(raw.get("dm_session"))
     if key not in batch["threads"]:
         if batch["error"]:
+            if key in batch.get("unparsed", ()):
+                _charge_held(routine, candidate, batch)
             raise claude_bridge.BridgeError(batch["error"])
         try:
             if is_session:
@@ -3680,9 +3699,12 @@ def fetch(routine, candidate, source=None):
                 raise SlackMcpError(
                     "thread unreadable after repeated failures"
                 ) from None
+            if key in batch.get("unparsed", ()):
+                _charge_held(routine, candidate, batch)
             raise
     outcome = batch["threads"][key]
     if outcome["status"] == "held":
+        _charge_held(routine, candidate, batch)
         raise SlackMcpError("thread read held; it will be read again")
     if outcome["status"] == "invalid":
         # A thread read alone, or beside threads that did parse. A format

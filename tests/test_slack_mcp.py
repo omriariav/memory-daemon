@@ -517,19 +517,20 @@ class ThreadMarkerTest(unittest.TestCase):
             self.parse(json.dumps(data))
 
     def test_a_closing_marker_is_read_only_for_zero_replies(self):
-        for label in ("1 of 1 replies", "1 of 4 reply", "3 total", "2 of 2"):
+        for label in ("1 of 1 replies", "1 of 4 reply", "3 total", "2 of 2",
+                      "0 of 3 replies"):
             data = json.loads(thread_text(channel_head=True))
             data["messages"] += f"\n=== THREAD REPLIES ({label}) ===\n"
             with self.subTest(label=label), self.assertRaises(
                 slack_mcp.SlackMcpParseError
             ):
                 self.parse(json.dumps(data))
-        for label in ("0 of 0 replies", "0 total", "0 of 3 replies"):
+        for label in ("0 of 0 replies", "0 total"):
             data = json.loads(thread_text(channel_head=True))
             data["messages"] += f"\n=== THREAD REPLIES ({label}) ===\n"
             with self.subTest(label=label):
                 _, replies, more = self.parse(json.dumps(data))
-                self.assertEqual((replies, more), ([], label.endswith("3 replies")))
+                self.assertEqual((replies, more), ([], False))
         closing = slack_mcp._THREAD_MARKER.search(
             "p\n\n=== THREAD REPLIES (1 of 1 replies) ===\n")
         self.assertIsNotNone(closing.group("closing"))
@@ -1464,8 +1465,34 @@ class FetchTest(BridgeTestCase):
         self.assertEqual(len([t for t in self.connector.tools_called()
                               if t == THREAD]), 1)  # sticky for the run
         store.record.assert_not_called()
-        self.assertEqual(slack_mcp._load_attempts(), {})
+        # No attempt is charged, but the outage is counted per candidate.
+        self.assertEqual(
+            {k: (v["n"], v["lone"], v["held"])
+             for k, v in slack_mcp._load_attempts().items()},
+            {c["id"]: (0, 0, 1) for c in listing})
         self.assertTrue(any("outage" in str(c) for c in log.call_args_list))
+
+    def test_a_thread_in_outage_runs_for_ever_is_recorded_unreadable(self):
+        stamps = [ts_at(100), ts_at(200)]
+        self.connector.search = lambda a: search_text(
+            [{"ts": ts} for ts in stamps])
+        store = mock.Mock(get=lambda i: None)
+        self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
+        for run in range(1, slack_mcp.MAX_HELD_ATTEMPTS + 1):
+            listing = slack_mcp.candidates(source(_processed=store))
+            for candidate in listing:
+                with self.assertRaises(
+                    claude_bridge.BridgeError
+                    if run < slack_mcp.MAX_HELD_ATTEMPTS
+                    else slack_mcp.SlackMcpError
+                ):
+                    self.fetch(candidate)
+            self.assertEqual(store.record.called,
+                             run == slack_mcp.MAX_HELD_ATTEMPTS)
+        self.assertEqual(
+            {c.args[1]["slack_mcp"] for c in store.record.call_args_list},
+            {"unreadable"})
+        self.assertEqual(store.record.call_count, 2)
 
     def test_one_unparseable_thread_beside_good_ones_is_tried_again(self):
         stamps = [ts_at(100), ts_at(200), ts_at(300)]

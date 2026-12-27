@@ -449,7 +449,10 @@ class ThreadParseTest(SessionCase):
             with self.assertRaises(claude_bridge.BridgeError):
                 self.fetch(candidate, channels)
         self.assertEqual(dict(store), {})
-        self.assertEqual(slack_mcp._load_attempts(), {})
+        self.assertEqual(
+            {k: (v["n"], v["held"])
+             for k, v in slack_mcp._load_attempts().items()},
+            {c["id"]: (0, 1) for c in listing})
 
     DM3 = "D0EXAMPLE06"
 
@@ -481,9 +484,33 @@ class ThreadParseTest(SessionCase):
         for channel in (DM, self.DM2):
             with self.assertRaisesRegex(slack_mcp.SlackMcpError, "held"):
                 self.fetch(by_channel[channel], channels)
-        # held: nothing recorded, nobody charged
+        # held: nothing recorded, no read attempt charged, the hold counted
         self.assertEqual(dict(store), {})
-        self.assertEqual(slack_mcp._load_attempts(), {})
+        self.assertEqual(
+            {k: (v["n"], v["held"])
+             for k, v in slack_mcp._load_attempts().items()},
+            {by_channel[c]["id"]: (0, 1) for c in (DM, self.DM2)})
+
+    def test_a_session_held_run_after_run_is_recorded_unreadable(self):
+        """Two permanently bad threaded sessions beside good ones must not
+        hold their queries for ever."""
+        self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
+        by_channel, channels = self.mixed()
+        store = _Ledger()
+        for run in range(1, slack_mcp.MAX_HELD_ATTEMPTS + 1):
+            if run > 1:
+                by_channel, channels = self.listing_again(channels)
+            for candidate in by_channel.values():
+                candidate["raw"]["_batch"]["processed"] = store
+            self.fetch(by_channel[self.DM3], channels)
+            for channel in (DM, self.DM2):
+                with self.assertRaises(slack_mcp.SlackMcpError):
+                    self.fetch(by_channel[channel], channels)
+            self.assertEqual(len(store),
+                             2 if run == slack_mcp.MAX_HELD_ATTEMPTS else 0)
+        for channel in (DM, self.DM2):
+            row = store[by_channel[channel]["id"]]
+            self.assertEqual(row["slack_mcp"], "unreadable")
 
     def test_held_sessions_are_read_again_and_captured_once_they_parse(self):
         self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
