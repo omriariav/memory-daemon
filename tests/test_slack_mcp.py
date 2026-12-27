@@ -1465,34 +1465,108 @@ class FetchTest(BridgeTestCase):
         self.assertEqual(len([t for t in self.connector.tools_called()
                               if t == THREAD]), 1)  # sticky for the run
         store.record.assert_not_called()
-        # No attempt is charged, but the outage is counted per candidate.
+        # No attempt is charged; the first hold is only noted.
         self.assertEqual(
-            {k: (v["n"], v["lone"], v["held"])
+            {k: (v["n"], v["lone"], v["held"], bool(v["held_first"]))
              for k, v in slack_mcp._load_attempts().items()},
-            {c["id"]: (0, 0, 1) for c in listing})
+            {c["id"]: (0, 0, 0, True) for c in listing})
         self.assertTrue(any("outage" in str(c) for c in log.call_args_list))
 
-    def test_a_thread_in_outage_runs_for_ever_is_recorded_unreadable(self):
+    def hourly_clock(self):
+        clock = [NOW]
+        patcher = mock.patch.object(slack_mcp, "_now", lambda: clock[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return clock
+
+    def good_thread(self, a):
+        return thread_text(a["message_ts"])
+
+    def test_a_format_change_never_marks_anything_unreadable(self):
+        clock = self.hourly_clock()
         stamps = [ts_at(100), ts_at(200)]
         self.connector.search = lambda a: search_text(
             [{"ts": ts} for ts in stamps])
         store = mock.Mock(get=lambda i: None)
+        self.connector.thread = self.good_thread  # the parser works, once
+        for candidate in slack_mcp.candidates(source(_processed=store)):
+            self.fetch(candidate)
         self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
-        for run in range(1, slack_mcp.MAX_HELD_ATTEMPTS + 1):
+        for _ in range(100):  # 100 hours: past both limits
+            clock[0] += 3600
+            for candidate in slack_mcp.candidates(source(_processed=store)):
+                with self.assertRaises(claude_bridge.BridgeError):
+                    self.fetch(candidate)
+        store.record.assert_not_called()
+        held = slack_mcp._load_attempts()
+        self.assertEqual({v["held"] for v in held.values()}, {0})
+
+    def test_threads_that_stay_bad_beside_good_ones_go_terminal_after_both_limits(
+            self):
+        clock = self.hourly_clock()
+        stamps = [ts_at(100 * n) for n in range(1, 11)]
+        bad = set(stamps[8:])  # the last two share the second session
+        self.connector.search = lambda a: search_text(
+            [{"ts": ts} for ts in stamps])
+        store = mock.Mock(get=lambda i: None)
+        self.connector.thread = lambda a: (
+            json.dumps({"messages": "garbage"}) if a["message_ts"] in bad
+            else thread_text(a["message_ts"]))
+        for run in range(1, 74):
+            clock[0] += 3600
+            for candidate in slack_mcp.candidates(
+                    source(bootstrap="30d", _processed=store)):
+                ts = candidate["raw"]["anchor"]
+                if ts not in bad:
+                    self.fetch(candidate)
+                    continue
+                with self.assertRaises(
+                        slack_mcp.SlackMcpError if run == 73
+                        else claude_bridge.BridgeError):
+                    self.fetch(candidate)
+            if run == 25:  # 24 counted holds, but only 24 hours since the first
+                self.assertEqual(
+                    {v["held"] for k, v in slack_mcp._load_attempts().items()},
+                    {24})
+            self.assertEqual(store.record.called, run == 73, run)
+        rows = [c.args[1] for c in store.record.call_args_list]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(
+                (row["slack_mcp"], row["reason"]), ("unreadable", "held"))
+
+    def test_only_the_unparseable_threads_of_an_outage_are_charged(self):
+        clock = self.hourly_clock()
+        stamps = [ts_at(100 * n) for n in range(1, 9)]
+        self.connector.search = lambda a: search_text(
+            [{"ts": ts} for ts in stamps])
+        # One thread too large to parse; the other seven come back empty.
+        self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
+        self.connector.errors = (
+            lambda tool, a: tool == THREAD and a["message_ts"] != stamps[0])
+        store = mock.Mock(get=lambda i: None)
+        for _ in range(3):
+            clock[0] += 3600
+            slack_mcp._note_parse_ok()  # other threads still parse
             listing = slack_mcp.candidates(source(_processed=store))
             for candidate in listing:
-                with self.assertRaises(
-                    claude_bridge.BridgeError
-                    if run < slack_mcp.MAX_HELD_ATTEMPTS
-                    else slack_mcp.SlackMcpError
-                ):
+                with self.assertRaises(claude_bridge.BridgeError):
                     self.fetch(candidate)
-            self.assertEqual(store.record.called,
-                             run == slack_mcp.MAX_HELD_ATTEMPTS)
-        self.assertEqual(
-            {c.args[1]["slack_mcp"] for c in store.record.call_args_list},
-            {"unreadable"})
-        self.assertEqual(store.record.call_count, 2)
+        self.assertEqual(list(slack_mcp._load_attempts()), [listing[0]["id"]])
+        self.assertEqual(slack_mcp._load_attempts()[listing[0]["id"]]["held"], 2)
+        store.record.assert_not_called()
+
+    def test_the_held_count_starts_over_after_a_read_that_works(self):
+        stamps = [ts_at(100)]
+        self.connector.search = lambda a: search_text(
+            [{"ts": ts} for ts in stamps])
+        self.connector.thread = self.good_thread
+        (candidate,) = slack_mcp.candidates(source())
+        slack_mcp._save_attempts({candidate["id"]: {
+            "n": 0, "lone": 0, "held": 20, "held_first": 1.0,
+            "held_last": 2.0, "at": 2.0}})
+        self.fetch(candidate)
+        self.assertEqual(slack_mcp._load_attempts(), {})
 
     def test_one_unparseable_thread_beside_good_ones_is_tried_again(self):
         stamps = [ts_at(100), ts_at(200), ts_at(300)]

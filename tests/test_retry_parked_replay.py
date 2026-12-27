@@ -19,7 +19,7 @@ import test_gmail_mcp as g
 import test_slack_dm_sessions as dm
 import test_slack_mcp as s
 from workspace_daemon import (
-    claude_bridge, gmail_mcp, memory_sink, replay, retry_parked, runner,
+    claude_bridge, config, gmail_mcp, memory_sink, replay, retry_parked, runner,
     slack_mcp, slack_source, state,
 )
 
@@ -529,6 +529,25 @@ class SlackReplayTest(SlackCase):
                 for line in logged), 1, logged)
         self.run_once(other)  # parked: said once, not again
         self.assertEqual(self.ledger()[ITEM_ID], row)
+
+    def test_a_routine_file_discovery_skipped_parks_nothing_as_deleted(self):
+        spec = self.spec()
+        self.park(spec, ITEM_ID)
+        self.retry(spec, ITEM_ID)
+        other = dict(self.spec(), id="another-routine")
+        other["source"] = dict(other["source"], channels=[s.CHAN2])
+        directory = config.routines_dir(self.base)
+        directory.mkdir(parents=True, exist_ok=True)
+        empty = directory / "slack-mcp-test.yaml"  # emptied: discover skips it
+        empty.write_text("")
+        self.run_once(other)
+        row = self.ledger()[ITEM_ID]
+        self.assertNotIn("memory_parked_reason", row)
+        self.assertIn(replay.MARK, row)
+        empty.unlink()  # now the routine is really gone
+        self.run_once(other)
+        self.assertEqual(self.ledger()[ITEM_ID]["memory_parked_reason"],
+                         runner.ROUTINE_GONE_REASON)
 
     def test_a_marked_row_of_a_disabled_routine_is_left_alone(self):
         spec = self.spec()

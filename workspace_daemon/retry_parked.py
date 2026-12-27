@@ -564,13 +564,17 @@ def is_unparseable(entry):
     return (
         isinstance(entry, dict)
         and entry.get("slack_mcp") == "unreadable"
-        and entry.get("reason") == "unparseable"
+        and entry.get("reason") in ("unparseable", slack_mcp.HELD_REASON)
     )
 
 
 def old_reading(entry):
     """Written before the current thread reading: no `parser_version`, or an
-    older one. A row the current reading judged is not retried."""
+    older one, or held for good (`slack_mcp.HELD_REASON`: it may have been
+    the format, not the thread, so any reading may retry it). A row the
+    current reading judged is not retried."""
+    if entry.get("reason") == slack_mcp.HELD_REASON:
+        return True
     version = entry.get("parser_version")
     return not isinstance(version, int) or version < slack_mcp.THREAD_PARSER_VERSION
 

@@ -669,7 +669,9 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
         _settle_unlisted_retries(
             [r for r in active if r["id"] in valid_ids
              and not config.is_maintenance(r)], processed, dry_run,
-            known_ids={r["id"] for r in routines})
+            known_ids=(
+                {r["id"] for r in routines}
+                if _discovery_complete(base_dir, routines) else None))
     except Exception as exc:  # never fail the run over the bookkeeping
         log(f"memory WARN: could not settle this run's retried rows: {exc}")
 
@@ -4060,6 +4062,19 @@ def _park_record(record, reason, attempts, first, error):
 UNLISTED_REASON = "no source lists it any more"
 EXCLUDED_REASON = "its conversation is excluded from capture"
 ROUTINE_GONE_REASON = "its routine no longer exists"
+
+
+def _discovery_complete(base_dir, routines):
+    """Whether every routines/*.yaml file is among `routines`. `discover`
+    skips an empty file without a word, and a routine it skipped is not a
+    deleted one: its rows must not be parked as if it were."""
+    try:
+        paths = [path for path in config.routines_dir(base_dir).glob("*.yaml")
+                 if not path.name.startswith("_")]
+    except OSError:
+        return False
+    listed = {str(r.get("_source_file")) for r in routines}
+    return all(str(path) in listed for path in paths)
 
 
 def _park_unlisted(processed, rid, item_id, entry, reason, why):
