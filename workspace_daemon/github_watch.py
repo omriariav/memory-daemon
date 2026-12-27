@@ -1,0 +1,447 @@
+"""Maintenance kind `github`: watch listed GitHub PRs and issues with `gh`.
+
+Deterministic and model-free. Each run reads every watched item with
+`gh pr view` / `gh issue view`; when someone other than the owner added a
+comment or review, or the state or review decision changed, ONE event per item
+goes to state/events.jsonl (source `github`), which the inbox shows as a row.
+The first run of an item records a baseline and emits nothing.
+
+State (`state/github-watch/<routine id>.json`, mode 0600):
+
+    {"v": 1, "items": {"owner/repo#pr66": {
+        "seen": [comment and review ids], "state": "OPEN",
+        "decision": "", "done": false}}}
+
+A failed read (no gh, not logged in, network, non-zero exit, odd output) leaves
+that item's state alone and emits nothing for it; the run then raises after
+the other items were handled, so the daemon's normal failure accounting and
+alert streaks see it. Bodies and titles are untrusted text: they are cut to a
+plain one-line excerpt and never interpreted.
+"""
+import hashlib
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+from . import events as event_stream
+from . import shell, state
+from .chat_text import redact_secrets
+from .shell import log
+
+KIND = "github"
+SOURCE = "github"
+NOTIFY_VALUES = ("comment", "review", "state")
+MAX_WATCH = 30
+GH_TIMEOUT_S = 60
+EXCERPT_CHARS = 200
+MAX_ACTIVITY = 10          # activity lines kept in one event
+TITLE_MAX = 300
+TERMINAL = ("MERGED", "CLOSED")
+REPO_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.\.?$)[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}$"
+)
+LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
+PR_FIELDS = "state,reviewDecision,reviews,comments,mergedAt,closedAt,url,title"
+ISSUE_FIELDS = "state,comments,closedAt,url,title"
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+class WatchFailure(RuntimeError):
+    """One item could not be read; its state must stay as it was."""
+
+
+def _is_posint(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def notify_on(cfg):
+    return list(cfg.get("notify_on", NOTIFY_VALUES))
+
+
+def item_key(entry):
+    """`owner/repo#pr66` / `owner/repo#issue65`: the state key of one entry."""
+    if "pr" in entry:
+        return f"{entry['repo']}#pr{entry['pr']}"
+    return f"{entry['repo']}#issue{entry['issue']}"
+
+
+def config_problems(rid, cfg):
+    """Validation problems for a `maintenance` block of this kind."""
+    problems = []
+    watch = cfg.get("watch")
+    if not isinstance(watch, list) or not watch:
+        problems.append(
+            f"{rid}: maintenance.watch must be a non-empty list of "
+            "{repo: owner/name, pr: N} or {repo: owner/name, issue: N}"
+        )
+        watch = []
+    elif len(watch) > MAX_WATCH:
+        problems.append(
+            f"{rid}: maintenance.watch lists {len(watch)} items; at most "
+            f"{MAX_WATCH}"
+        )
+    seen = set()
+    for index, entry in enumerate(watch):
+        label = f"{rid}: maintenance.watch[{index}]"
+        if not isinstance(entry, dict):
+            problems.append(f"{label} must be a mapping")
+            continue
+        unknown = set(entry) - {"repo", "pr", "issue"}
+        if unknown:
+            problems.append(
+                f"{label} has unknown key(s) "
+                f"{', '.join(sorted(map(str, unknown)))}"
+            )
+        repo = entry.get("repo")
+        if not isinstance(repo, str) or not REPO_RE.fullmatch(repo):
+            problems.append(f"{label}.repo must look like owner/name")
+        kinds = [k for k in ("pr", "issue") if k in entry]
+        if len(kinds) != 1:
+            problems.append(f"{label} needs exactly one of pr or issue")
+            continue
+        if not _is_posint(entry[kinds[0]]):
+            problems.append(f"{label}.{kinds[0]} must be a positive integer")
+            continue
+        if isinstance(repo, str):
+            key = item_key(entry).lower()
+            if key in seen:
+                problems.append(f"{label} repeats {item_key(entry)}")
+            seen.add(key)
+    owner = cfg.get("self")
+    if not isinstance(owner, str) or not LOGIN_RE.fullmatch(owner):
+        problems.append(
+            f"{rid}: maintenance.self is required: your GitHub login, whose "
+            "own activity is ignored"
+        )
+    if "notify_on" in cfg:
+        value = cfg["notify_on"]
+        if (
+            not isinstance(value, list) or not value
+            or any(v not in NOTIFY_VALUES for v in value)
+            or len(set(value)) != len(value)
+        ):
+            problems.append(
+                f"{rid}: maintenance.notify_on must be a non-empty list of "
+                f"{', '.join(NOTIFY_VALUES)}"
+            )
+    return problems
+
+
+# --- state ------------------------------------------------------------------
+
+def state_path(base_dir, routine_id):
+    return Path(base_dir) / "state" / "github-watch" / f"{routine_id}.json"
+
+
+def load_state(path):
+    """The saved items, or {} (a missing or damaged file re-baselines, never
+    backfills)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        log(f"github_watch WARN state unreadable ({type(exc).__name__}); "
+            "items are baselined again, nothing is backfilled")
+        return {}
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, dict):
+        return {}
+    return {k: v for k, v in items.items() if isinstance(v, dict)}
+
+
+def save_state(path, items):
+    state.ensure_private_dir(path.parent)
+    state.write_atomic(
+        path,
+        json.dumps({"v": 1, "items": items}, ensure_ascii=False,
+                   sort_keys=True, allow_nan=False) + "\n",
+        mode=0o600,
+    )
+
+
+# --- reading gh -------------------------------------------------------------
+
+def _tail(text, chars=300):
+    return redact_secrets(" ".join(str(text).split()))[-chars:]
+
+
+def _gh(argv):
+    """Run `gh` and return stdout. Raises WatchFailure on any problem.
+
+    The one place that starts a process, so tests replace it."""
+    binary = shell.optional_bin("gh", "WORKSPACE_DAEMON_GH_BIN")
+    if binary is None:
+        raise WatchFailure(
+            "gh not found (install the GitHub CLI or set "
+            "WORKSPACE_DAEMON_GH_BIN)")
+    env = dict(os.environ, GH_PROMPT_DISABLED="1", NO_COLOR="1",
+               GH_NO_UPDATE_NOTIFIER="1")
+    try:
+        proc = subprocess.run(
+            [binary, *argv], stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, timeout=GH_TIMEOUT_S, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        raise WatchFailure(f"gh timed out after {GH_TIMEOUT_S}s") from None
+    except OSError as exc:
+        raise WatchFailure(f"cannot start gh: {exc}") from None
+    if proc.returncode != 0:
+        raise WatchFailure(
+            f"gh exited {proc.returncode}: {_tail(proc.stderr)}")
+    return proc.stdout
+
+
+def fetch(entry):
+    """The raw gh JSON of one watched item (a dict)."""
+    if "pr" in entry:
+        argv = ["pr", "view", str(entry["pr"]), "-R", entry["repo"],
+                "--json", PR_FIELDS]
+    else:
+        argv = ["issue", "view", str(entry["issue"]), "-R", entry["repo"],
+                "--json", ISSUE_FIELDS]
+    out = _gh(argv)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        raise WatchFailure(
+            f"gh output is not JSON: {_tail(out, 120)}") from None
+    if not isinstance(data, dict):
+        raise WatchFailure("gh output is not a JSON object")
+    return data
+
+
+def _line(value, limit):
+    """Plain one-line text of at most `limit` characters."""
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(_CONTROL.sub(" ", value).split())
+    if len(text) > limit:
+        text = text[:limit - 1].rstrip() + "…"
+    return text
+
+
+def _login(node):
+    author = node.get("author") if isinstance(node, dict) else None
+    login = author.get("login") if isinstance(author, dict) else None
+    return _line(login, 64) or "ghost"
+
+
+def observe(data):
+    """Normalize gh JSON: {state, decision, title, url, comments, reviews}.
+
+    Raises WatchFailure when the shape is not what gh is documented to give.
+    """
+    state_value = data.get("state")
+    if not isinstance(state_value, str) or not state_value:
+        raise WatchFailure("gh output has no state")
+    comments, reviews = [], []
+    for key, store, when, extra in (
+            ("comments", comments, "createdAt", False),
+            ("reviews", reviews, "submittedAt", True)):
+        rows = data.get(key, [])
+        if rows is None:
+            rows = []
+        if not isinstance(rows, list):
+            raise WatchFailure(f"gh output: {key} is not a list")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise WatchFailure(f"gh output: a {key} row is not an object")
+            rid = row.get("id")
+            if not isinstance(rid, str) or not rid:
+                raise WatchFailure(f"gh output: a {key} row has no id")
+            entry = {
+                "id": rid, "who": _login(row),
+                "at": row.get(when) if isinstance(row.get(when), str) else "",
+                "body": row.get("body") if isinstance(row.get("body"), str)
+                else "",
+            }
+            if extra:
+                entry["state"] = _line(row.get("state"), 32)
+            store.append(entry)
+    decision = data.get("reviewDecision")
+    return {
+        "state": state_value.upper(),
+        "decision": decision if isinstance(decision, str) else "",
+        "title": _line(data.get("title"), 200),
+        "url": data.get("url") if isinstance(data.get("url"), str) else "",
+        "comments": comments, "reviews": reviews,
+    }
+
+
+# --- the decision -----------------------------------------------------------
+
+def ignorable(login, owner):
+    """Own activity and bots never notify."""
+    low = login.lower()
+    return low == owner.lower() or low.endswith("[bot]")
+
+
+def evaluate(prev, obs, owner, notify):
+    """Compare one observation with the saved state of the item.
+
+    Returns (new_state, activity, baseline). `activity` is a list of
+    {"who", "what", "at", "excerpt"} ordered by time; empty means nothing to
+    report. `baseline` is True on the first sight of the item.
+    """
+    ids = {c["id"] for c in obs["comments"]} | {r["id"] for r in obs["reviews"]}
+    if prev is None:
+        return ({"seen": sorted(ids), "state": obs["state"],
+                 "decision": obs["decision"],
+                 "done": obs["state"] in TERMINAL}, [], True)
+    seen = set(prev.get("seen") or [])
+    activity = []
+    if "comment" in notify:
+        for c in obs["comments"]:
+            if c["id"] not in seen and not ignorable(c["who"], owner):
+                activity.append({
+                    "who": c["who"], "what": "commented", "at": c["at"],
+                    "excerpt": _line(c["body"], EXCERPT_CHARS), "id": c["id"]})
+    if "review" in notify:
+        for r in obs["reviews"]:
+            if r["id"] not in seen and not ignorable(r["who"], owner):
+                activity.append({
+                    "who": r["who"],
+                    "what": "reviewed: " + (r.get("state") or "COMMENTED"),
+                    "at": r["at"],
+                    "excerpt": _line(r["body"], EXCERPT_CHARS), "id": r["id"]})
+    activity.sort(key=lambda a: a["at"])
+    terminal = obs["state"] in TERMINAL
+    if "state" in notify:
+        old_state = str(prev.get("state") or "")
+        if obs["state"] != old_state:
+            word = {"MERGED": "merged", "CLOSED": "closed",
+                    "OPEN": "reopened"}.get(obs["state"],
+                                            obs["state"].lower())
+            activity.append({"who": "", "what": word, "at": "",
+                             "excerpt": "", "id": f"state:{obs['state']}"})
+        old_decision = str(prev.get("decision") or "")
+        if obs["decision"] != old_decision:
+            activity.append({
+                "who": "",
+                "what": "review decision "
+                        f"{old_decision or 'none'} -> {obs['decision'] or 'none'}",
+                "at": "", "excerpt": "",
+                "id": f"decision:{obs['decision']}"})
+    new = {"seen": sorted(seen | ids), "state": obs["state"],
+           "decision": obs["decision"], "done": terminal,
+           # Counts reported batches: it keeps two identical-looking ones
+           # (a decision that flips back and forth) apart.
+           "n": int(prev.get("n") or 0) + (1 if activity else 0)}
+    return new, activity, False
+
+
+def summarize(activity):
+    """`alice reviewed: CHANGES_REQUESTED; bob commented (2); merged`."""
+    parts, counts = [], {}
+    for a in activity:
+        key = (a["who"], a["what"])
+        counts[key] = counts.get(key, 0) + 1
+    shown = set()
+    for a in activity:
+        key = (a["who"], a["what"])
+        if key in shown:
+            continue
+        shown.add(key)
+        text = f"{a['who']} {a['what']}".strip()
+        if counts[key] > 1:
+            text += f" ({counts[key]})"
+        parts.append(text)
+    return "; ".join(parts)
+
+
+def build_event(routine_id, entry, obs, activity, final, seq):
+    repo = entry["repo"]
+    kind = "pr" if "pr" in entry else "issue"
+    number = entry.get("pr") or entry.get("issue")
+    digest = hashlib.sha256(
+        (f"{seq}|" + "|".join(sorted(a["id"] for a in activity))).encode()
+    ).hexdigest()[:12]
+    summary = summarize(activity)
+    if final:
+        summary += " - done, polling stopped; remove it from the routine YAML"
+    title = _line(f"{repo}#{number}: {summary} - {obs['title']}", TITLE_MAX)
+    lines = [{"who": a["who"], "what": a["what"], "at": a["at"],
+              "excerpt": a["excerpt"]} for a in activity[:MAX_ACTIVITY]]
+    details = {
+        "untrusted": True, "repo": repo, "number": number, "type": kind,
+        "title": obs["title"], "url": obs["url"], "state": obs["state"],
+        "final": bool(final), "activity": lines,
+    }
+    if len(activity) > MAX_ACTIVITY:
+        details["more"] = len(activity) - MAX_ACTIVITY
+    # `stable` makes the id time-independent: if the state write fails after
+    # an emit, the repeat has the same id and readers drop it.
+    return event_stream.build(
+        routine_id, "activity", None,
+        f"{SOURCE}:{repo}#{kind}{number}:{digest}", title, [],
+        details=details, stable=digest)
+
+
+# --- the run ----------------------------------------------------------------
+
+def run(cfg, base_dir, dry_run=False, routine_id=None):
+    """Read every watched item and emit what is new. Raises RuntimeError at
+    the end when any item could not be read (the others were handled)."""
+    owner = cfg["self"]
+    notify = notify_on(cfg)
+    path = state_path(base_dir, routine_id)
+    items = load_state(path)
+    wanted = {item_key(e) for e in cfg["watch"]}
+    items = {k: v for k, v in items.items() if k in wanted}
+    report = {"items": len(cfg["watch"]), "emitted": 0, "baselined": 0,
+              "skipped_done": 0, "failed": 0, "dry_run": dry_run}
+    failures = []
+    for entry in cfg["watch"]:
+        key = item_key(entry)
+        prev = items.get(key)
+        if prev is not None and prev.get("done"):
+            report["skipped_done"] += 1
+            continue
+        try:
+            obs = observe(fetch(entry))
+        except WatchFailure as exc:
+            report["failed"] += 1
+            failures.append(f"{key}: {exc}")
+            log(f"routine={routine_id} maintenance={KIND} WARN {key}: {exc}; "
+                "state unchanged")
+            continue
+        new, activity, baseline = evaluate(prev, obs, owner, notify)
+        if baseline:
+            report["baselined"] += 1
+            note = " (already finished: not polled again)" if new["done"] \
+                else ""
+            log(f"routine={routine_id} maintenance={KIND} {key} baseline "
+                f"recorded{note}" + (" [dry run: not saved]" if dry_run else ""))
+        elif activity:
+            event = build_event(routine_id, entry, obs, activity,
+                                new["done"], new["n"])
+            if dry_run:
+                log(f"routine={routine_id} maintenance={KIND} would emit "
+                    + json.dumps(event, ensure_ascii=False, sort_keys=True))
+                continue
+            if not event_stream.emit(base_dir, event):
+                report["failed"] += 1
+                failures.append(f"{key}: event not written")
+                continue      # state stays, so the next run retries
+            report["emitted"] += 1
+        elif new["done"] and not prev.get("done"):
+            log(f"routine={routine_id} maintenance={KIND} {key} finished "
+                f"({obs['state']}); notify_on has no `state`, so no item; "
+                "polling stopped")
+        if dry_run:
+            continue
+        items[key] = new
+        try:
+            save_state(path, items)
+        except OSError as exc:
+            failures.append(f"{key}: state not saved: {exc}")
+            report["failed"] += 1
+            break
+    if failures:
+        raise RuntimeError(
+            f"github watch: {len(failures)} problem(s): "
+            + "; ".join(failures[:5]))
+    return report

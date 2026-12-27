@@ -4,7 +4,7 @@ from pathlib import Path
 
 from . import (
     calendar_cache, external_events, fibery_doc_cache, fibery_tasks_inbound,
-    fibery_tasks_outbound,
+    fibery_tasks_outbound, github_watch,
     google_tasks_sync, slack_census,
     slack_cli, slack_discovery,
 )
@@ -95,6 +95,19 @@ def run(base_dir, routine, dry_run=False):
             f"routine={routine_id} maintenance={kind} "
             f"source={cfg['source']} events={report['events']} "
             f"emitted={report['emitted']} dry_run={report['dry_run']}"
+        )
+        return report
+    if kind == "github":
+        mode = "previewing" if dry_run else "polling"
+        log(f"routine={routine_id} maintenance={kind} {mode}")
+        report = github_watch.run(
+            cfg, base_dir, dry_run=dry_run, routine_id=routine_id
+        )
+        log(
+            f"routine={routine_id} maintenance={kind} items={report['items']} "
+            f"emitted={report['emitted']} baselined={report['baselined']} "
+            f"done={report['skipped_done']} failed={report['failed']} "
+            f"dry_run={report['dry_run']}"
         )
         return report
     if kind == "fibery_tasks_inbound":

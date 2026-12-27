@@ -1,0 +1,491 @@
+"""The `github` maintenance kind: watch PRs and issues with a mocked `gh`."""
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+from workspace_daemon import config, github_watch, maintenance
+from workspace_daemon.inbox import sources as inbox_sources
+
+
+def routine(**overrides):
+    cfg = {
+        "kind": "github",
+        "self": "me",
+        "watch": [{"repo": "acme/widgets", "pr": 66},
+                  {"repo": "acme/widgets", "issue": 65}],
+    }
+    cfg.update(overrides)
+    return {
+        "id": "gh-watch", "enabled": True, "description": "Watch GitHub.",
+        "role": "maintenance", "schedule": {"every": "2h"},
+        "maintenance": cfg,
+    }
+
+
+def problems(**overrides):
+    return config.validate(routine(**overrides))
+
+
+def comment(cid, who, body="hello", at="2026-01-02T10:00:00Z"):
+    return {"id": cid, "author": {"login": who}, "body": body, "createdAt": at}
+
+
+def review(rid, who, state="COMMENTED", body="", at="2026-01-02T11:00:00Z"):
+    return {"id": rid, "author": {"login": who}, "body": body, "state": state,
+            "submittedAt": at}
+
+
+def pr(state="OPEN", decision="", comments=(), reviews=(), title="Add thing"):
+    return {"state": state, "reviewDecision": decision,
+            "comments": list(comments), "reviews": list(reviews),
+            "mergedAt": None, "closedAt": None,
+            "url": "https://github.com/acme/widgets/pull/66", "title": title}
+
+
+def issue(state="OPEN", comments=(), title="A bug"):
+    return {"state": state, "comments": list(comments), "closedAt": None,
+            "url": "https://github.com/acme/widgets/issues/65", "title": title}
+
+
+class FakeGh:
+    """Stands in for github_watch._gh: answers by `pr view N` / `issue view N`."""
+
+    def __init__(self):
+        self.pr = pr()
+        self.issue = issue()
+        self.error = None      # a WatchFailure message for every call
+        self.calls = []
+
+    def __call__(self, argv):
+        self.calls.append(list(argv))
+        if self.error:
+            raise github_watch.WatchFailure(self.error)
+        return json.dumps(self.pr if argv[0] == "pr" else self.issue)
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.gh = FakeGh()
+        patch = mock.patch.object(github_watch, "_gh", self.gh)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_once(self, dry_run=False, base=None, **overrides):
+        return maintenance.run(base or self.base, routine(**overrides),
+                               dry_run=dry_run)
+
+    def lines(self):
+        path = self.base / "state" / "events.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(x) for x in path.read_text().splitlines()]
+
+    def saved(self):
+        path = github_watch.state_path(self.base, "gh-watch")
+        return json.loads(path.read_text())["items"] if path.exists() else None
+
+
+class ConfigTest(unittest.TestCase):
+    def test_minimal_config_is_valid(self):
+        self.assertEqual(problems(), [])
+
+    def test_full_config_is_valid(self):
+        self.assertEqual(problems(notify_on=["review"]), [])
+
+    def test_repo_must_be_owner_name(self):
+        for bad in ("widgets", "a/b/c", "", "acme/", "/x", "-a/b", "a/..",
+                    "a b/c", 5, None):
+            with self.subTest(bad=bad):
+                got = problems(watch=[{"repo": bad, "pr": 1}])
+                self.assertTrue(any(".repo" in p for p in got), got)
+
+    def test_exactly_one_of_pr_or_issue(self):
+        for entry in ({"repo": "a/b"}, {"repo": "a/b", "pr": 1, "issue": 2}):
+            with self.subTest(entry=entry):
+                self.assertTrue(any("exactly one of pr or issue" in p
+                                    for p in problems(watch=[entry])))
+
+    def test_number_must_be_positive_int(self):
+        for bad in (0, -3, "7", 1.5, True, None):
+            with self.subTest(bad=bad):
+                self.assertTrue(any("positive integer" in p for p in problems(
+                    watch=[{"repo": "a/b", "pr": bad}])))
+
+    def test_unknown_entry_key(self):
+        self.assertTrue(any("unknown key" in p for p in problems(
+            watch=[{"repo": "a/b", "pr": 1, "branch": "x"}])))
+
+    def test_watch_must_be_nonempty_list_without_repeats(self):
+        for bad in ([], "a/b#1", None):
+            with self.subTest(bad=bad):
+                self.assertTrue(any("maintenance.watch" in p
+                                    for p in problems(watch=bad)))
+        self.assertTrue(any("repeats" in p for p in problems(
+            watch=[{"repo": "a/b", "pr": 1}, {"repo": "A/B", "pr": 1}])))
+
+    def test_self_is_required_and_a_login(self):
+        r = routine()
+        del r["maintenance"]["self"]
+        self.assertTrue(any("maintenance.self" in p for p in config.validate(r)))
+        for bad in ("", "a b", "-x", 7, "x" * 40):
+            with self.subTest(bad=bad):
+                self.assertTrue(any("maintenance.self" in p
+                                    for p in problems(self=bad)))
+
+    def test_notify_on_values(self):
+        for bad in ([], ["comment", "comment"], ["merge"], "comment"):
+            with self.subTest(bad=bad):
+                self.assertTrue(any("notify_on" in p
+                                    for p in problems(notify_on=bad)))
+
+    def test_unknown_maintenance_key(self):
+        self.assertTrue(any("unknown key" in p for p in problems(command=["x"])))
+
+    def test_example_file_validates(self):
+        path = Path(__file__).resolve().parent.parent / "routines" / \
+            "_example-github-pr-watch.yaml"
+        self.assertEqual(config.validate(yaml.safe_load(path.read_text())), [])
+
+
+class BaselineTest(Fixture):
+    def test_first_run_records_baseline_and_emits_nothing(self):
+        self.gh.pr = pr(comments=[comment("c1", "alice")],
+                        reviews=[review("r1", "bob", "APPROVED")],
+                        decision="APPROVED")
+        self.gh.issue = issue(comments=[comment("c9", "alice")])
+        report = self.run_once()
+        self.assertEqual((report["baselined"], report["emitted"]), (2, 0))
+        self.assertEqual(self.lines(), [])
+        self.assertEqual(self.saved()["acme/widgets#pr66"]["seen"],
+                         ["c1", "r1"])
+
+    def test_second_run_without_news_emits_nothing(self):
+        self.run_once()
+        self.assertEqual(self.run_once()["emitted"], 0)
+        self.assertEqual(self.lines(), [])
+
+    def test_new_item_in_yaml_is_baselined_alone(self):
+        self.run_once(watch=[{"repo": "acme/widgets", "pr": 66}])
+        self.gh.issue = issue(comments=[comment("c1", "alice")])
+        report = self.run_once()
+        self.assertEqual((report["baselined"], report["emitted"]), (1, 0))
+
+    def test_gh_called_with_documented_arguments(self):
+        self.run_once()
+        self.assertEqual(self.gh.calls[0], [
+            "pr", "view", "66", "-R", "acme/widgets", "--json",
+            "state,reviewDecision,reviews,comments,mergedAt,closedAt,url,title"])
+        self.assertEqual(self.gh.calls[1], [
+            "issue", "view", "65", "-R", "acme/widgets", "--json",
+            "state,comments,closedAt,url,title"])
+
+
+class ActivityTest(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.run_once()      # baseline
+
+    def test_comment_by_another_user_emits_one_item_with_excerpt(self):
+        body = "Please rename this " + "x" * 400
+        self.gh.pr = pr(comments=[comment("c1", "alice", body)])
+        report = self.run_once()
+        self.assertEqual(report["emitted"], 1)
+        (event,) = self.lines()
+        self.assertEqual(event["source"], "github")
+        self.assertIsNone(event["memory_id"])
+        self.assertIn("acme/widgets#66", event["title"])
+        self.assertIn("alice commented", event["title"])
+        self.assertIn("Add thing", event["title"])
+        details = event["details"]
+        self.assertEqual((details["repo"], details["number"], details["type"]),
+                         ("acme/widgets", 66, "pr"))
+        self.assertEqual(details["url"],
+                         "https://github.com/acme/widgets/pull/66")
+        (row,) = details["activity"]
+        self.assertTrue(row["excerpt"].startswith("Please rename this"))
+        self.assertLessEqual(len(row["excerpt"]), github_watch.EXCERPT_CHARS)
+        self.assertFalse(details["final"])
+        self.assertEqual(self.run_once()["emitted"], 0)    # reported once
+
+    def test_one_item_per_watched_item_with_several_actions(self):
+        self.gh.pr = pr(comments=[comment("c1", "alice"),
+                                  comment("c2", "alice",
+                                          at="2026-01-02T10:05:00Z")],
+                        reviews=[review("r1", "bob", "APPROVED")],
+                        decision="APPROVED")
+        self.gh.issue = issue(comments=[comment("c3", "carol")])
+        self.assertEqual(self.run_once()["emitted"], 2)
+        pr_event, issue_event = self.lines()
+        self.assertIn("alice commented (2)", pr_event["title"])
+        self.assertIn("bob reviewed: APPROVED", pr_event["title"])
+        self.assertIn("review decision none -> APPROVED", pr_event["title"])
+        self.assertEqual(issue_event["details"]["type"], "issue")
+
+    def test_own_comment_and_bots_are_ignored(self):
+        self.gh.pr = pr(comments=[comment("c1", "me"), comment("c2", "ME"),
+                                  comment("c3", "dependabot[bot]")],
+                        reviews=[review("r1", "me", "APPROVED"),
+                                 review("r2", "ci[bot]", "COMMENTED")])
+        self.assertEqual(self.run_once()["emitted"], 0)
+        self.assertEqual(self.lines(), [])
+        # ...and they are recorded as seen, so they never surface later.
+        self.assertEqual(sorted(self.saved()["acme/widgets#pr66"]["seen"]),
+                         ["c1", "c2", "c3", "r1", "r2"])
+
+    def test_changes_requested_review_emits(self):
+        self.gh.pr = pr(decision="CHANGES_REQUESTED", reviews=[
+            review("r1", "vlad", "CHANGES_REQUESTED", "Fix the race.")])
+        self.assertEqual(self.run_once()["emitted"], 1)
+        (event,) = self.lines()
+        self.assertIn("vlad reviewed: CHANGES_REQUESTED", event["title"])
+        self.assertEqual(event["details"]["activity"][0]["excerpt"],
+                         "Fix the race.")
+
+    def test_decision_change_alone_emits(self):
+        self.gh.pr = pr(decision="APPROVED")
+        self.assertEqual(self.run_once()["emitted"], 1)
+        self.assertIn("review decision none -> APPROVED",
+                      self.lines()[0]["title"])
+
+    def test_notify_on_filters_kinds_but_records_them_as_seen(self):
+        self.gh.pr = pr(comments=[comment("c1", "alice")],
+                        reviews=[review("r1", "bob", "APPROVED")])
+        self.assertEqual(self.run_once(notify_on=["review"])["emitted"], 1)
+        self.assertNotIn("commented", self.lines()[0]["title"])
+        self.assertIn("c1", self.saved()["acme/widgets#pr66"]["seen"])
+        self.assertEqual(self.run_once(notify_on=["review"])["emitted"], 0)
+
+    def test_body_is_plain_one_line_excerpt(self):
+        self.gh.pr = pr(comments=[comment(
+            "c1", "alice",
+            "line1\n\x1b[31mred\x1b[0m\u202eevil\t[x](http://y)")])
+        self.run_once()
+        excerpt = self.lines()[0]["details"]["activity"][0]["excerpt"]
+        self.assertNotRegex(excerpt, "[\x00-\x1f\x7f\u202e]")
+        self.assertEqual(self.lines()[0]["details"]["untrusted"], True)
+
+    def test_deleted_author_counts_as_someone_else(self):
+        self.gh.issue = issue(comments=[{"id": "c1", "author": None,
+                                         "body": "hi", "createdAt": ""}])
+        self.assertEqual(self.run_once()["emitted"], 1)
+
+    def test_dry_run_emits_and_saves_nothing(self):
+        self.gh.pr = pr(comments=[comment("c1", "alice")])
+        before = self.saved()
+        self.assertEqual(self.run_once(dry_run=True)["emitted"], 0)
+        self.assertEqual(self.lines(), [])
+        self.assertEqual(self.saved(), before)
+        self.assertEqual(self.run_once()["emitted"], 1)     # still pending
+
+    def test_state_file_is_private(self):
+        path = github_watch.state_path(self.base, "gh-watch")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+
+class DoneTest(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.run_once()
+
+    def test_merge_emits_once_then_item_is_skipped(self):
+        self.gh.pr = pr(state="MERGED")
+        self.assertEqual(self.run_once()["emitted"], 1)
+        (event,) = self.lines()
+        self.assertIn("merged", event["title"])
+        self.assertIn("remove it from the routine YAML", event["title"])
+        self.assertTrue(event["details"]["final"])
+        self.assertTrue(self.saved()["acme/widgets#pr66"]["done"])
+        self.gh.calls.clear()
+        report = self.run_once()
+        self.assertEqual((report["emitted"], report["skipped_done"]), (0, 1))
+        self.assertEqual([c[0] for c in self.gh.calls], ["issue"])
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_closed_issue_emits_once(self):
+        self.gh.issue = issue(state="CLOSED")
+        self.assertEqual(self.run_once()["emitted"], 1)
+        self.assertIn("closed", self.lines()[0]["title"])
+        self.assertEqual(self.run_once()["emitted"], 0)
+
+    def test_without_state_in_notify_on_it_stops_quietly(self):
+        self.gh.pr = pr(state="MERGED")
+        self.assertEqual(self.run_once(notify_on=["comment"])["emitted"], 0)
+        self.assertTrue(self.saved()["acme/widgets#pr66"]["done"])
+
+    def test_already_finished_at_baseline_is_not_polled_again(self):
+        self.gh.pr = pr(state="MERGED")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.run_once(base=base)
+            self.assertFalse((base / "state" / "events.jsonl").exists())
+            self.gh.calls.clear()
+            self.run_once(base=base)
+            self.assertEqual([c[0] for c in self.gh.calls], ["issue"])
+
+    def test_repeated_decision_flip_keeps_distinct_events(self):
+        for decision in ("APPROVED", "CHANGES_REQUESTED", "APPROVED",
+                         "CHANGES_REQUESTED"):
+            self.gh.pr = pr(decision=decision)
+            self.run_once()
+        ids = [e["id"] for e in self.lines()]
+        self.assertEqual(len(ids), 4)
+        self.assertEqual(len(set(ids)), 4)
+
+
+class FailureTest(Fixture):
+    def test_gh_failure_leaves_state_and_emits_nothing(self):
+        self.run_once()
+        before = github_watch.state_path(self.base, "gh-watch").read_text()
+        self.gh.pr = pr(comments=[comment("c1", "alice")])
+        self.gh.error = "gh exited 4: authentication required"
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_once()
+        self.assertIn("authentication required", str(ctx.exception))
+        self.assertEqual(self.lines(), [])
+        self.assertEqual(
+            github_watch.state_path(self.base, "gh-watch").read_text(), before)
+        self.gh.error = None          # recovered: the news arrives now
+        self.assertEqual(self.run_once()["emitted"], 1)
+
+    def test_one_failing_item_does_not_block_the_others(self):
+        self.run_once()
+        self.gh.issue = issue(comments=[comment("c1", "alice")])
+        real = self.gh.__call__
+
+        def flaky(argv):
+            if argv[0] == "pr":
+                raise github_watch.WatchFailure("boom")
+            return real(argv)
+        with mock.patch.object(github_watch, "_gh", flaky):
+            with self.assertRaises(RuntimeError):
+                self.run_once()
+        self.assertEqual(len(self.lines()), 1)
+        self.assertEqual(self.lines()[0]["details"]["type"], "issue")
+
+    def test_failure_on_first_run_creates_no_state(self):
+        self.gh.error = "network"
+        with self.assertRaises(RuntimeError):
+            self.run_once()
+        self.assertIsNone(self.saved())
+
+    def test_unusable_gh_output_is_a_failure(self):
+        self.run_once()
+        for out in ("not json", "[]", json.dumps({"comments": []}),
+                    json.dumps(pr(comments=[{"author": {"login": "a"}}]))):
+            with self.subTest(out=out):
+                with mock.patch.object(github_watch, "_gh",
+                                       lambda a, o=out: o):
+                    with self.assertRaises(RuntimeError):
+                        self.run_once()
+        self.assertEqual(self.lines(), [])
+
+    def test_damaged_state_rebaselines_without_backfill(self):
+        self.run_once()
+        github_watch.state_path(self.base, "gh-watch").write_text("{not json")
+        self.gh.pr = pr(comments=[comment("c1", "alice")])
+        self.assertEqual(self.run_once()["emitted"], 0)
+        self.assertEqual(self.lines(), [])
+
+
+class GhProcessTest(unittest.TestCase):
+    """_gh itself: missing binary, non-zero exit, timeout."""
+
+    def test_missing_binary(self):
+        with mock.patch.object(github_watch.shell, "optional_bin",
+                               return_value=None):
+            with self.assertRaises(github_watch.WatchFailure) as ctx:
+                github_watch._gh(["pr", "view", "1"])
+        self.assertIn("gh not found", str(ctx.exception))
+
+    def test_nonzero_exit_and_timeout(self):
+        done = subprocess.CompletedProcess([], 1, "", "gh: not logged in")
+        with mock.patch.object(github_watch.shell, "optional_bin",
+                               return_value="/x/gh"), \
+                mock.patch.object(github_watch.subprocess, "run",
+                                  return_value=done):
+            with self.assertRaises(github_watch.WatchFailure) as ctx:
+                github_watch._gh(["pr", "view", "1"])
+        self.assertIn("not logged in", str(ctx.exception))
+        with mock.patch.object(github_watch.shell, "optional_bin",
+                               return_value="/x/gh"), \
+                mock.patch.object(
+                    github_watch.subprocess, "run",
+                    side_effect=subprocess.TimeoutExpired("gh", 1)):
+            with self.assertRaises(github_watch.WatchFailure):
+                github_watch._gh(["pr", "view", "1"])
+
+    def test_runs_without_a_shell_prompt_or_stdin(self):
+        done = subprocess.CompletedProcess([], 0, "{}", "")
+        with mock.patch.object(github_watch.shell, "optional_bin",
+                               return_value="/x/gh"), \
+                mock.patch.object(github_watch.subprocess, "run",
+                                  return_value=done) as run:
+            github_watch._gh(["pr", "view", "1"])
+        args, kwargs = run.call_args
+        self.assertEqual(args[0][0], "/x/gh")
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["env"]["GH_PROMPT_DISABLED"], "1")
+        self.assertIn("timeout", kwargs)
+
+
+class NoModelTest(unittest.TestCase):
+    def test_kind_never_uses_the_claude_bridge(self):
+        self.assertFalse(config.uses_claude_bridge(routine()))
+
+
+class InboxRowTest(Fixture):
+    def item(self, event):
+        return inbox_sources.event_to_item(
+            event, inbox_sources.parse_iso(event["ts"]))
+
+    def test_event_becomes_one_inbox_row(self):
+        self.run_once()
+        self.gh.pr = pr(comments=[comment("c1", "alice", "Looks odd")],
+                        reviews=[review("r1", "bob", "CHANGES_REQUESTED",
+                                        "Fix it")])
+        self.run_once()
+        (event,) = self.lines()
+        item = self.item(event)
+        self.assertEqual(item["source"], "other")
+        self.assertEqual(item["where"], "acme/widgets#66")
+        self.assertEqual(item["sender"], "alice, bob")
+        self.assertEqual(item["link"],
+                         "https://github.com/acme/widgets/pull/66")
+        self.assertIn("open", item["actions"])
+        texts = [t["text"] for t in item["thread"]]
+        self.assertIn("commented: Looks odd", texts)
+        self.assertIn("reviewed: CHANGES_REQUESTED: Fix it", texts)
+
+    def test_final_row_says_to_remove_the_entry(self):
+        self.run_once()
+        self.gh.pr = pr(state="MERGED")
+        self.run_once()
+        item = self.item(self.lines()[0])
+        self.assertIn("Remove this entry", item["thread"][-1]["text"])
+
+    def test_row_listed_by_load_events(self):
+        self.run_once()
+        self.gh.issue = issue(comments=[comment("c1", "alice")])
+        self.run_once()
+        res = inbox_sources.load_events(self.base)
+        self.assertEqual(len(res.items), 1)
+
+
+class ReservedSourceTest(unittest.TestCase):
+    def test_external_events_cannot_claim_github(self):
+        from workspace_daemon import external_events
+        got = external_events.config_problems(
+            "x", {"command": ["a"], "source": "github"})
+        self.assertTrue(any("built-in producer" in p for p in got))
+
+
+if __name__ == "__main__":
+    unittest.main()

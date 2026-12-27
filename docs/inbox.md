@@ -901,6 +901,7 @@ event that was created, then updated, appears once.
 | `mila`, `zoom` | `recording` | `mila` or `zoom` | `ack` |
 | `daemon` kind `alert` | `alert` | `daemon` | `ack` |
 | `sheet` (a sheet-watching routine) | `sheet` | the routine id, else `sheet` | `ack` |
+| `github` (a `maintenance.kind: github` routine) | `other` | `owner/repo#N` | `ack`, `open` (the PR or issue URL) |
 | any source, kind `duplicate` | `memory` | `not saved` | `ack` |
 
 Every row also carries `meta.routine` (the event's `routine`, which the Feed

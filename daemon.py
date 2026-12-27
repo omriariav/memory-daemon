@@ -513,6 +513,7 @@ def cmd_validate(args):
 CENSUS_KIND = "slack_conversation_census"
 CALENDAR_KIND = "calendar_cache"
 EXTERNAL_KIND = "external_events"
+GITHUB_KIND = "github"
 
 
 def _maintenance_kind(routine):
@@ -540,12 +541,14 @@ def _execution_groups(routines, active_ids):
         (ids(lambda kind: kind is None), "run"),
         (
             ids(lambda kind: kind is not None
-                and kind not in (CENSUS_KIND, CALENDAR_KIND, EXTERNAL_KIND)),
+                and kind not in (CENSUS_KIND, CALENDAR_KIND, EXTERNAL_KIND,
+                                 GITHUB_KIND)),
             "run",
         ),
-        # A user command may run long: its own lock keeps it from holding
-        # up (or being skipped by) capture.
-        (ids(lambda kind: kind == EXTERNAL_KIND), "external-events"),
+        # A user command (or a `gh` poll) may run long: its own lock keeps it
+        # from holding up (or being skipped by) capture.
+        (ids(lambda kind: kind in (EXTERNAL_KIND, GITHUB_KIND)),
+         "external-events"),
         # Within one `all` tick the cheap calendar refresh runs before the census.
         (ids(lambda kind: kind == CALENDAR_KIND), "calendar-cache"),
         (ids(lambda kind: kind == CENSUS_KIND), "slack-census"),

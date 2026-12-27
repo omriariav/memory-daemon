@@ -189,6 +189,8 @@ def _map_source(event):
         return "alert"
     if src == "sheet":
         return "sheet"
+    if src == "github":
+        return "other"
     return None
 
 
@@ -204,6 +206,40 @@ def _event_link(event, source, gmail_account=0):
         if _THREAD_ID.match(thread):
             return f"https://mail.google.com/mail/u/{int(gmail_account)}/#all/{thread}"
     return None
+
+
+GITHUB_LINES_MAX = 10
+GITHUB_URL_MAX = 500
+
+
+def _github_parts(event, details, ts):
+    """gist, sender, where, thread and link of a `github` watch event."""
+    repo = _text(details.get("repo"))
+    number = details.get("number")
+    where = f"{repo}#{number}" if repo and isinstance(number, int) \
+        else "github"
+    actors = []
+    thread = []
+    rows = details.get("activity")
+    for row in (rows if isinstance(rows, list) else [])[:GITHUB_LINES_MAX]:
+        if not isinstance(row, dict):
+            continue
+        who = _text(row.get("who"))
+        what = _text(row.get("what"))
+        if who and who not in actors:
+            actors.append(who)
+        text = what + (f": {_text(row.get('excerpt'))}"
+                       if _text(row.get("excerpt")) else "")
+        thread.append({"who": who or "github", "ts": ts, "text": text})
+    if details.get("final"):
+        thread.append({"who": "watch", "ts": ts, "text":
+                       "Finished: polling stopped. Remove this entry from "
+                       "the routine YAML."})
+    url = details.get("url")
+    link = url if isinstance(url, str) and len(url) <= GITHUB_URL_MAX \
+        and itm.valid_link(url) else None
+    sender = ", ".join(actors[:3]) or where
+    return _text(event.get("title")) or where, sender, where, thread, link
 
 
 def _calendar_parts(event, kind, ts):
@@ -447,6 +483,10 @@ def event_to_item(event, now, rules=DEFAULT_URGENT_RULES, gmail_account=0,
         gist, thread, dup_extra = _duplicate_parts(event, details, ts,
                                                    match_titles)
         where = "not saved"
+    elif event.get("source") == "github":
+        gist, gh_sender, where, thread, gh_link = _github_parts(
+            event, details, ts)
+        people = people or [gh_sender]
     else:
         gist = title
         where = "daemon"
@@ -469,6 +509,8 @@ def event_to_item(event, now, rules=DEFAULT_URGENT_RULES, gmail_account=0,
     link = _event_link(
         event, _map_source(dict(event, kind="")) if source == "memory"
         else source, gmail_account)
+    if event.get("source") == "github":
+        link = gh_link
     raw_memory_id = event.get("memory_id")
     memory_id = raw_memory_id if (isinstance(raw_memory_id, str)
                                   and MEMORY_ID.match(raw_memory_id)) else ""

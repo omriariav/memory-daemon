@@ -335,6 +335,7 @@ CAPTURE_SOURCE_ID_PREFIXES = (
 # `external_events` routine may not claim one of these.
 RESERVED_EVENT_SOURCES = frozenset(CAPTURE_SOURCE_ID_PREFIXES) | {
     "zoom", "mi", "gcal", "daemon", "person", "slack-profile", "unknown",
+    "github",
 }
 OPERATOR_CONFIRMED_SOURCE_ID_RE = re.compile(
     r"^(?:" + "|".join(CAPTURE_SOURCE_ID_PREFIXES) + r"):[^\s]+$"
