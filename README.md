@@ -4742,7 +4742,7 @@ hold up capture.
 The command's own spend (API calls, paid services) is not covered by
 `budget.daily_usd`; a script that spends must cap itself.
 
-### GitHub PR and issue watch
+### GitHub PR, issue and release watch
 
 A `maintenance.kind: github` routine watches PRs and issues with the `gh` CLI
 and puts ONE inbox row per item when someone other than you adds activity. It
@@ -4760,11 +4760,12 @@ maintenance:
   watch:
     - {repo: example-org/example-repo, pr: 66}
     - {repo: example-org/example-repo, issue: 65}
+    - {repo: example-org/example-cli, releases: stable}   # or: all
   notify_on: [comment, review, state]   # optional, default all three
 ```
 
 Validation: `repo` is `owner/name`, each entry has exactly one of `pr` or
-`issue` (a positive integer), `self` is required, `account` (default `self`)
+`issue` (a positive integer) or `releases` (`stable` or `all`), `self` is required, `account` (default `self`)
 and each `ignore` entry must be a GitHub login, at most 30 entries.
 
 Each run calls `gh pr view N -R repo --json state,reviewDecision,reviews,comments,mergedAt,closedAt,url,title`
@@ -4815,6 +4816,26 @@ review (or a bot's) is not news.
   into every event id, so a reset cannot repeat an old event id. A damaged file
   re-baselines (no backfill). `run --dry-run` logs what would be
   emitted and writes nothing.
+
+- **Releases.** A `{repo, releases: stable|all}` entry calls `gh release list
+  -R repo --exclude-drafts --limit 300 --json tagName,name,isPrerelease,isDraft,publishedAt,createdAt`
+  (newest created first). The first run is a baseline; after that, the tags
+  that pass the filter and were not announced before go out as ONE event
+  (`source_id` `github:<repo>#releases:<hash>`, `details.type` `releases`,
+  `number` null, `url` the newest new release with its tag percent-encoded,
+  one `released <tag>` line each, with the release name as the excerpt when it
+  differs from the tag). The inbox row's `where` is `owner/repo releases`.
+  `stable` keeps only tags that are a plain ASCII version (`v1.2.3`, `1.2`) and
+  not flagged pre-release, so branch builds such as `v1.59.0-git46bd25.0`
+  (published without the pre-release flag) never notify; a pre-release whose
+  flag is later removed is announced then. `all` keeps every published
+  release. The state keeps the announced tags (the last 500), so a tag that
+  leaves the list and comes back is not announced twice, and the newest
+  `createdAt` read: when a full read of 300 does not reach back to it, a
+  warning says releases in between may have been missed (poll more often). A
+  release with an odd tag (over 128 characters, control or bidi characters) is
+  skipped with a warning. `notify_on` and `ignore` do not apply, and a
+  releases entry is never done.
 
 It runs in the `maintenance` tick group, under the `external-events` lock.
 

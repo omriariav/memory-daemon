@@ -1,10 +1,18 @@
-"""Maintenance kind `github`: watch listed GitHub PRs and issues with `gh`.
+"""Maintenance kind `github`: watch listed GitHub PRs, issues and releases with `gh`.
 
 Deterministic and model-free. Each run reads every watched item with
 `gh pr view` / `gh issue view`; when someone other than the owner added a
 comment or review, or the state or review decision changed, ONE event per item
 goes to state/events.jsonl (source `github`), which the inbox shows as a row.
 The first run of an item records a baseline and emits nothing.
+
+A `{repo, releases: stable|all}` entry watches the repo's published releases
+(`gh release list`, drafts left out): each run, the tags that pass the filter
+and were not announced before go out as ONE event. `stable` keeps only tags that are a plain
+version (`v1.2.3`, `1.2`): no pre-release flag and no suffix such as
+`-rc.1` or `-git46bd25.0`, which some repos publish for every branch build
+without marking them pre-release. `all` keeps every published release. The
+`notify_on` and `ignore` settings do not apply to releases.
 
 State (`state/github-watch/<routine id>.json`, mode 0600):
 
@@ -25,6 +33,7 @@ import re
 import secrets
 import subprocess
 import time
+import urllib.parse
 from pathlib import Path
 
 from . import events as event_stream
@@ -45,6 +54,12 @@ EXCERPT_CHARS = 200
 MAX_ACTIVITY = 10          # activity lines kept in one event
 TITLE_MAX = 300
 TERMINAL = ("MERGED", "CLOSED")
+RELEASE_MODES = ("stable", "all")
+RELEASE_LIMIT = 300        # newest releases read per run (gh pages)
+KNOWN_MAX = 500            # announced tags kept in state
+TAG_MAX = 128
+STABLE_TAG_RE = re.compile(r"^v?[0-9]+(\.[0-9]+){1,3}$")
+RELEASE_FIELDS = "tagName,name,isPrerelease,isDraft,publishedAt,createdAt"
 REPO_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.\.?$)[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}$"
 )
@@ -80,9 +95,12 @@ def ignore_list(cfg):
 
 
 def item_key(entry):
-    """`owner/repo#pr66` / `owner/repo#issue65`: the state key of one entry."""
+    """`owner/repo#pr66` / `owner/repo#issue65` / `owner/repo#releases`: the
+    state key of one entry."""
     if "pr" in entry:
         return f"{entry['repo']}#pr{entry['pr']}"
+    if "releases" in entry:
+        return f"{entry['repo']}#releases"
     return f"{entry['repo']}#issue{entry['issue']}"
 
 
@@ -93,7 +111,8 @@ def config_problems(rid, cfg):
     if not isinstance(watch, list) or not watch:
         problems.append(
             f"{rid}: maintenance.watch must be a non-empty list of "
-            "{repo: owner/name, pr: N} or {repo: owner/name, issue: N}"
+            "{repo: owner/name, pr: N}, {repo: owner/name, issue: N} or "
+            "{repo: owner/name, releases: stable|all}"
         )
         watch = []
     elif len(watch) > MAX_WATCH:
@@ -107,7 +126,7 @@ def config_problems(rid, cfg):
         if not isinstance(entry, dict):
             problems.append(f"{label} must be a mapping")
             continue
-        unknown = set(entry) - {"repo", "pr", "issue"}
+        unknown = set(entry) - {"repo", "pr", "issue", "releases"}
         if unknown:
             problems.append(
                 f"{label} has unknown key(s) "
@@ -116,11 +135,18 @@ def config_problems(rid, cfg):
         repo = entry.get("repo")
         if not isinstance(repo, str) or not REPO_RE.fullmatch(repo):
             problems.append(f"{label}.repo must look like owner/name")
-        kinds = [k for k in ("pr", "issue") if k in entry]
+        kinds = [k for k in ("pr", "issue", "releases") if k in entry]
         if len(kinds) != 1:
-            problems.append(f"{label} needs exactly one of pr or issue")
+            problems.append(
+                f"{label} needs exactly one of pr, issue or releases")
             continue
-        if not _is_posint(entry[kinds[0]]):
+        if kinds[0] == "releases":
+            if entry["releases"] not in RELEASE_MODES:
+                problems.append(
+                    f"{label}.releases must be one of "
+                    f"{', '.join(RELEASE_MODES)}")
+                continue
+        elif not _is_posint(entry[kinds[0]]):
             problems.append(f"{label}.{kinds[0]} must be a positive integer")
             continue
         if isinstance(repo, str):
@@ -304,6 +330,120 @@ def fetch(entry, token=None, timeout=GH_TIMEOUT_S):
     if not isinstance(data, dict):
         raise WatchFailure("gh output is not a JSON object")
     return data
+
+
+def fetch_releases(entry, token=None, timeout=GH_TIMEOUT_S):
+    """The raw gh JSON of the repo's newest RELEASE_LIMIT releases (a list,
+    newest created first; gh pages for us), drafts left out."""
+    out = _gh(["release", "list", "-R", entry["repo"], "--exclude-drafts",
+               "--limit", str(RELEASE_LIMIT), "--json", RELEASE_FIELDS],
+              token=token, timeout=timeout)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        raise WatchFailure(
+            f"gh output is not JSON: {_tail(out, 120)}") from None
+    if not isinstance(data, list):
+        raise WatchFailure("gh output is not a JSON list")
+    return data
+
+
+def _iso(value):
+    return value if isinstance(value, str) else ""
+
+
+def observe_releases(data, routine_id=None):
+    """Normalize gh release JSON: [{tag, name, at, created, prerelease}].
+    Raises WatchFailure when a row is not an object. A row whose tag is not
+    plain one-line text (too long, control or bidi characters) is skipped with
+    a warning, so one odd tag cannot fail the entry on every run."""
+    rows = []
+    for row in data:
+        if not isinstance(row, dict):
+            raise WatchFailure("gh output: a release row is not an object")
+        if row.get("isDraft") is True:
+            continue
+        tag = row.get("tagName")
+        if not isinstance(tag, str) or not tag or len(tag) > TAG_MAX \
+                or _line(tag, TAG_MAX) != tag:
+            log(f"routine={routine_id} maintenance={KIND} WARN a release "
+                "with an odd tag skipped")
+            continue
+        rows.append({
+            "tag": tag, "name": _line(row.get("name"), 200),
+            "at": _iso(row.get("publishedAt")),
+            "created": _iso(row.get("createdAt")),
+            "prerelease": row.get("isPrerelease") is True,
+        })
+    return rows
+
+
+def release_wanted(row, mode):
+    if mode == "all":
+        return True
+    return not row["prerelease"] and bool(STABLE_TAG_RE.fullmatch(row["tag"]))
+
+
+def evaluate_releases(prev, rows, mode):
+    """(new_state, activity, baseline) for a releases entry.
+
+    `known` lists the tags that passed the filter and were announced (or were
+    there at the baseline), oldest first, capped at KNOWN_MAX: a release is
+    news when it passes the filter now and is not known. So a pre-release
+    whose flag is later removed is announced then, and a stable tag that
+    leaves the newest RELEASE_LIMIT and comes back is not announced twice.
+    `newest` is the newest createdAt of the read: when the next read does not
+    reach back to it, releases in between may have been missed (`gap`)."""
+    wanted = [r for r in rows if release_wanted(r, mode)]
+    created = [r["created"] for r in rows if r["created"]]
+    newest = max(created) if created else ""
+    if prev is None:
+        known = [r["tag"] for r in reversed(wanted)][-KNOWN_MAX:]
+        return {"known": known, "newest": newest, "done": False}, [], True
+    known = [t for t in (prev.get("known") or []) if isinstance(t, str)]
+    known_set = set(known)
+    fresh = [r for r in wanted if r["tag"] not in known_set]
+    activity = [{"who": "", "what": f"released {r['tag']}", "at": r["at"],
+                 "excerpt": r["name"] if r["name"] != r["tag"] else "",
+                 "id": f"release:{r['tag']}", "tag": r["tag"]}
+                for r in fresh]
+    activity.sort(key=lambda a: a["at"], reverse=True)
+    prev_newest = prev.get("newest") if isinstance(prev.get("newest"), str) \
+        else ""
+    full = len(rows) >= RELEASE_LIMIT
+    gap = full and (not prev_newest
+                    or (created and min(created) > prev_newest))
+    known = (known + [r["tag"] for r in reversed(fresh)])[-KNOWN_MAX:]
+    new = {"known": known, "newest": newest or prev_newest, "done": False,
+           "n": int(prev.get("n") or 0) + (1 if activity else 0),
+           "gap": bool(gap)}
+    return new, activity, False
+
+
+def build_release_event(routine_id, entry, activity, seq, epoch):
+    repo = entry["repo"]
+    digest = hashlib.sha256(
+        (f"{epoch}|{seq}|" + "|".join(sorted(a["id"] for a in activity))
+         ).encode()
+    ).hexdigest()[:12]
+    # The tag is untrusted: percent-encode it, so `#`, `?` or `%2e%2e` cannot
+    # change which github.com page the link opens.
+    tag = urllib.parse.quote(activity[0]["tag"], safe="/")
+    title = _line(f"{repo} releases: {summarize(activity)}", TITLE_MAX)
+    lines = [{"who": a["who"], "what": a["what"], "at": a["at"],
+              "excerpt": a["excerpt"]} for a in activity[:MAX_ACTIVITY]]
+    details = {
+        "untrusted": True, "repo": repo, "number": None, "type": "releases",
+        "title": f"{repo} releases",
+        "url": f"https://github.com/{repo}/releases/tag/{tag}",
+        "state": "", "final": False, "activity": lines,
+    }
+    if len(activity) > MAX_ACTIVITY:
+        details["more"] = len(activity) - MAX_ACTIVITY
+    return event_stream.build(
+        routine_id, "activity", None,
+        f"{SOURCE}:{repo}#releases:{digest}", title, [],
+        details=details, stable=digest)
 
 
 def _line(value, limit):
@@ -539,8 +679,13 @@ def run(cfg, base_dir, dry_run=False, routine_id=None):
                     token_error = str(exc)
             if token_error:
                 raise WatchFailure(f"account {account}: {token_error}")
-            obs = observe(fetch(entry, token=token,
-                                timeout=_budget(remaining)))
+            if "releases" in entry:
+                obs = observe_releases(fetch_releases(
+                    entry, token=token, timeout=_budget(remaining)),
+                    routine_id)
+            else:
+                obs = observe(fetch(entry, token=token,
+                                    timeout=_budget(remaining)))
         except WatchFailure as exc:
             if isinstance(exc, DeadlineExceeded) and first_unreached is None:
                 first_unreached = index
@@ -549,7 +694,17 @@ def run(cfg, base_dir, dry_run=False, routine_id=None):
             log(f"routine={routine_id} maintenance={KIND} WARN {key}: {exc}; "
                 "state unchanged")
             continue
-        new, activity, baseline = evaluate(prev, obs, owner, notify, ignore)
+        if "releases" in entry:
+            new, activity, baseline = evaluate_releases(
+                prev, obs, entry["releases"])
+            if new.get("gap"):
+                log(f"routine={routine_id} maintenance={KIND} WARN {key}: "
+                    f"the {len(obs)} newest releases do not reach back to the "
+                    "last read; releases in between may have been missed "
+                    "(poll more often)")
+        else:
+            new, activity, baseline = evaluate(
+                prev, obs, owner, notify, ignore)
         if baseline:
             report["baselined"] += 1
             note = " (already finished: not polled again)" if new["done"] \
@@ -557,8 +712,11 @@ def run(cfg, base_dir, dry_run=False, routine_id=None):
             log(f"routine={routine_id} maintenance={KIND} {key} baseline "
                 f"recorded{note}" + (" [dry run: not saved]" if dry_run else ""))
         elif activity:
-            event = build_event(routine_id, entry, obs, activity,
-                                new["done"], new["n"], epoch)
+            event = build_release_event(
+                routine_id, entry, activity, new["n"], epoch) \
+                if "releases" in entry else build_event(
+                    routine_id, entry, obs, activity, new["done"], new["n"],
+                    epoch)
             if dry_run:
                 log(f"routine={routine_id} maintenance={KIND} would emit "
                     + json.dumps(event, ensure_ascii=False, sort_keys=True))
@@ -568,7 +726,7 @@ def run(cfg, base_dir, dry_run=False, routine_id=None):
                 failures.append(f"{key}: event not written")
                 continue      # state stays, so the next run retries
             report["emitted"] += 1
-        elif new["done"] and not prev.get("done"):
+        elif new["done"] and not (prev or {}).get("done"):
             log(f"routine={routine_id} maintenance={KIND} {key} finished "
                 f"({obs['state']}); notify_on has no `state`, so no item; "
                 "polling stopped")

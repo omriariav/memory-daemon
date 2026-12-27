@@ -228,8 +228,12 @@ def _github_parts(event, details, ts):
     """gist, sender, where, thread and link of a `github` watch event."""
     repo = _text(details.get("repo"))
     number = details.get("number")
-    where = f"{repo}#{number}" if repo and isinstance(number, int) \
-        else "github"
+    if repo and details.get("type") == "releases":
+        where = f"{repo} releases"
+    elif repo and isinstance(number, int):
+        where = f"{repo}#{number}"
+    else:
+        where = "github"
     actors = []
     thread = []
     rows = details.get("activity")
