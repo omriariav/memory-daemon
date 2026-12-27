@@ -12,7 +12,9 @@ import yaml
 
 from .actions import VALID_ACTIONS  # single source of truth for action names
 from .notes import FILENAME_FIELDS
-from . import comms_inbox, external_events, fibery_doc_cache, slack_watch
+from . import (
+    comms_inbox, external_events, fibery_doc_cache, github_watch, slack_watch,
+)
 from .time_utils import is_rfc3339_instant, rfc3339_key
 
 REQUIRED_TOP_LEVEL = ["id", "analyze"]
@@ -26,9 +28,10 @@ VALID_ROUTINE_ROLES = {
 VALID_MAINTENANCE_KINDS = {
     "google_tasks_sync", "slack_conversation_census", "calendar_cache",
     "fibery_tasks_inbound", "fibery_tasks_outbound", "fibery_doc_cache",
-    "slack_discovery", "external_events",
+    "slack_discovery", "external_events", "github",
 }
 MAINTENANCE_ALLOWED_KEYS = {
+    "github": {"kind", "watch", "self", "notify_on", "account", "ignore"},
     "external_events": {
         "kind", "command", "source", "timeout_s", "max_events", "env",
     },
@@ -73,7 +76,7 @@ MAINTENANCE_ALLOWED_KEYS = {
 # Kinds that keep no checkpoint file; every other kind requires one.
 MAINTENANCE_NO_CHECKPOINT = {
     "calendar_cache", "slack_discovery", "external_events",
-    "fibery_doc_cache",
+    "fibery_doc_cache", "github",
 }
 # Kinds whose checkpoint path has a built-in default.
 MAINTENANCE_DEFAULT_CHECKPOINT = {
@@ -935,6 +938,8 @@ def validate(routine):
                 problems.extend(_validate_slack_discovery(rid, maintenance))
             elif kind == "external_events":
                 problems.extend(external_events.config_problems(rid, maintenance))
+            elif kind == "github":
+                problems.extend(github_watch.config_problems(rid, maintenance))
             elif kind == "slack_conversation_census":
                 hours = maintenance.get("hours", 48)
                 if (

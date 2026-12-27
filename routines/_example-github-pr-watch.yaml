@@ -1,0 +1,55 @@
+# Watch GitHub PRs and issues; one inbox row when someone else adds activity.
+#
+# Deterministic: no model call. Every run reads each watched item with the
+# `gh` CLI (`gh pr view` / `gh issue view`; install it and run `gh auth login`;
+# set WORKSPACE_DAEMON_GH_BIN if launchd cannot find it). When someone other
+# than `self` (and not a login in `ignore:` below, or a `[bot]` account) adds
+# a comment or review, or the
+# state or review decision changes, ONE event per item goes to
+# state/events.jsonl (source `github`). The inbox shows it as a row that names
+# the repo, number, title, who did what and a short excerpt of each new body.
+# The text is plain: bodies are untrusted and never interpreted.
+#
+# The first run of an item records a baseline and emits nothing (no backfill).
+# After a MERGED or CLOSED state is reported once, the item is not polled again
+# and the row says so: remove it from `watch` below.
+#
+# A failed read (gh missing or not logged in, network, non-zero exit) leaves
+# that item's state unchanged, emits nothing for it and fails the run, so
+# `status` and the failure alerts report it like any maintenance failure.
+#
+# One run has 120 s in all; items not reached count as failures and are read
+# next run, starting from the first item this run did not reach. A
+# review-decision change is reported only with a new review by someone else.
+#
+# State: state/github-watch/<routine id>.json (mode 0600).
+#
+# Scheduling: runs in the `maintenance` tick group, under the same lock as
+# external_events. `./daemon.py run --routine <your id> --dry-run` shows
+# what would be emitted and writes nothing.
+id: github-pr-watch-example
+enabled: false
+description: Tell me when someone else touches the PRs and issues I watch.
+role: maintenance
+
+schedule:
+  every: 2h
+
+maintenance:
+  kind: github
+  # Your GitHub login: your own activity never notifies.
+  self: example-user
+  # Optional, default `self`. The gh account to read with: its token is taken
+  # with `gh auth token --user` and checked to belong to this login. The
+  # account `gh` has active is never used.
+  # account: example-user
+  # Optional. Logins whose activity never notifies. `gh --json` reports bots
+  # without the [bot] suffix, so list them. Default: the three below.
+  # ignore: [github-actions, dependabot, codecov]
+  # Each entry: repo (owner/name) and exactly one of pr or issue (a number).
+  watch:
+    - {repo: example-org/example-repo, pr: 66}
+    - {repo: example-org/example-repo, issue: 65}
+  # Optional, default all three. comment: PR and issue comments; review: PR
+  # reviews; state: opened/merged/closed and review decision changes.
+  notify_on: [comment, review, state]
