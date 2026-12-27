@@ -345,7 +345,8 @@ def cmd_retry_parked(args):
 
     def show_pace(ids, stream):
         entries = state.Store(BASE_DIR, dry_run=True).entries
-        if retry_parked.paced(entries, ids) > replay.MAX_PER_RUN:
+        if retry_parked.paced(
+                entries, ids, routines) > replay.MAX_PER_RUN:
             print(f"slack_mcp and gmail_mcp captures are offered from the "
                   f"ledger {replay.MAX_PER_RUN} a run per source, oldest "
                   "first: the rest wait for the runs after", file=stream)

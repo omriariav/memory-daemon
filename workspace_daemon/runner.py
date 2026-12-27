@@ -668,7 +668,8 @@ def _run_locked(base_dir, routines, dry_run, lock=None, refresh_labels=False,
     try:
         _settle_unlisted_retries(
             [r for r in active if r["id"] in valid_ids
-             and not config.is_maintenance(r)], processed, dry_run)
+             and not config.is_maintenance(r)], processed, dry_run,
+            known_ids={r["id"] for r in routines})
     except Exception as exc:  # never fail the run over the bookkeeping
         log(f"memory WARN: could not settle this run's retried rows: {exc}")
 
@@ -4057,12 +4058,39 @@ def _park_record(record, reason, attempts, first, error):
 
 
 UNLISTED_REASON = "no source lists it any more"
+EXCLUDED_REASON = "its conversation is excluded from capture"
+ROUTINE_GONE_REASON = "its routine no longer exists"
 
 
-def _settle_unlisted_retries(routines, processed, dry_run):
+def _park_unlisted(processed, rid, item_id, entry, reason, why):
+    """Park the marked row `entry` that nothing offers again (see
+    `_settle_unlisted_retries`)."""
+    record = dict(entry)
+    stopped = record.get("analyze_error")
+    error = (record.get("memory_error") or stopped
+             or "the capture was held")
+    for key in (*_ANALYZE_STOP_FIELDS, "analyze_error",
+                "memory_held", "memory_retry_requested_at"):
+        record.pop(key, None)
+    made = record.get("memory_attempts") or 0
+    _park_record(record, reason, made,
+                 record.get("memory_first_attempt_at"), error)
+    if stopped:
+        record["memory_parked_stage"] = PARKED_AT_ANALYZE
+    record["processed_at"] = utc_now_iso()
+    processed.record_resolving(
+        item_id, record,
+        record.get("memory_thread_source_id")
+        or record.get("memory_source_id") or record.get("source_id"))
+    log(f"routine={rid} memory PARKED id={item_id} "
+        f"({reason}: {why}); not retried")
+
+
+def _settle_unlisted_retries(routines, processed, dry_run, known_ids=None):
     """End of run: park a row `retry-parked` marked (replay.MARK) that no
     source of its routine offers any more, because its query or channel was
-    removed since. Nothing else would ever try the row again or park it."""
+    removed since, or its routine was (`known_ids`: every routine id there
+    is). Nothing else would ever try the row again or park it."""
     if dry_run:
         return
     for routine in routines:
@@ -4078,22 +4106,24 @@ def _settle_unlisted_retries(routines, processed, dry_run):
                 why = next((r for r in reasons
                             if r != replay.NOT_LISTED_HERE),
                            replay.NOT_LISTED_HERE)
-                record = dict(entry)
-                stopped = record.get("analyze_error")
-                error = (record.get("memory_error") or stopped
-                         or "the capture was held")
-                for key in (*_ANALYZE_STOP_FIELDS, "analyze_error",
-                            "memory_held", "memory_retry_requested_at"):
-                    record.pop(key, None)
-                made = record.get("memory_attempts") or 0
-                _park_record(record, UNLISTED_REASON, made,
-                             record.get("memory_first_attempt_at"), error)
-                if stopped:
-                    record["memory_parked_stage"] = PARKED_AT_ANALYZE
-                record["processed_at"] = utc_now_iso()
-                processed.record(item_id, record)
-                log(f"routine={routine['id']} memory PARKED id={item_id} "
-                    f"({UNLISTED_REASON}: {why}); not retried")
+                _park_unlisted(
+                    processed, routine["id"], item_id, entry,
+                    EXCLUDED_REASON if why == slack_mcp.EXCLUDED_REFUSAL
+                    else UNLISTED_REASON, why)
+    if known_ids is None:
+        return
+    gone = {
+        entry.get("rule_id") for _item_id, entry in list(processed.items())
+        if isinstance(entry, dict) and entry.get(replay.MARK)
+        and isinstance(entry.get("rule_id"), str)
+        and entry["rule_id"] not in known_ids
+    }
+    for rid in sorted(gone):
+        for kind in REPLAY_SOURCES:
+            for item_id, entry in replay.marked(processed, rid, kind):
+                _park_unlisted(processed, rid, item_id, entry,
+                               ROUTINE_GONE_REASON,
+                               "no routine of that id is configured")
 
 
 def _settle_memory_failures(processed, dry_run):

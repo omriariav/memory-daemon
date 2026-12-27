@@ -1957,6 +1957,9 @@ def _replay_group(item_id, snapshot):
     return channel, root, group
 
 
+EXCLUDED_REFUSAL = "its conversation is excluded from capture now"
+
+
 def _replay_refusal(cfg, ids, item_id, entry):
     if str(item_id).startswith(SAVED_PREFIX):
         return ("a capture saved by reaction is found by the reaction "
@@ -1972,7 +1975,7 @@ def _replay_refusal(cfg, ids, item_id, entry):
         return "the record of how its thread was listed is not usable"
     channel, _root, group = parsed
     if channel in excluded_channels(cfg):
-        return "its conversation is excluded from capture now"
+        return EXCLUDED_REFUSAL
     cursors = snapshot.get("cursors")
     if not isinstance(cursors, dict) or not any(
             ids.get(key) == value for key, value in cursors.items()):
