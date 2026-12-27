@@ -1556,6 +1556,15 @@ class FetchTest(BridgeTestCase):
         self.assertEqual(slack_mcp._load_attempts()[listing[0]["id"]]["held"], 2)
         store.record.assert_not_called()
 
+    def test_a_non_finite_parse_ok_time_is_no_evidence(self):
+        path = slack_mcp._parse_ok_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for text in ('{"at": Infinity}', '{"at": NaN}', '{"at": -Infinity}'):
+            path.write_text(text)
+            self.assertEqual(slack_mcp._last_parse_ok(), 0, text)
+        path.write_text('{"at": 5}')
+        self.assertEqual(slack_mcp._last_parse_ok(), 5.0)
+
     def test_the_held_count_starts_over_after_a_read_that_works(self):
         stamps = [ts_at(100)]
         self.connector.search = lambda a: search_text(

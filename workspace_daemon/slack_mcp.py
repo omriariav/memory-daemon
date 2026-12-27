@@ -3248,7 +3248,8 @@ def _last_parse_ok():
         return 0
     try:
         at = json.loads(_parse_ok_path().read_text()).get("at")
-        return float(at) if isinstance(at, (int, float)) else 0
+        ok = isinstance(at, (int, float)) and math.isfinite(at)
+        return float(at) if ok else 0
     except (OSError, ValueError, AttributeError):
         return 0
 
