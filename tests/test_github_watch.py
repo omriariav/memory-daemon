@@ -53,19 +53,34 @@ def issue(state="OPEN", comments=(), title="A bug"):
 
 
 class FakeGh:
-    """Stands in for github_watch._gh: answers by `pr view N` / `issue view N`."""
+    """Stands in for github_watch._gh: answers by `pr view N` / `issue view N`,
+    plus `auth token --user X` and `api user` for account pinning."""
 
     def __init__(self):
         self.pr = pr()
         self.issue = issue()
         self.error = None      # a WatchFailure message for every call
         self.calls = []
+        self.tokens = {}       # account -> token (what `gh auth token` gives)
+        self.owners = {}       # token -> login it answers as
+        self.timeouts = []
 
-    def __call__(self, argv):
-        self.calls.append(list(argv))
+    def __call__(self, argv, token=None, timeout=None):
+        self.calls.append((list(argv), token))
+        self.timeouts.append(timeout)
         if self.error:
             raise github_watch.WatchFailure(self.error)
+        if argv[0] == "auth":
+            user = argv[argv.index("--user") + 1]
+            if user not in self.tokens:
+                raise github_watch.WatchFailure("gh exited 1: no such account")
+            return self.tokens[user] + "\n"
+        if argv[0] == "api":
+            return self.owners.get(token, "someone-else") + "\n"
         return json.dumps(self.pr if argv[0] == "pr" else self.issue)
+
+    def views(self):
+        return [a for a, _ in self.calls if a[0] in ("pr", "issue")]
 
 
 class Fixture(unittest.TestCase):
@@ -180,10 +195,10 @@ class BaselineTest(Fixture):
 
     def test_gh_called_with_documented_arguments(self):
         self.run_once()
-        self.assertEqual(self.gh.calls[0], [
+        self.assertEqual(self.gh.calls[0][0], [
             "pr", "view", "66", "-R", "acme/widgets", "--json",
             "state,reviewDecision,reviews,comments,mergedAt,closedAt,url,title"])
-        self.assertEqual(self.gh.calls[1], [
+        self.assertEqual(self.gh.calls[1][0], [
             "issue", "view", "65", "-R", "acme/widgets", "--json",
             "state,comments,closedAt,url,title"])
 
@@ -230,15 +245,31 @@ class ActivityTest(Fixture):
         self.assertEqual(issue_event["details"]["type"], "issue")
 
     def test_own_comment_and_bots_are_ignored(self):
+        # `gh --json` gives GraphQL logins: bots carry no `[bot]` suffix.
         self.gh.pr = pr(comments=[comment("c1", "me"), comment("c2", "ME"),
-                                  comment("c3", "dependabot[bot]")],
+                                  comment("c3", "dependabot")],
                         reviews=[review("r1", "me", "APPROVED"),
-                                 review("r2", "ci[bot]", "COMMENTED")])
+                                 review("r2", "github-actions", "COMMENTED"),
+                                 review("r4", "ci[bot]", "COMMENTED")])
+        self.gh.issue = issue(comments=[comment("c5", "codecov"),
+                                        comment("c6", "Dependabot[bot]")])
         self.assertEqual(self.run_once()["emitted"], 0)
         self.assertEqual(self.lines(), [])
         # ...and they are recorded as seen, so they never surface later.
         self.assertEqual(sorted(self.saved()["acme/widgets#pr66"]["seen"]),
-                         ["c1", "c2", "c3", "r1", "r2"])
+                         ["c1", "c2", "c3", "r1", "r2", "r4"])
+
+    def test_ignore_list_is_configurable_and_replaces_the_default(self):
+        self.gh.pr = pr(comments=[comment("c1", "renovate"),
+                                  comment("c2", "dependabot")])
+        self.assertEqual(self.run_once(ignore=["Renovate"])["emitted"], 1)
+        (event,) = self.lines()
+        self.assertIn("dependabot commented", event["title"])
+        self.assertNotIn("renovate", event["title"])
+
+    def test_empty_ignore_list_turns_the_defaults_off(self):
+        self.gh.pr = pr(comments=[comment("c1", "dependabot")])
+        self.assertEqual(self.run_once(ignore=[])["emitted"], 1)
 
     def test_changes_requested_review_emits(self):
         self.gh.pr = pr(decision="CHANGES_REQUESTED", reviews=[
@@ -249,11 +280,41 @@ class ActivityTest(Fixture):
         self.assertEqual(event["details"]["activity"][0]["excerpt"],
                          "Fix the race.")
 
-    def test_decision_change_alone_emits(self):
-        self.gh.pr = pr(decision="APPROVED")
+    def test_decision_change_needs_a_review_by_someone_else(self):
+        # moved by nothing new, by my own review, or by a bot's: not news
+        for index, batch in enumerate((
+                [], [review("r1", "me", "APPROVED")],
+                [review("r2", "github-actions", "APPROVED")])):
+            with self.subTest(batch=index):
+                self.gh.pr = pr(decision="APPROVED", reviews=batch)
+                self.assertEqual(self.run_once()["emitted"], 0)
+                self.gh.pr = pr()          # back to the baseline decision
+                self.run_once()
+        self.assertEqual(self.lines(), [])
+
+    def test_decision_change_with_a_review_by_someone_else_is_reported(self):
+        self.gh.pr = pr(decision="APPROVED", reviews=[
+            review("r1", "me", "APPROVED"), review("r2", "bob", "APPROVED")])
         self.assertEqual(self.run_once()["emitted"], 1)
-        self.assertIn("review decision none -> APPROVED",
-                      self.lines()[0]["title"])
+        title = self.lines()[0]["title"]
+        self.assertIn("review decision none -> APPROVED", title)
+        self.assertIn("bob reviewed: APPROVED", title)
+
+    def test_suppressed_decision_change_is_not_reported_later(self):
+        self.gh.pr = pr(decision="APPROVED",
+                        reviews=[review("r1", "me", "APPROVED")])
+        self.run_once()
+        self.assertEqual(self.run_once()["emitted"], 0)
+        self.assertEqual(self.saved()["acme/widgets#pr66"]["decision"],
+                         "APPROVED")
+
+    def test_excerpt_redacts_secrets_before_the_cut(self):
+        secret = "sk-ant-api03-" + "A1b2C3d4" * 6
+        self.gh.pr = pr(comments=[comment(
+            "c1", "alice", "x" * 180 + " token " + secret)])
+        self.run_once()
+        excerpt = self.lines()[0]["details"]["activity"][0]["excerpt"]
+        self.assertNotIn("A1b2C3d4", excerpt)
 
     def test_notify_on_filters_kinds_but_records_them_as_seen(self):
         self.gh.pr = pr(comments=[comment("c1", "alice")],
@@ -306,7 +367,7 @@ class DoneTest(Fixture):
         self.gh.calls.clear()
         report = self.run_once()
         self.assertEqual((report["emitted"], report["skipped_done"]), (0, 1))
-        self.assertEqual([c[0] for c in self.gh.calls], ["issue"])
+        self.assertEqual([a[0] for a in self.gh.views()], ["issue"])
         self.assertEqual(len(self.lines()), 1)
 
     def test_closed_issue_emits_once(self):
@@ -328,12 +389,16 @@ class DoneTest(Fixture):
             self.assertFalse((base / "state" / "events.jsonl").exists())
             self.gh.calls.clear()
             self.run_once(base=base)
-            self.assertEqual([c[0] for c in self.gh.calls], ["issue"])
+            self.assertEqual([a[0] for a in self.gh.views()], ["issue"])
 
     def test_repeated_decision_flip_keeps_distinct_events(self):
-        for decision in ("APPROVED", "CHANGES_REQUESTED", "APPROVED",
-                         "CHANGES_REQUESTED"):
-            self.gh.pr = pr(decision=decision)
+        reviews = []
+        for index, decision in enumerate((
+                "APPROVED", "CHANGES_REQUESTED", "APPROVED",
+                "CHANGES_REQUESTED")):
+            reviews.append(review(f"r{index}", "bob", decision,
+                                  at=f"2026-01-02T11:0{index}:00Z"))
+            self.gh.pr = pr(decision=decision, reviews=list(reviews))
             self.run_once()
         ids = [e["id"] for e in self.lines()]
         self.assertEqual(len(ids), 4)
@@ -360,10 +425,10 @@ class FailureTest(Fixture):
         self.gh.issue = issue(comments=[comment("c1", "alice")])
         real = self.gh.__call__
 
-        def flaky(argv):
+        def flaky(argv, token=None, timeout=None):
             if argv[0] == "pr":
                 raise github_watch.WatchFailure("boom")
-            return real(argv)
+            return real(argv, token, timeout)
         with mock.patch.object(github_watch, "_gh", flaky):
             with self.assertRaises(RuntimeError):
                 self.run_once()
@@ -382,7 +447,8 @@ class FailureTest(Fixture):
                     json.dumps(pr(comments=[{"author": {"login": "a"}}]))):
             with self.subTest(out=out):
                 with mock.patch.object(github_watch, "_gh",
-                                       lambda a, o=out: o):
+                                       lambda a, token=None, timeout=None,
+                                       o=out: o):
                     with self.assertRaises(RuntimeError):
                         self.run_once()
         self.assertEqual(self.lines(), [])
@@ -435,6 +501,186 @@ class GhProcessTest(unittest.TestCase):
         self.assertEqual(kwargs["env"]["GH_PROMPT_DISABLED"], "1")
         self.assertIn("timeout", kwargs)
 
+    def test_child_env_is_pinned_to_github_com_and_drops_the_rest(self):
+        done = subprocess.CompletedProcess([], 0, "{}", "")
+        inherited = {"PATH": "/bin", "HOME": "/nonexistent-home", "GH_TOKEN": "work",
+                     "GITHUB_TOKEN": "work", "GH_HOST": "ghe.example.com",
+                     "GH_CONFIG_DIR": "/elsewhere", "AWS_SECRET": "s"}
+        with mock.patch.dict(github_watch.os.environ, inherited, clear=True), \
+                mock.patch.object(github_watch.shell, "optional_bin",
+                                  return_value="/x/gh"), \
+                mock.patch.object(github_watch.subprocess, "run",
+                                  return_value=done) as run:
+            github_watch._gh(["pr", "view", "1"])
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["PATH"], "/bin")
+            self.assertEqual(env["HOME"], "/nonexistent-home")
+            self.assertEqual(env["GH_HOST"], "github.com")
+            for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR",
+                         "AWS_SECRET"):
+                self.assertNotIn(name, env)
+            github_watch._gh(["api", "user"], token="tok")
+            self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "tok")
+
+
+class AccountTest(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.gh.tokens = {"me": "tok-me"}
+        self.gh.owners = {"tok-me": "me"}
+
+    def test_account_token_is_used_only_for_the_item_calls(self):
+        self.run_once(account="me")
+        by_kind = {a[0]: t for a, t in self.gh.calls}
+        self.assertIsNone(by_kind["auth"])         # fetched without a token
+        self.assertEqual(by_kind["api"], "tok-me")
+        self.assertEqual(by_kind["pr"], "tok-me")
+        self.assertEqual(by_kind["issue"], "tok-me")
+        auth = next(a for a, _ in self.gh.calls if a[0] == "auth")
+        self.assertEqual(auth, ["auth", "token", "--hostname", "github.com",
+                                "--user", "me"])
+        # checked once per run, not per item
+        self.assertEqual(sum(1 for a, _ in self.gh.calls if a[0] == "api"), 1)
+
+    def test_without_account_no_token_is_passed(self):
+        self.run_once()
+        self.assertTrue(all(t is None for _, t in self.gh.calls))
+        self.assertFalse(any(a[0] in ("auth", "api") for a, _ in self.gh.calls))
+
+    def test_token_answering_as_another_login_fails_every_item(self):
+        self.run_once(account="me")        # baseline
+        before = github_watch.state_path(self.base, "gh-watch").read_text()
+        self.gh.owners = {"tok-me": "work-account"}
+        self.gh.pr = pr(comments=[comment("c1", "alice")])
+        self.gh.calls.clear()
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_once(account="me")
+        self.assertIn("belongs to", str(ctx.exception))
+        self.assertEqual(self.gh.views(), [])         # nothing was read
+        self.assertEqual(self.lines(), [])
+        self.assertEqual(
+            github_watch.state_path(self.base, "gh-watch").read_text(), before)
+
+    def test_login_match_ignores_case(self):
+        self.gh.owners = {"tok-me": "ME"}
+        self.assertEqual(self.run_once(account="me")["baselined"], 2)
+
+    def test_account_gh_does_not_know_is_a_failure(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_once(account="nobody")
+        self.assertIn("no such account", str(ctx.exception))
+        self.assertIsNone(self.saved())
+
+    def test_empty_token_is_a_failure(self):
+        self.gh.tokens = {"me": "  "}
+        with self.assertRaises(RuntimeError):
+            self.run_once(account="me")
+
+    def test_token_never_reaches_the_log_or_error(self):
+        self.gh.owners = {"tok-me": "other"}
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_once(account="me")
+        self.assertNotIn("tok-me", str(ctx.exception))
+
+    def test_validation(self):
+        for bad in ("", "a b", 5, "-x", ["me"]):
+            with self.subTest(account=bad):
+                self.assertTrue(any("maintenance.account" in p
+                                    for p in problems(account=bad)))
+        self.assertEqual(problems(account="me"), [])
+        for bad in ("dependabot", [1], ["a b"], ["ok", ""]):
+            with self.subTest(ignore=bad):
+                self.assertTrue(any("maintenance.ignore" in p
+                                    for p in problems(ignore=bad)))
+        self.assertEqual(problems(ignore=["renovate", "x[bot]"]), [])
+        self.assertEqual(problems(ignore=[]), [])
+
+
+class DeadlineTest(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.now = [0.0]
+        patch = mock.patch.object(github_watch, "_clock", lambda: self.now[0])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def slow(self, seconds):
+        real = self.gh.__call__
+
+        def call(argv, token=None, timeout=None):
+            self.now[0] += seconds
+            return real(argv, token, timeout)
+        return call
+
+    def test_items_not_reached_fail_and_keep_their_state(self):
+        self.run_once()                               # baseline, fast
+        self.gh.pr = pr(comments=[comment("c1", "alice")])
+        self.gh.issue = issue(comments=[comment("c2", "bob")])
+        with mock.patch.object(github_watch, "_gh", self.slow(125)):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.run_once()
+        # the PR was read (it took the whole budget); the issue was not reached
+        self.assertIn("run limit", str(ctx.exception))
+        self.assertEqual([e["details"]["type"] for e in self.lines()], ["pr"])
+        self.assertNotIn("c2", self.saved()["acme/widgets#issue65"]["seen"])
+        self.assertEqual(self.run_once()["emitted"], 1)   # next run: the issue
+
+    def test_each_call_is_bounded_by_what_is_left(self):
+        watch = [{"repo": "acme/widgets", "pr": n} for n in (1, 2, 3)]
+        self.run_once(watch=watch)                    # baseline, fast
+        self.gh.timeouts.clear()
+        with mock.patch.object(github_watch, "_gh", self.slow(70)):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.run_once(watch=watch)
+        self.assertIn("1 problem(s)", str(ctx.exception))
+        self.assertEqual(self.gh.timeouts, [github_watch.GH_TIMEOUT_S, 50])
+
+    def test_a_quick_run_is_unaffected(self):
+        self.now[0] = 0.0
+        self.assertEqual(self.run_once()["failed"], 0)
+
+
+class EpochTest(Fixture):
+    def event_ids(self):
+        return [e["id"] for e in self.lines()]
+
+    def test_epoch_is_created_with_the_state_and_kept(self):
+        self.run_once()
+        path = github_watch.state_path(self.base, "gh-watch")
+        epoch = json.loads(path.read_text())["epoch"]
+        self.assertRegex(epoch, "^[0-9a-f]{12}$")
+        self.gh.pr = pr(comments=[comment("c1", "alice")])
+        self.run_once()
+        self.assertEqual(json.loads(path.read_text())["epoch"], epoch)
+
+    def test_reset_state_cannot_reproduce_an_earlier_event_id(self):
+        self.run_once()
+        self.gh.pr = pr(comments=[comment("c1", "alice")])
+        self.run_once()                                # event 1, n=1
+        path = github_watch.state_path(self.base, "gh-watch")
+        old_epoch = json.loads(path.read_text())["epoch"]
+        path.unlink()                                  # state lost
+        self.gh.pr = pr()
+        self.run_once()                                # baseline again
+        self.gh.pr = pr(comments=[comment("c1", "alice")])
+        self.run_once()                                # same activity, n=1
+        ids = self.event_ids()
+        self.assertEqual(len(ids), 2)
+        self.assertNotEqual(ids[0], ids[1])
+        self.assertNotEqual(json.loads(path.read_text())["epoch"], old_epoch)
+
+    def test_a_repeat_within_one_epoch_has_the_same_id(self):
+        self.run_once()
+        self.gh.pr = pr(comments=[comment("c1", "alice")])
+        with mock.patch.object(github_watch, "save_state",
+                               side_effect=OSError("disk")):
+            with self.assertRaises(RuntimeError):
+                self.run_once()                        # emitted, not saved
+        self.run_once()                                # repeats it
+        ids = self.event_ids()
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(ids[0], ids[1])               # readers drop it
+
 
 class NoModelTest(unittest.TestCase):
     def test_kind_never_uses_the_claude_bridge(self):
@@ -463,6 +709,24 @@ class InboxRowTest(Fixture):
         texts = [t["text"] for t in item["thread"]]
         self.assertIn("commented: Looks odd", texts)
         self.assertIn("reviewed: CHANGES_REQUESTED: Fix it", texts)
+
+    def test_open_link_only_for_github_com(self):
+        self.run_once()
+        self.gh.pr = pr(comments=[comment("c1", "alice")])
+        self.run_once()
+        event = self.lines()[0]
+        for url, ok in (
+                ("https://github.com/acme/widgets/pull/66", True),
+                ("http://github.com/acme/widgets/pull/66", False),
+                ("https://evil.example/acme/widgets/pull/66", False),
+                ("https://github.com.evil.example/x", False),
+                ("https://github.com:8443/x", False),
+                ("https://ghe.example.com/acme/widgets/pull/66", False)):
+            with self.subTest(url=url):
+                changed = dict(event, details=dict(event["details"], url=url))
+                item = self.item(changed)
+                self.assertEqual(item["link"], url if ok else None)
+                self.assertEqual("open" in item["actions"], ok)
 
     def test_final_row_says_to_remove_the_entry(self):
         self.run_once()

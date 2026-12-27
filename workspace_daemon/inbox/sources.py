@@ -13,6 +13,7 @@ import threading
 import time
 from collections import namedtuple
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 from . import daemoncfg, invites
 from . import items as itm
@@ -212,6 +213,17 @@ GITHUB_LINES_MAX = 10
 GITHUB_URL_MAX = 500
 
 
+def _github_host(url):
+    """Whether `url` is an https link on github.com (nothing else is opened
+    from an event's text)."""
+    try:
+        parts = urlsplit(url)
+        return (parts.scheme == "https" and parts.hostname == "github.com"
+                and parts.port is None and parts.username is None)
+    except ValueError:
+        return False
+
+
 def _github_parts(event, details, ts):
     """gist, sender, where, thread and link of a `github` watch event."""
     repo = _text(details.get("repo"))
@@ -237,7 +249,7 @@ def _github_parts(event, details, ts):
                        "the routine YAML."})
     url = details.get("url")
     link = url if isinstance(url, str) and len(url) <= GITHUB_URL_MAX \
-        and itm.valid_link(url) else None
+        and itm.valid_link(url) and _github_host(url) else None
     sender = ", ".join(actors[:3]) or where
     return _text(event.get("title")) or where, sender, where, thread, link
 

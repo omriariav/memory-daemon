@@ -7,6 +7,12 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-27
+
+### Added
+
+- A `github` event (written by a `maintenance.kind: github` routine, which watches PRs and issues with `gh`) shows as an `other` row: `where` is `owner/repo#N`, the thread lists who did what with a plain excerpt of each new comment or review, and `open` goes to the PR or issue when its link is on github.com.
+
 ## [0.17.0] - 2026-12-27
 
 ### Added

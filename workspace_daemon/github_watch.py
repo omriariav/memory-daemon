@@ -22,7 +22,9 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
+import time
 from pathlib import Path
 
 from . import events as event_stream
@@ -35,6 +37,10 @@ SOURCE = "github"
 NOTIFY_VALUES = ("comment", "review", "state")
 MAX_WATCH = 30
 GH_TIMEOUT_S = 60
+RUN_DEADLINE_S = 120       # all items of one run together
+HOST = "github.com"
+# `gh --json` gives GraphQL logins, which carry no `[bot]` suffix.
+DEFAULT_IGNORE = ("github-actions", "dependabot", "codecov")
 EXCERPT_CHARS = 200
 MAX_ACTIVITY = 10          # activity lines kept in one event
 TITLE_MAX = 300
@@ -43,9 +49,14 @@ REPO_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.\.?$)[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}$"
 )
 LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
+IGNORE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$")
 PR_FIELDS = "state,reviewDecision,reviews,comments,mergedAt,closedAt,url,title"
 ISSUE_FIELDS = "state,comments,closedAt,url,title"
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+# Replaced by tests: the one clock the per-run deadline reads.
+_clock = time.monotonic
 
 
 class WatchFailure(RuntimeError):
@@ -58,6 +69,10 @@ def _is_posint(value):
 
 def notify_on(cfg):
     return list(cfg.get("notify_on", NOTIFY_VALUES))
+
+
+def ignore_list(cfg):
+    return [str(x).lower() for x in cfg.get("ignore", DEFAULT_IGNORE)]
 
 
 def item_key(entry):
@@ -126,6 +141,24 @@ def config_problems(rid, cfg):
                 f"{rid}: maintenance.notify_on must be a non-empty list of "
                 f"{', '.join(NOTIFY_VALUES)}"
             )
+    if "account" in cfg and (
+        not isinstance(cfg["account"], str)
+        or not LOGIN_RE.fullmatch(cfg["account"])
+    ):
+        problems.append(
+            f"{rid}: maintenance.account must be a GitHub login (the gh "
+            "account to read with)"
+        )
+    if "ignore" in cfg:
+        value = cfg["ignore"]
+        if not isinstance(value, list) or any(
+            not isinstance(v, str) or not IGNORE_RE.fullmatch(v)
+            for v in value
+        ):
+            problems.append(
+                f"{rid}: maintenance.ignore must be a list of GitHub logins "
+                "(bots and apps whose activity never notifies)"
+            )
     return problems
 
 
@@ -135,29 +168,41 @@ def state_path(base_dir, routine_id):
     return Path(base_dir) / "state" / "github-watch" / f"{routine_id}.json"
 
 
+def new_epoch():
+    return secrets.token_hex(6)
+
+
 def load_state(path):
-    """The saved items, or {} (a missing or damaged file re-baselines, never
-    backfills)."""
+    """(epoch, items). A missing or damaged file gives a new epoch and no
+    items: everything is baselined again, nothing is backfilled. The epoch is
+    mixed into every event id, so a reset state cannot reproduce the id of an
+    event written before it."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {}
+        return new_epoch(), {}
     except (OSError, ValueError) as exc:
         log(f"github_watch WARN state unreadable ({type(exc).__name__}); "
             "items are baselined again, nothing is backfilled")
-        return {}
-    items = data.get("items") if isinstance(data, dict) else None
+        return new_epoch(), {}
+    if not isinstance(data, dict):
+        return new_epoch(), {}
+    epoch = data.get("epoch")
+    if not isinstance(epoch, str) or not re.fullmatch(r"[0-9a-f]{12}", epoch):
+        epoch = new_epoch()
+    items = data.get("items")
     if not isinstance(items, dict):
-        return {}
-    return {k: v for k, v in items.items() if isinstance(v, dict)}
+        return epoch, {}
+    return epoch, {k: v for k, v in items.items() if isinstance(v, dict)}
 
 
-def save_state(path, items):
+def save_state(path, epoch, items):
     state.ensure_private_dir(path.parent)
     state.write_atomic(
         path,
-        json.dumps({"v": 1, "items": items}, ensure_ascii=False,
-                   sort_keys=True, allow_nan=False) + "\n",
+        json.dumps({"v": 1, "epoch": epoch, "items": items},
+                   ensure_ascii=False, sort_keys=True, allow_nan=False)
+        + "\n",
         mode=0o600,
     )
 
@@ -168,24 +213,32 @@ def _tail(text, chars=300):
     return redact_secrets(" ".join(str(text).split()))[-chars:]
 
 
-def _gh(argv):
+def _gh(argv, token=None, timeout=GH_TIMEOUT_S):
     """Run `gh` and return stdout. Raises WatchFailure on any problem.
 
-    The one place that starts a process, so tests replace it."""
+    The one place that starts a process, so tests replace it. The child gets
+    PATH and HOME only, on github.com, so an inherited GH_TOKEN, GH_HOST or
+    GH_CONFIG_DIR cannot pick another account; `token` (GH_TOKEN) is set only
+    for the calls that pass it.
+    """
     binary = shell.optional_bin("gh", "WORKSPACE_DAEMON_GH_BIN")
     if binary is None:
         raise WatchFailure(
             "gh not found (install the GitHub CLI or set "
             "WORKSPACE_DAEMON_GH_BIN)")
-    env = dict(os.environ, GH_PROMPT_DISABLED="1", NO_COLOR="1",
-               GH_NO_UPDATE_NOTIFIER="1")
+    env = {"PATH": os.environ.get("PATH", ""),
+           "HOME": os.environ.get("HOME", ""),
+           "GH_HOST": HOST, "GH_PROMPT_DISABLED": "1", "NO_COLOR": "1",
+           "GH_NO_UPDATE_NOTIFIER": "1"}
+    if token:
+        env["GH_TOKEN"] = token
     try:
         proc = subprocess.run(
             [binary, *argv], stdin=subprocess.DEVNULL, capture_output=True,
-            text=True, timeout=GH_TIMEOUT_S, env=env,
+            text=True, timeout=timeout, env=env,
         )
     except subprocess.TimeoutExpired:
-        raise WatchFailure(f"gh timed out after {GH_TIMEOUT_S}s") from None
+        raise WatchFailure(f"gh timed out after {timeout:g}s") from None
     except OSError as exc:
         raise WatchFailure(f"cannot start gh: {exc}") from None
     if proc.returncode != 0:
@@ -194,7 +247,25 @@ def _gh(argv):
     return proc.stdout
 
 
-def fetch(entry):
+def account_token(account, timeout=GH_TIMEOUT_S):
+    """The token of the named gh account, checked to belong to it.
+
+    Raises WatchFailure when gh has no such account or the token answers as
+    another login. The token is never logged.
+    """
+    token = _gh(["auth", "token", "--hostname", HOST, "--user", account],
+                timeout=timeout).strip()
+    if not token:
+        raise WatchFailure(f"gh has no token for account {account}")
+    login = _gh(["api", "user", "--jq", ".login"], token=token,
+                timeout=timeout).strip()
+    if login.lower() != account.lower():
+        raise WatchFailure(
+            f"token for account {account} belongs to {_line(login, 64)!r}")
+    return token
+
+
+def fetch(entry, token=None, timeout=GH_TIMEOUT_S):
     """The raw gh JSON of one watched item (a dict)."""
     if "pr" in entry:
         argv = ["pr", "view", str(entry["pr"]), "-R", entry["repo"],
@@ -202,7 +273,7 @@ def fetch(entry):
     else:
         argv = ["issue", "view", str(entry["issue"]), "-R", entry["repo"],
                 "--json", ISSUE_FIELDS]
-    out = _gh(argv)
+    out = _gh(argv, token=token, timeout=timeout)
     try:
         data = json.loads(out)
     except ValueError:
@@ -262,9 +333,11 @@ def observe(data):
                 entry["state"] = _line(row.get("state"), 32)
             store.append(entry)
     decision = data.get("reviewDecision")
+    if not _line(state_value, 32):
+        raise WatchFailure("gh output has no state")
     return {
-        "state": state_value.upper(),
-        "decision": decision if isinstance(decision, str) else "",
+        "state": _line(state_value, 32).upper(),
+        "decision": _line(decision, 32) if isinstance(decision, str) else "",
         "title": _line(data.get("title"), 200),
         "url": data.get("url") if isinstance(data.get("url"), str) else "",
         "comments": comments, "reviews": reviews,
@@ -273,18 +346,20 @@ def observe(data):
 
 # --- the decision -----------------------------------------------------------
 
-def ignorable(login, owner):
-    """Own activity and bots never notify."""
+def ignorable(login, owner, ignore=DEFAULT_IGNORE):
+    """Own activity, bots and the `ignore` logins never notify."""
     low = login.lower()
-    return low == owner.lower() or low.endswith("[bot]")
+    bare = low[:-5] if low.endswith("[bot]") else low
+    return (low == owner.lower() or low.endswith("[bot]")
+            or low in ignore or bare in ignore)
 
 
-def evaluate(prev, obs, owner, notify):
+def evaluate(prev, obs, owner, notify, ignore=DEFAULT_IGNORE):
     """Compare one observation with the saved state of the item.
 
     Returns (new_state, activity, baseline). `activity` is a list of
-    {"who", "what", "at", "excerpt"} ordered by time; empty means nothing to
-    report. `baseline` is True on the first sight of the item.
+    {"who", "what", "at", "excerpt", "id"} ordered by time; empty means
+    nothing to report. `baseline` is True on the first sight of the item.
     """
     ids = {c["id"] for c in obs["comments"]} | {r["id"] for r in obs["reviews"]}
     if prev is None:
@@ -295,18 +370,18 @@ def evaluate(prev, obs, owner, notify):
     activity = []
     if "comment" in notify:
         for c in obs["comments"]:
-            if c["id"] not in seen and not ignorable(c["who"], owner):
+            if c["id"] not in seen and not ignorable(c["who"], owner, ignore):
                 activity.append({
                     "who": c["who"], "what": "commented", "at": c["at"],
-                    "excerpt": _line(c["body"], EXCERPT_CHARS), "id": c["id"]})
+                    "excerpt": _excerpt(c["body"]), "id": c["id"]})
+    new_reviews = [r for r in obs["reviews"] if r["id"] not in seen
+                   and not ignorable(r["who"], owner, ignore)]
     if "review" in notify:
-        for r in obs["reviews"]:
-            if r["id"] not in seen and not ignorable(r["who"], owner):
-                activity.append({
-                    "who": r["who"],
-                    "what": "reviewed: " + (r.get("state") or "COMMENTED"),
-                    "at": r["at"],
-                    "excerpt": _line(r["body"], EXCERPT_CHARS), "id": r["id"]})
+        for r in new_reviews:
+            activity.append({
+                "who": r["who"],
+                "what": "reviewed: " + (r.get("state") or "COMMENTED"),
+                "at": r["at"], "excerpt": _excerpt(r["body"]), "id": r["id"]})
     activity.sort(key=lambda a: a["at"])
     terminal = obs["state"] in TERMINAL
     if "state" in notify:
@@ -318,7 +393,9 @@ def evaluate(prev, obs, owner, notify):
             activity.append({"who": "", "what": word, "at": "",
                              "excerpt": "", "id": f"state:{obs['state']}"})
         old_decision = str(prev.get("decision") or "")
-        if obs["decision"] != old_decision:
+        # A decision that moved because of your own review (or a bot's) is
+        # not news: report it only with a new review by someone else.
+        if obs["decision"] != old_decision and new_reviews:
             activity.append({
                 "who": "",
                 "what": "review decision "
@@ -331,6 +408,12 @@ def evaluate(prev, obs, owner, notify):
            # (a decision that flips back and forth) apart.
            "n": int(prev.get("n") or 0) + (1 if activity else 0)}
     return new, activity, False
+
+
+def _excerpt(body):
+    """A plain one-line excerpt. Secrets are redacted before the cut, so a
+    token that straddles the limit is not left half visible."""
+    return _line(redact_secrets(body), EXCERPT_CHARS)
 
 
 def summarize(activity):
@@ -352,12 +435,13 @@ def summarize(activity):
     return "; ".join(parts)
 
 
-def build_event(routine_id, entry, obs, activity, final, seq):
+def build_event(routine_id, entry, obs, activity, final, seq, epoch):
     repo = entry["repo"]
     kind = "pr" if "pr" in entry else "issue"
     number = entry.get("pr") or entry.get("issue")
     digest = hashlib.sha256(
-        (f"{seq}|" + "|".join(sorted(a["id"] for a in activity))).encode()
+        (f"{epoch}|{seq}|" + "|".join(sorted(a["id"] for a in activity))
+         ).encode()
     ).hexdigest()[:12]
     summary = summarize(activity)
     if final:
@@ -384,16 +468,28 @@ def build_event(routine_id, entry, obs, activity, final, seq):
 
 def run(cfg, base_dir, dry_run=False, routine_id=None):
     """Read every watched item and emit what is new. Raises RuntimeError at
-    the end when any item could not be read (the others were handled)."""
+    the end when any item could not be read (the others were handled).
+
+    The whole run has RUN_DEADLINE_S: items not reached in time count as
+    failures and keep their state, to be read next run.
+    """
+    started = _clock()
     owner = cfg["self"]
     notify = notify_on(cfg)
+    ignore = ignore_list(cfg)
+    account = cfg.get("account")
     path = state_path(base_dir, routine_id)
-    items = load_state(path)
+    epoch, items = load_state(path)
     wanted = {item_key(e) for e in cfg["watch"]}
     items = {k: v for k, v in items.items() if k in wanted}
     report = {"items": len(cfg["watch"]), "emitted": 0, "baselined": 0,
               "skipped_done": 0, "failed": 0, "dry_run": dry_run}
     failures = []
+    token, token_error = None, None
+
+    def remaining():
+        return RUN_DEADLINE_S - (_clock() - started)
+
     for entry in cfg["watch"]:
         key = item_key(entry)
         prev = items.get(key)
@@ -401,14 +497,27 @@ def run(cfg, base_dir, dry_run=False, routine_id=None):
             report["skipped_done"] += 1
             continue
         try:
-            obs = observe(fetch(entry))
+            if remaining() < 1:
+                raise WatchFailure(
+                    f"not reached within the {RUN_DEADLINE_S}s run limit")
+            if account and token is None and token_error is None:
+                try:
+                    token = account_token(
+                        account, timeout=min(GH_TIMEOUT_S, remaining()))
+                except WatchFailure as exc:
+                    token_error = str(exc)
+            if token_error:
+                raise WatchFailure(f"account {account}: {token_error}")
+            obs = observe(fetch(
+                entry, token=token,
+                timeout=max(1.0, min(GH_TIMEOUT_S, remaining()))))
         except WatchFailure as exc:
             report["failed"] += 1
             failures.append(f"{key}: {exc}")
             log(f"routine={routine_id} maintenance={KIND} WARN {key}: {exc}; "
                 "state unchanged")
             continue
-        new, activity, baseline = evaluate(prev, obs, owner, notify)
+        new, activity, baseline = evaluate(prev, obs, owner, notify, ignore)
         if baseline:
             report["baselined"] += 1
             note = " (already finished: not polled again)" if new["done"] \
@@ -417,7 +526,7 @@ def run(cfg, base_dir, dry_run=False, routine_id=None):
                 f"recorded{note}" + (" [dry run: not saved]" if dry_run else ""))
         elif activity:
             event = build_event(routine_id, entry, obs, activity,
-                                new["done"], new["n"])
+                                new["done"], new["n"], epoch)
             if dry_run:
                 log(f"routine={routine_id} maintenance={KIND} would emit "
                     + json.dumps(event, ensure_ascii=False, sort_keys=True))
@@ -435,7 +544,7 @@ def run(cfg, base_dir, dry_run=False, routine_id=None):
             continue
         items[key] = new
         try:
-            save_state(path, items)
+            save_state(path, epoch, items)
         except OSError as exc:
             failures.append(f"{key}: state not saved: {exc}")
             report["failed"] += 1

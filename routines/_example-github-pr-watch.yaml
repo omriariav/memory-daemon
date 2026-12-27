@@ -17,6 +17,10 @@
 # that item's state unchanged, emits nothing for it and fails the run, so
 # `status` and the failure alerts report it like any maintenance failure.
 #
+# One run has 120 s in all; items not reached count as failures and are read
+# next run. A review-decision change is reported only with a new review by
+# someone else.
+#
 # State: state/github-watch/<routine id>.json (mode 0600).
 #
 # Scheduling: runs in the `maintenance` tick group, under the same lock as
@@ -34,6 +38,12 @@ maintenance:
   kind: github
   # Your GitHub login: your own activity never notifies.
   self: example-user
+  # Optional. The gh account to read with (its token is checked to belong to
+  # this login). Without it, whichever account `gh` has active is used.
+  # account: example-user
+  # Optional. Logins whose activity never notifies. `gh --json` reports bots
+  # without the [bot] suffix, so list them. Default: the three below.
+  # ignore: [github-actions, dependabot, codecov]
   # Each entry: repo (owner/name) and exactly one of pr or issue (a number).
   watch:
     - {repo: example-org/example-repo, pr: 66}

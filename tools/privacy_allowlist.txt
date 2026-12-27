@@ -24,6 +24,8 @@ workspace_daemon/status.py :: CONNECTOR
 workspace_daemon/memory_sink.py :: GUARDRAILS
 workspace_daemon/fibery_tasks_outbound.py :: UNCONFIRMED
 tests/test_comms_inbox.py :: USLACKBOT
+tests/test_github_watch.py :: COMMENTED
+workspace_daemon/github_watch.py :: COMMENTED
 workspace_daemon/comms_inbox.py :: USLACKBOT
 
 # Public service senders and invented addresses in docs and fixtures

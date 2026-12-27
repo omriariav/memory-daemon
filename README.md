@@ -4755,6 +4755,8 @@ schedule:
 maintenance:
   kind: github
   self: your-github-login          # your own activity is ignored
+  account: your-github-login       # optional: the gh account to read with
+  ignore: [github-actions, dependabot, codecov]   # optional; this is the default
   watch:
     - {repo: example-org/example-repo, pr: 66}
     - {repo: example-org/example-repo, issue: 65}
@@ -4762,15 +4764,31 @@ maintenance:
 ```
 
 Validation: `repo` is `owner/name`, each entry has exactly one of `pr` or
-`issue` (a positive integer), `self` is required, at most 30 entries.
+`issue` (a positive integer), `self` is required, `account` and each `ignore`
+entry must be a GitHub login, at most 30 entries.
 
 Each run calls `gh pr view N -R repo --json state,reviewDecision,reviews,comments,mergedAt,closedAt,url,title`
 (`gh issue view` for issues). Install `gh` and run `gh auth login`; under
 launchd set `WORKSPACE_DAEMON_GH_BIN` if `gh` is not on its PATH (the Homebrew
 prefixes are tried). Activity is a new comment (`comment`), a new review
 (`review`), or a state or review-decision change (`state`). Comments and
-reviews by `self` and by logins ending in `[bot]` are ignored.
+reviews by `self`, by logins ending in `[bot]` and by the `ignore` logins are
+ignored. `gh --json` reports bots without the `[bot]` suffix, so `ignore`
+names them (default `github-actions`, `dependabot`, `codecov`; setting it
+replaces the default, `[]` turns it off). A review-decision change is reported
+only together with a new review by someone else, so one caused by your own
+review (or a bot's) is not news.
 
+- **Account.** `gh` runs with only `PATH`, `HOME` and `GH_HOST=github.com`, so
+  an inherited `GH_TOKEN`, `GH_HOST` or `GH_CONFIG_DIR` never picks the
+  account; without `account` it is the one `gh` has active. With `account:
+  <login>` each run takes that account's token (`gh auth token --user`), checks
+  with `gh api user` that it answers as that login, and sets `GH_TOKEN` for
+  the item reads only. A missing account, an empty token or a different login
+  fails every item (state unchanged, nothing emitted). The token is never
+  logged.
+- **Time limit.** One run has 120 s in all (each `gh` call at most 60 s, and at
+  most what is left). Items not reached count as failures and keep their state.
 - **Baseline.** The first run of an item records what is there and emits
   nothing. An item added to the YAML later is baselined alone.
 - **Event.** One line in `state/events.jsonl`: `source` `github`, `kind`
@@ -4784,14 +4802,15 @@ reviews by `self` and by logins ending in `[bot]` are ignored.
 - **Done.** After MERGED or CLOSED is reported once, the item is marked done in
   state and not polled again; the row says to remove it from the YAML. If
   `state` is not in `notify_on`, it stops quietly (one log line).
-- **Failure.** gh missing, not logged in, network error, a timeout (60 s per
-  call), a non-zero exit or unexpected output logs a warning, leaves that
+- **Failure.** gh missing, not logged in, network error, a timeout, a non-zero exit or unexpected output logs a warning, leaves that
   item's state unchanged and emits nothing for it; the other items are still
   handled, then the run fails like any maintenance failure, so `status` and the
   alert streaks report repeated failures.
 - **State.** `state/github-watch/<routine id>.json` (mode 0600): per item the
-  seen comment and review ids, the last state and review decision, and `done`.
-  A damaged file re-baselines (no backfill). `run --dry-run` logs what would be
+  seen comment and review ids, the last state and review decision, and `done`,
+  plus a random `epoch` made when the file is first written or reset and mixed
+  into every event id, so a reset cannot repeat an old event id. A damaged file
+  re-baselines (no backfill). `run --dry-run` logs what would be
   emitted and writes nothing.
 
 It runs in the `maintenance` tick group, under the `external-events` lock.

@@ -31,7 +31,7 @@ VALID_MAINTENANCE_KINDS = {
     "slack_discovery", "external_events", "github",
 }
 MAINTENANCE_ALLOWED_KEYS = {
-    "github": {"kind", "watch", "self", "notify_on"},
+    "github": {"kind", "watch", "self", "notify_on", "account", "ignore"},
     "external_events": {
         "kind", "command", "source", "timeout_s", "max_events", "env",
     },
