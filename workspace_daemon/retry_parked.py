@@ -350,15 +350,27 @@ def replaying_rows(entries, routine=None):
     return rows
 
 
-def paced(entries, ids):
+def paced(entries, ids, routines=None):
     """The most of these ids that one source of one routine offers from the
-    ledger, which a run does for at most replay.MAX_PER_RUN per source."""
+    ledger, which a run does for at most replay.MAX_PER_RUN per source.
+
+    With `routines` (by id) a row counts for the first configured source of
+    its routine that would offer it; a row no source is found for, or any row
+    without them, counts for its routine and source kind together."""
     counts = {}
     for item_id in ids:
         entry = entries.get(item_id) or {}
         kind = entry.get("source_kind")
         if kind in runner.REPLAY_SOURCES:
             key = (entry.get("rule_id"), kind)
+            routine = (routines or {}).get(entry.get("rule_id"))
+            for index, source in enumerate(
+                    config.sources(routine) if routine else ()):
+                if (source.get("kind") == kind
+                        and runner.REPLAY_SOURCES[kind].replay_refusal(
+                            source, item_id, entry) is None):
+                    key += (index,)
+                    break
             counts[key] = counts.get(key, 0) + 1
     return max(counts.values(), default=0)
 
@@ -552,13 +564,17 @@ def is_unparseable(entry):
     return (
         isinstance(entry, dict)
         and entry.get("slack_mcp") == "unreadable"
-        and entry.get("reason") == "unparseable"
+        and entry.get("reason") in ("unparseable", slack_mcp.HELD_REASON)
     )
 
 
 def old_reading(entry):
     """Written before the current thread reading: no `parser_version`, or an
-    older one. A row the current reading judged is not retried."""
+    older one, or held for good (`slack_mcp.HELD_REASON`: it may have been
+    the format, not the thread, so any reading may retry it). A row the
+    current reading judged is not retried."""
+    if entry.get("reason") == slack_mcp.HELD_REASON:
+        return True
     version = entry.get("parser_version")
     return not isinstance(version, int) or version < slack_mcp.THREAD_PARSER_VERSION
 

@@ -713,8 +713,9 @@ def _current_text(item, event, key, recovery, now, rules, gmail_account):
     message, details = current
     old = event.get("details") if isinstance(event.get("details"), dict) \
         else {}
-    newer = dict(event, title=message, details=dict(old, **details, key=key))
     try:
+        newer = dict(event, title=message,
+                     details={**old, **details, "key": key})
         reworded = event_to_item(newer, now, rules, gmail_account)
     except (itm.ItemError, TypeError, ValueError):
         return item, event

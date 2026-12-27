@@ -7,9 +7,12 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-27
+
 ### Added
 
 - A `new-builtin:` alert (the daemon's one alert for "Claude Code added a built-in tool; Claude routines are paused") is urgent by default, and its cause reads "Claude Code added a built-in tool" in the alert thread, the Health view and the health strip.
+- **`retry-unparseable` also retries threads recorded as `held`.** A Slack thread or DM session that is held run after run (a thread read that does not parse, beside threads that do) is recorded as unreadable with the reason `held` only after 24 such runs and 72 hours since the first, and only runs that had a thread parse count. A format change that stops every thread parsing records nothing. `retry-unparseable` picks `held` rows whatever the parser version.
 
 ### Fixed
 
@@ -21,6 +24,7 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
   - with a dialog open (the help, a confirmation), a reply landing on top left the reader where they were, under a pane that had grown: the correction ran before the layout of the screen below the dialog and saw no growth;
   - a thread in fixed order (an alert's labelled entries, `meta.thread_fixed`) is drawn top-down in either thread order, so a new entry lands at the bottom: it was shifted as if the entry had landed on top;
   - a resize of the terminal re-wraps the thread, and the whole change in height was added to the scroll position as if it were a new message (row 10 became row 132 in one case). A change of width no longer counts as growth: the reader stays on the same row.
+- **A reworded active alert row no longer fails when the daemon's details carry a `key`.** The inbox merged the daemon's current alert text into the event's details with a call that raised on a repeated `key`, outside the guard that falls back to the event's own text. The merge is now inside the guard and takes the alert's key last.
 
 ### Changed
 

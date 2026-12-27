@@ -449,7 +449,10 @@ class ThreadParseTest(SessionCase):
             with self.assertRaises(claude_bridge.BridgeError):
                 self.fetch(candidate, channels)
         self.assertEqual(dict(store), {})
-        self.assertEqual(slack_mcp._load_attempts(), {})
+        self.assertEqual(
+            {k: (v["n"], v["held"])
+             for k, v in slack_mcp._load_attempts().items()},
+            {c["id"]: (0, 0) for c in listing})
 
     DM3 = "D0EXAMPLE06"
 
@@ -481,9 +484,53 @@ class ThreadParseTest(SessionCase):
         for channel in (DM, self.DM2):
             with self.assertRaisesRegex(slack_mcp.SlackMcpError, "held"):
                 self.fetch(by_channel[channel], channels)
-        # held: nothing recorded, nobody charged
+        # held: nothing recorded, no read attempt charged, the first hold noted
         self.assertEqual(dict(store), {})
-        self.assertEqual(slack_mcp._load_attempts(), {})
+        self.assertEqual(
+            {k: (v["n"], v["held"], bool(v["held_first"]))
+             for k, v in slack_mcp._load_attempts().items()},
+            {by_channel[c]["id"]: (0, 0, True) for c in (DM, self.DM2)})
+
+    def held_runs(self, runs, evidence):
+        """Hourly runs in which two threaded sessions are held beside a good
+        one. `evidence`: some other thread parsed in each run."""
+        clock = [slack_mcp._now()]
+        patcher = mock.patch.object(slack_mcp, "_now", lambda: clock[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
+        by_channel, channels = self.mixed()
+        store = _Ledger()
+        for run in range(1, runs + 1):
+            clock[0] += 3600
+            if evidence:
+                slack_mcp._note_parse_ok()
+            if run > 1:
+                by_channel, channels = self.listing_again(
+                    channels, bootstrap="30d")
+            for candidate in by_channel.values():
+                candidate["raw"]["_batch"]["processed"] = store
+            self.fetch(by_channel[self.DM3], channels)
+            for channel in (DM, self.DM2):
+                with self.assertRaises(slack_mcp.SlackMcpError):
+                    self.fetch(by_channel[channel], channels)
+            yield run, by_channel, store
+
+    def test_a_session_held_beside_working_reads_is_recorded_unreadable(self):
+        """Two permanently bad threaded sessions must not hold their queries
+        for ever, once both limits are reached."""
+        for run, by_channel, store in self.held_runs(73, True):
+            self.assertEqual(len(store), 2 if run == 73 else 0, run)
+        for channel in (DM, self.DM2):
+            row = store[by_channel[channel]["id"]]
+            self.assertEqual(
+                (row["slack_mcp"], row["reason"]), ("unreadable", "held"))
+
+    def test_sessions_held_while_no_thread_parses_are_never_recorded(self):
+        for _run, _by_channel, store in self.held_runs(100, False):
+            self.assertEqual(len(store), 0)
+        self.assertEqual(
+            {v["held"] for v in slack_mcp._load_attempts().values()}, {0})
 
     def test_held_sessions_are_read_again_and_captured_once_they_parse(self):
         self.connector.thread = lambda a: json.dumps({"messages": "garbage"})
@@ -499,12 +546,12 @@ class ThreadParseTest(SessionCase):
         item = self.fetch(by_channel[DM], channels)
         self.assertIn("a reply in the thread", item["body"])
 
-    def listing_again(self, channels):
+    def listing_again(self, channels, **over):
         later = [h for c in (DM, self.DM2)
                  for h in (dm_hit(100, replies=1, ch=c), dm_hit(220, ch=c),
                            dm_hit(300, root=ts_at(100), ch=c))]
         later += [dm_hit(220, ch=self.DM3)]
-        out = self.listing(later, channels=channels)
+        out = self.listing(later, channels=channels, **over)
         return {c["raw"]["channel"]: c for c in out}, channels
 
     def test_a_threaded_session_that_fails_beside_one_that_parsed_is_charged(self):

@@ -419,6 +419,19 @@ class CoveringAlertTest(unittest.TestCase):
         self.assertEqual(item["section"], "urgent")
         self.assertEqual(itm.validate_item(item), [])
 
+    def test_details_that_carry_the_key_do_not_break_the_row(self):
+        self.events([self.builtin_event(2)])
+        self.active({BUILTIN: iso(-2)})
+        self.record({"active": {
+            "key": BUILTIN,
+            "message": "Claude Code added built-in OtherTool" + PAUSED,
+            "details": {"key": BUILTIN, "cause": "new_builtin",
+                        "tools": ["OtherTool"], "since": iso(-2),
+                        "remedy": "review it"}}})
+        item = self.load()[BUILTIN]
+        self.assertEqual(item["gist"],
+                         "Claude Code added built-in OtherTool" + PAUSED)
+
     def test_a_row_with_no_event_gets_the_daemons_text(self):
         # the key of an earlier version was renamed: no event carries this one
         self.active({BUILTIN: iso(-2)})

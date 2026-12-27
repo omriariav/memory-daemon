@@ -19,7 +19,7 @@ import test_gmail_mcp as g
 import test_slack_dm_sessions as dm
 import test_slack_mcp as s
 from workspace_daemon import (
-    claude_bridge, gmail_mcp, memory_sink, replay, retry_parked, runner,
+    claude_bridge, config, gmail_mcp, memory_sink, replay, retry_parked, runner,
     slack_mcp, slack_source, state,
 )
 
@@ -474,20 +474,21 @@ class SlackReplayTest(SlackCase):
         self.run_once(spec)
         self.assertEqual(self.captured_in_last_run(), [])
 
-    def check_parked_as_unlisted(self, logged):
+    def check_parked_as_unlisted(self, logged, reason=runner.UNLISTED_REASON):
         row = self.ledger()[ITEM_ID]
         self.assertEqual(row["memory"], runner.MEMORY_PARKED)
-        self.assertEqual(row["memory_parked_reason"], runner.UNLISTED_REASON)
+        self.assertEqual(row["memory_parked_reason"], reason)
         self.assertEqual(row["memory_parked_error"], "store refused this one")
         for key in ("memory_error", "memory_retry_requested_at", replay.MARK):
             self.assertNotIn(key, row)
         self.assertIn(replay.FIELD, row)
         self.assertEqual(
-            sum(runner.UNLISTED_REASON in line for line in logged), 1, logged)
+            sum(f"({reason}:" in line for line in logged), 1, logged)
 
     def test_a_marked_row_of_a_removed_channel_is_parked_again(self):
-        for gone in ({"channels": [s.CHAN2]},
-                     {"exclude_channels": [s.CHAN]}):
+        for gone, reason in (({"channels": [s.CHAN2]}, runner.UNLISTED_REASON),
+                             ({"exclude_channels": [s.CHAN]},
+                              runner.EXCLUDED_REASON)):
             with self.subTest(gone=gone):
                 self.setUp()
                 spec, other = self.spec(), self.spec(**gone)
@@ -499,13 +500,62 @@ class SlackReplayTest(SlackCase):
                     self.run_once(other)
                     self.run_once(other)  # said once, not on every run
                 self.assertEqual(self.captured_in_last_run(), [])
-                self.check_parked_as_unlisted(logged)
+                self.check_parked_as_unlisted(logged, reason)
                 with self.assertRaises(retry_parked.RetryRefused):
                     self.retry(other, ITEM_ID)
                 # The channel is back: it can be asked for again.
                 self.retry(spec, ITEM_ID)
                 self.run_once(spec)
                 self.assertEqual(self.captured_in_last_run(), [ITEM_ID])
+
+    def test_a_marked_row_of_a_deleted_routine_is_parked(self):
+        spec = self.spec()
+        self.park(spec, ITEM_ID)
+        self.retry(spec, ITEM_ID)
+        other = dict(self.spec(), id="another-routine")
+        other["source"] = dict(other["source"], channels=[s.CHAN2])
+        logged = []
+        with mock.patch.object(runner, "log", logged.append):
+            self.run_once(other)  # `spec`'s routine is gone from the config
+        self.assertEqual(self.captured_in_last_run(), [])
+        row = self.ledger()[ITEM_ID]
+        self.assertEqual(row["memory"], runner.MEMORY_PARKED)
+        self.assertEqual(row["memory_parked_reason"],
+                         runner.ROUTINE_GONE_REASON)
+        for key in ("memory_error", replay.MARK):
+            self.assertNotIn(key, row)
+        self.assertEqual(
+            sum(f"({runner.ROUTINE_GONE_REASON}:" in line
+                for line in logged), 1, logged)
+        self.run_once(other)  # parked: said once, not again
+        self.assertEqual(self.ledger()[ITEM_ID], row)
+
+    def test_a_routine_file_discovery_skipped_parks_nothing_as_deleted(self):
+        spec = self.spec()
+        self.park(spec, ITEM_ID)
+        self.retry(spec, ITEM_ID)
+        other = dict(self.spec(), id="another-routine")
+        other["source"] = dict(other["source"], channels=[s.CHAN2])
+        directory = config.routines_dir(self.base)
+        directory.mkdir(parents=True, exist_ok=True)
+        empty = directory / "slack-mcp-test.yaml"  # emptied: discover skips it
+        empty.write_text("")
+        self.run_once(other)
+        row = self.ledger()[ITEM_ID]
+        self.assertNotIn("memory_parked_reason", row)
+        self.assertIn(replay.MARK, row)
+        empty.unlink()  # now the routine is really gone
+        self.run_once(other)
+        self.assertEqual(self.ledger()[ITEM_ID]["memory_parked_reason"],
+                         runner.ROUTINE_GONE_REASON)
+
+    def test_a_marked_row_of_a_disabled_routine_is_left_alone(self):
+        spec = self.spec()
+        self.park(spec, ITEM_ID)
+        self.retry(spec, ITEM_ID)
+        before = self.ledger()[ITEM_ID]
+        self.run_once(dict(spec, enabled=False))
+        self.assertEqual(self.ledger()[ITEM_ID], before)
 
     def test_a_dry_run_parks_no_unlisted_row(self):
         spec = self.spec()
@@ -596,6 +646,28 @@ class SlackReplayTest(SlackCase):
             code, out, _ = self.run_cli(spec, "--all", "--yes")
         self.assertEqual(code, 0)
         self.assertIn(said, out)
+
+    def test_the_cap_is_counted_per_configured_source_when_they_are_known(
+            self):
+        spec = self.spec()
+        second = dict(spec["source"], channels=[s.CHAN2])
+        spec["sources"] = [spec.pop("source"), second]
+        ledger = {}
+        for n, channel in ((1, s.CHAN), (2, s.CHAN), (3, s.CHAN2)):
+            item_id = f"slack:{channel}:{n}.000100@{n}.000100"
+            ledger[item_id] = {
+                "rule_id": self.RID, "source_kind": "slack_mcp",
+                replay.FIELD: {
+                    "v": replay.VERSION, "channel": channel,
+                    "root": f"{n}.000100", "cursors": {}}}
+        routines = {self.RID: spec}
+        with mock.patch.object(
+                slack_mcp, "replay_refusal",
+                lambda source, item_id, entry: None
+                if f":{source['channels'][0]}:" in item_id else "no"):
+            self.assertEqual(retry_parked.paced(ledger, list(ledger)), 3)
+            self.assertEqual(
+                retry_parked.paced(ledger, list(ledger), routines), 2)
 
     def test_the_cap_is_counted_per_source(self):
         rows = {f"{kind}{n}": {"rule_id": rid, "source_kind": kind}

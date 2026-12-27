@@ -220,6 +220,14 @@ class PlanTest(unittest.TestCase):
         entries = {ORD_NEW: row(parser_version="x")}
         self.assertEqual(plan(entries)["ordinary"], [ORD_NEW])
 
+    def test_a_held_row_is_chosen_whatever_its_parser_version(self):
+        current = slack_mcp.THREAD_PARSER_VERSION
+        entries = {
+            ORD_NEW: row(slack_mcp.HELD_REASON, parser_version=current),
+            ORD_V2: row(parser_version=current),
+        }
+        self.assertEqual(plan(entries)["ordinary"], [ORD_NEW])
+
     def test_a_save_older_than_the_look_back_is_kept_and_reported(self):
         found = plan()
         self.assertEqual(found["saved_stale"], [SAVED_STALE])
