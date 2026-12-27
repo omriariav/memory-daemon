@@ -61,8 +61,9 @@ class FakeGh:
         self.issue = issue()
         self.error = None      # a WatchFailure message for every call
         self.calls = []
-        self.tokens = {}       # account -> token (what `gh auth token` gives)
-        self.owners = {}       # token -> login it answers as
+        # account -> token (what `gh auth token` gives); token -> its login
+        self.tokens = {"me": "tok-me"}
+        self.owners = {"tok-me": "me"}
         self.timeouts = []
 
     def __call__(self, argv, token=None, timeout=None):
@@ -195,10 +196,10 @@ class BaselineTest(Fixture):
 
     def test_gh_called_with_documented_arguments(self):
         self.run_once()
-        self.assertEqual(self.gh.calls[0][0], [
+        self.assertEqual(self.gh.views()[0], [
             "pr", "view", "66", "-R", "acme/widgets", "--json",
             "state,reviewDecision,reviews,comments,mergedAt,closedAt,url,title"])
-        self.assertEqual(self.gh.calls[1][0], [
+        self.assertEqual(self.gh.views()[1], [
             "issue", "view", "65", "-R", "acme/widgets", "--json",
             "state,comments,closedAt,url,title"])
 
@@ -446,9 +447,12 @@ class FailureTest(Fixture):
         for out in ("not json", "[]", json.dumps({"comments": []}),
                     json.dumps(pr(comments=[{"author": {"login": "a"}}]))):
             with self.subTest(out=out):
-                with mock.patch.object(github_watch, "_gh",
-                                       lambda a, token=None, timeout=None,
-                                       o=out: o):
+                real = self.gh.__call__
+
+                def odd(argv, token=None, timeout=None, o=out, real=real):
+                    return real(argv, token, timeout) \
+                        if argv[0] in ("auth", "api") else o
+                with mock.patch.object(github_watch, "_gh", odd):
                     with self.assertRaises(RuntimeError):
                         self.run_once()
         self.assertEqual(self.lines(), [])
@@ -524,11 +528,6 @@ class GhProcessTest(unittest.TestCase):
 
 
 class AccountTest(Fixture):
-    def setUp(self):
-        super().setUp()
-        self.gh.tokens = {"me": "tok-me"}
-        self.gh.owners = {"tok-me": "me"}
-
     def test_account_token_is_used_only_for_the_item_calls(self):
         self.run_once(account="me")
         by_kind = {a[0]: t for a, t in self.gh.calls}
@@ -542,10 +541,29 @@ class AccountTest(Fixture):
         # checked once per run, not per item
         self.assertEqual(sum(1 for a, _ in self.gh.calls if a[0] == "api"), 1)
 
-    def test_without_account_no_token_is_passed(self):
-        self.run_once()
-        self.assertTrue(all(t is None for _, t in self.gh.calls))
-        self.assertFalse(any(a[0] in ("auth", "api") for a, _ in self.gh.calls))
+    def test_unset_account_defaults_to_self(self):
+        self.gh.tokens = {"me": "tok-me"}
+        self.run_once()                              # no `account:` in the YAML
+        auth = [a for a, _ in self.gh.calls if a[0] == "auth"]
+        self.assertEqual(auth, [["auth", "token", "--hostname", "github.com",
+                                 "--user", "me"]])
+        self.assertTrue(all(t == "tok-me" for a, t in self.gh.calls
+                            if a[0] in ("api", "pr", "issue")))
+
+    def test_the_active_account_is_never_used(self):
+        self.gh.tokens = {}                          # gh has no such account
+        with self.assertRaises(RuntimeError):
+            self.run_once()
+        self.assertEqual(self.gh.views(), [])
+
+    def test_explicit_account_wins_over_self(self):
+        self.gh.tokens = {"other": "tok-other"}
+        self.gh.owners = {"tok-other": "other"}
+        self.run_once(account="other")
+        auth = [a for a, _ in self.gh.calls if a[0] == "auth"]
+        self.assertEqual([a[-1] for a in auth], ["other"])
+        self.assertTrue(all(t == "tok-other" for a, t in self.gh.calls
+                            if a[0] in ("pr", "issue")))
 
     def test_token_answering_as_another_login_fails_every_item(self):
         self.run_once(account="me")        # baseline
@@ -604,13 +622,18 @@ class DeadlineTest(Fixture):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def slow(self, seconds):
+    def slow(self, seconds, kinds=("pr", "issue")):
+        """A _gh that takes `seconds` of fake time for calls of `kinds`."""
         real = self.gh.__call__
 
         def call(argv, token=None, timeout=None):
-            self.now[0] += seconds
+            if argv[0] in kinds:
+                self.now[0] += seconds
             return real(argv, token, timeout)
         return call
+
+    def watch3(self):
+        return [{"repo": "acme/widgets", "pr": n} for n in (1, 2, 3)]
 
     def test_items_not_reached_fail_and_keep_their_state(self):
         self.run_once()                               # baseline, fast
@@ -626,18 +649,73 @@ class DeadlineTest(Fixture):
         self.assertEqual(self.run_once()["emitted"], 1)   # next run: the issue
 
     def test_each_call_is_bounded_by_what_is_left(self):
-        watch = [{"repo": "acme/widgets", "pr": n} for n in (1, 2, 3)]
+        watch = self.watch3()
         self.run_once(watch=watch)                    # baseline, fast
         self.gh.timeouts.clear()
         with mock.patch.object(github_watch, "_gh", self.slow(70)):
             with self.assertRaises(RuntimeError) as ctx:
                 self.run_once(watch=watch)
         self.assertIn("1 problem(s)", str(ctx.exception))
-        self.assertEqual(self.gh.timeouts, [github_watch.GH_TIMEOUT_S, 50])
+        # auth token, api user, view 1 (70 s), view 2 (50 s left)
+        self.assertEqual(self.gh.timeouts, [60, 60, 60, 50])
+
+    def test_time_is_rechecked_between_the_two_account_calls(self):
+        with mock.patch.object(github_watch, "_gh",
+                               self.slow(70, kinds=("auth",))):
+            self.run_once()
+        # `auth token` took 70 s, so `api user` got the 50 s left
+        self.assertEqual(self.gh.timeouts[:2], [60, 50])
+
+    def test_account_check_fails_closed_when_time_runs_out(self):
+        self.run_once()
+        before = github_watch.state_path(self.base, "gh-watch").read_text()
+        self.gh.pr = pr(comments=[comment("c1", "alice")])
+        self.gh.calls.clear()
+        with mock.patch.object(github_watch, "_gh",
+                               self.slow(121, kinds=("auth",))):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.run_once()
+        self.assertIn("run limit", str(ctx.exception))
+        self.assertFalse(any(a[0] in ("api", "pr", "issue")
+                             for a, _ in self.gh.calls))    # nothing unchecked
+        self.assertEqual(self.lines(), [])
+        self.assertEqual(
+            github_watch.state_path(self.base, "gh-watch").read_text(), before)
 
     def test_a_quick_run_is_unaffected(self):
-        self.now[0] = 0.0
         self.assertEqual(self.run_once()["failed"], 0)
+
+    def test_the_start_item_rotates_so_the_same_tail_does_not_time_out(self):
+        watch = self.watch3()
+        self.run_once(watch=watch)                    # baseline: all reached
+        self.assertEqual(self.cursor(), 0)
+        reached = []
+        for _ in range(4):
+            self.gh.calls.clear()
+            # the deadline allows exactly one item per run
+            with mock.patch.object(github_watch, "_gh", self.slow(130)):
+                with self.assertRaises(RuntimeError):
+                    self.run_once(watch=watch)
+            reached.append([a[2] for a in self.gh.views()])
+        self.assertEqual(reached, [["1"], ["2"], ["3"], ["1"]])
+        self.assertEqual(self.cursor(), 1)
+
+    def test_a_complete_run_resets_the_cursor_and_dry_run_keeps_it(self):
+        watch = self.watch3()
+        self.run_once(watch=watch)
+        with mock.patch.object(github_watch, "_gh", self.slow(130)):
+            with self.assertRaises(RuntimeError):
+                self.run_once(watch=watch)
+            self.assertEqual(self.cursor(), 1)
+            with self.assertRaises(RuntimeError):
+                self.run_once(watch=watch, dry_run=True)
+        self.assertEqual(self.cursor(), 1)
+        self.run_once(watch=watch)                    # fast: reaches them all
+        self.assertEqual(self.cursor(), 0)
+
+    def cursor(self):
+        path = github_watch.state_path(self.base, "gh-watch")
+        return json.loads(path.read_text())["cursor"]
 
 
 class EpochTest(Fixture):

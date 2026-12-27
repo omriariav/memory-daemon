@@ -4755,7 +4755,7 @@ schedule:
 maintenance:
   kind: github
   self: your-github-login          # your own activity is ignored
-  account: your-github-login       # optional: the gh account to read with
+  account: your-github-login       # optional, default `self`: the gh account to read with
   ignore: [github-actions, dependabot, codecov]   # optional; this is the default
   watch:
     - {repo: example-org/example-repo, pr: 66}
@@ -4764,8 +4764,8 @@ maintenance:
 ```
 
 Validation: `repo` is `owner/name`, each entry has exactly one of `pr` or
-`issue` (a positive integer), `self` is required, `account` and each `ignore`
-entry must be a GitHub login, at most 30 entries.
+`issue` (a positive integer), `self` is required, `account` (default `self`)
+and each `ignore` entry must be a GitHub login, at most 30 entries.
 
 Each run calls `gh pr view N -R repo --json state,reviewDecision,reviews,comments,mergedAt,closedAt,url,title`
 (`gh issue view` for issues). Install `gh` and run `gh auth login`; under
@@ -4781,14 +4781,17 @@ review (or a bot's) is not news.
 
 - **Account.** `gh` runs with only `PATH`, `HOME` and `GH_HOST=github.com`, so
   an inherited `GH_TOKEN`, `GH_HOST` or `GH_CONFIG_DIR` never picks the
-  account; without `account` it is the one `gh` has active. With `account:
-  <login>` each run takes that account's token (`gh auth token --user`), checks
-  with `gh api user` that it answers as that login, and sets `GH_TOKEN` for
-  the item reads only. A missing account, an empty token or a different login
-  fails every item (state unchanged, nothing emitted). The token is never
-  logged.
+  account, and the account `gh` has active (say, a work one) is never used.
+  Each run takes the token of `account` (default `self`) with `gh auth token
+  --user`, checks with `gh api user` that it answers as that login, and sets
+  `GH_TOKEN` for the item reads only. A missing account, an empty token, a
+  different login or a run out of time between the two calls fails every item
+  (state unchanged, nothing emitted). The token is never logged.
 - **Time limit.** One run has 120 s in all (each `gh` call at most 60 s, and at
-  most what is left). Items not reached count as failures and keep their state.
+  most what is left, including the two account calls). Items not reached count
+  as failures and keep their state. The state keeps a `cursor`: the next run
+  starts at the first item this run did not reach (at the top after a complete
+  run), so the same tail items do not always time out.
 - **Baseline.** The first run of an item records what is there and emits
   nothing. An item added to the YAML later is baselined alone.
 - **Event.** One line in `state/events.jsonl`: `source` `github`, `kind`

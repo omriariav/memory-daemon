@@ -3,7 +3,8 @@
 # Deterministic: no model call. Every run reads each watched item with the
 # `gh` CLI (`gh pr view` / `gh issue view`; install it and run `gh auth login`;
 # set WORKSPACE_DAEMON_GH_BIN if launchd cannot find it). When someone other
-# than `self` (and not a `[bot]` account) adds a comment or review, or the
+# than `self` (and not a login in `ignore:` below, or a `[bot]` account) adds
+# a comment or review, or the
 # state or review decision changes, ONE event per item goes to
 # state/events.jsonl (source `github`). The inbox shows it as a row that names
 # the repo, number, title, who did what and a short excerpt of each new body.
@@ -18,8 +19,8 @@
 # `status` and the failure alerts report it like any maintenance failure.
 #
 # One run has 120 s in all; items not reached count as failures and are read
-# next run. A review-decision change is reported only with a new review by
-# someone else.
+# next run, starting from the first item this run did not reach. A
+# review-decision change is reported only with a new review by someone else.
 #
 # State: state/github-watch/<routine id>.json (mode 0600).
 #
@@ -38,8 +39,9 @@ maintenance:
   kind: github
   # Your GitHub login: your own activity never notifies.
   self: example-user
-  # Optional. The gh account to read with (its token is checked to belong to
-  # this login). Without it, whichever account `gh` has active is used.
+  # Optional, default `self`. The gh account to read with: its token is taken
+  # with `gh auth token --user` and checked to belong to this login. The
+  # account `gh` has active is never used.
   # account: example-user
   # Optional. Logins whose activity never notifies. `gh --json` reports bots
   # without the [bot] suffix, so list them. Default: the three below.

@@ -63,6 +63,10 @@ class WatchFailure(RuntimeError):
     """One item could not be read; its state must stay as it was."""
 
 
+class DeadlineExceeded(WatchFailure):
+    """The run's time was used up before this item was read."""
+
+
 def _is_posint(value):
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
@@ -173,34 +177,39 @@ def new_epoch():
 
 
 def load_state(path):
-    """(epoch, items). A missing or damaged file gives a new epoch and no
+    """(epoch, items, cursor). A missing or damaged file gives a new epoch and no
     items: everything is baselined again, nothing is backfilled. The epoch is
     mixed into every event id, so a reset state cannot reproduce the id of an
-    event written before it."""
+    event written before it. `cursor` is where the next run starts in the watch
+    list (see `run`)."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return new_epoch(), {}
+        return new_epoch(), {}, 0
     except (OSError, ValueError) as exc:
         log(f"github_watch WARN state unreadable ({type(exc).__name__}); "
             "items are baselined again, nothing is backfilled")
-        return new_epoch(), {}
+        return new_epoch(), {}, 0
     if not isinstance(data, dict):
-        return new_epoch(), {}
+        return new_epoch(), {}, 0
     epoch = data.get("epoch")
     if not isinstance(epoch, str) or not re.fullmatch(r"[0-9a-f]{12}", epoch):
         epoch = new_epoch()
+    cursor = data.get("cursor")
+    if not isinstance(cursor, int) or isinstance(cursor, bool) or cursor < 0:
+        cursor = 0
     items = data.get("items")
     if not isinstance(items, dict):
-        return epoch, {}
-    return epoch, {k: v for k, v in items.items() if isinstance(v, dict)}
+        return epoch, {}, cursor
+    return epoch, {k: v for k, v in items.items() if isinstance(v, dict)}, \
+        cursor
 
 
-def save_state(path, epoch, items):
+def save_state(path, epoch, items, cursor=0):
     state.ensure_private_dir(path.parent)
     state.write_atomic(
         path,
-        json.dumps({"v": 1, "epoch": epoch, "items": items},
+        json.dumps({"v": 1, "epoch": epoch, "cursor": cursor, "items": items},
                    ensure_ascii=False, sort_keys=True, allow_nan=False)
         + "\n",
         mode=0o600,
@@ -247,18 +256,31 @@ def _gh(argv, token=None, timeout=GH_TIMEOUT_S):
     return proc.stdout
 
 
-def account_token(account, timeout=GH_TIMEOUT_S):
+def _budget(remaining):
+    """Seconds one gh call may take: at most GH_TIMEOUT_S and at most what
+    is left of the run. Raises DeadlineExceeded when less than a second is."""
+    left = remaining()
+    if left < 1:
+        raise DeadlineExceeded(
+            f"not reached within the {RUN_DEADLINE_S}s run limit")
+    return min(GH_TIMEOUT_S, left)
+
+
+def account_token(account, remaining):
     """The token of the named gh account, checked to belong to it.
 
-    Raises WatchFailure when gh has no such account or the token answers as
-    another login. The token is never logged.
+    `remaining()` gives the seconds left of the run; it is read again before
+    each of the two gh calls, which are capped to it. Raises WatchFailure when
+    gh has no such account, the token answers as another login, or the time
+    is used up (fail closed: no token is used unchecked). The token is never
+    logged.
     """
     token = _gh(["auth", "token", "--hostname", HOST, "--user", account],
-                timeout=timeout).strip()
+                timeout=_budget(remaining)).strip()
     if not token:
         raise WatchFailure(f"gh has no token for account {account}")
     login = _gh(["api", "user", "--jq", ".login"], token=token,
-                timeout=timeout).strip()
+                timeout=_budget(remaining)).strip()
     if login.lower() != account.lower():
         raise WatchFailure(
             f"token for account {account} belongs to {_line(login, 64)!r}")
@@ -471,26 +493,34 @@ def run(cfg, base_dir, dry_run=False, routine_id=None):
     the end when any item could not be read (the others were handled).
 
     The whole run has RUN_DEADLINE_S: items not reached in time count as
-    failures and keep their state, to be read next run.
+    failures and keep their state. The run starts at the `cursor` saved in the
+    state and walks the list round; the next run starts at the first item this
+    one did not reach (or at the top when it reached them all), so the same
+    tail items do not always time out.
     """
     started = _clock()
     owner = cfg["self"]
     notify = notify_on(cfg)
     ignore = ignore_list(cfg)
-    account = cfg.get("account")
+    account = cfg.get("account") or owner
     path = state_path(base_dir, routine_id)
-    epoch, items = load_state(path)
-    wanted = {item_key(e) for e in cfg["watch"]}
+    epoch, items, cursor = load_state(path)
+    watch = cfg["watch"]
+    wanted = {item_key(e) for e in watch}
     items = {k: v for k, v in items.items() if k in wanted}
-    report = {"items": len(cfg["watch"]), "emitted": 0, "baselined": 0,
+    start = cursor % len(watch)
+    order = [(i, watch[i]) for i in
+             list(range(start, len(watch))) + list(range(start))]
+    report = {"items": len(watch), "emitted": 0, "baselined": 0,
               "skipped_done": 0, "failed": 0, "dry_run": dry_run}
     failures = []
     token, token_error = None, None
+    first_unreached = None
 
     def remaining():
         return RUN_DEADLINE_S - (_clock() - started)
 
-    for entry in cfg["watch"]:
+    for index, entry in order:
         key = item_key(entry)
         prev = items.get(key)
         if prev is not None and prev.get("done"):
@@ -498,20 +528,22 @@ def run(cfg, base_dir, dry_run=False, routine_id=None):
             continue
         try:
             if remaining() < 1:
-                raise WatchFailure(
+                raise DeadlineExceeded(
                     f"not reached within the {RUN_DEADLINE_S}s run limit")
-            if account and token is None and token_error is None:
+            if token is None and token_error is None:
                 try:
-                    token = account_token(
-                        account, timeout=min(GH_TIMEOUT_S, remaining()))
+                    token = account_token(account, remaining)
+                except DeadlineExceeded:
+                    raise
                 except WatchFailure as exc:
                     token_error = str(exc)
             if token_error:
                 raise WatchFailure(f"account {account}: {token_error}")
-            obs = observe(fetch(
-                entry, token=token,
-                timeout=max(1.0, min(GH_TIMEOUT_S, remaining()))))
+            obs = observe(fetch(entry, token=token,
+                                timeout=_budget(remaining)))
         except WatchFailure as exc:
+            if isinstance(exc, DeadlineExceeded) and first_unreached is None:
+                first_unreached = index
             report["failed"] += 1
             failures.append(f"{key}: {exc}")
             log(f"routine={routine_id} maintenance={KIND} WARN {key}: {exc}; "
@@ -544,11 +576,17 @@ def run(cfg, base_dir, dry_run=False, routine_id=None):
             continue
         items[key] = new
         try:
-            save_state(path, epoch, items)
+            save_state(path, epoch, items, cursor)
         except OSError as exc:
             failures.append(f"{key}: state not saved: {exc}")
             report["failed"] += 1
             break
+    next_cursor = 0 if first_unreached is None else first_unreached
+    if not dry_run and next_cursor != cursor:
+        try:
+            save_state(path, epoch, items, next_cursor)
+        except OSError as exc:
+            failures.append(f"cursor not saved: {exc}")
     if failures:
         raise RuntimeError(
             f"github watch: {len(failures)} problem(s): "
