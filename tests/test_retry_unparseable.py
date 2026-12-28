@@ -42,7 +42,7 @@ BODY_TEXT = "text-that-must-never-be-printed"
 SAVED_A = f"saved:slack:{CHAN}:{IN_LOOKBACK}"
 SAVED_B = f"saved:slack:{DM}:{ts(NOW - 9 * DAY, 200)}"
 SAVED_STALE = f"saved:slack:{CHAN}:{OUT_LOOKBACK}"
-SAVED_V2 = f"saved:slack:{CHAN}:{ts(NOW - 8 * DAY, 300)}"
+SAVED_CURRENT = f"saved:slack:{CHAN}:{ts(NOW - 8 * DAY, 300)}"
 SAVED_FAILED = f"saved:slack:{CHAN}:{ts(NOW - 7 * DAY, 400)}"
 SAVED_DONE = f"saved:slack:{CHAN}:{ts(NOW - 6 * DAY, 500)}"
 SAVED_ELSEWHERE = f"saved:slack:{CHAN}:{ts(NOW - 5 * DAY, 600)}"
@@ -52,11 +52,11 @@ ORD_OTHER = f"slack:{CHAN2}:{ts(SINCE, 3)}@{NEW}"
 ORD_MENTION = f"slack:{CHAN4}:{ts(SINCE, 4)}@{NEW}"
 ORD_OLD = f"slack:{CHAN}:{ts(SINCE, 5)}@{OLD}"
 ORD_FAILED = f"slack:{CHAN}:{ts(SINCE, 6)}@{NEW}"
-ORD_V2 = f"slack:{CHAN}:{ts(SINCE, 7)}@{NEW}"
+ORD_CURRENT = f"slack:{CHAN}:{ts(SINCE, 7)}@{NEW}"
 ORD_DONE = f"slack:{CHAN}:{ts(SINCE, 8)}@{NEW}"
 DM_FAILED = f"slack:{DM}:{ts(SINCE, 9)}@{NEW}"
 DM_FAILED_EARLY = f"slack:{DM}:{ts(SINCE, 10)}@{NEW}"
-DM_FAILED_V2 = f"slack:{DM}:{ts(SINCE, 11)}@{NEW}"
+DM_FAILED_CURRENT = f"slack:{DM}:{ts(SINCE, 11)}@{NEW}"
 DM_FAILED_OLD = f"slack:{DM}:{ts(SINCE, 12)}@{OLD}"
 ROW_NO_SOURCE = f"slack:{CHAN}:{ts(SINCE, 13)}@{NEW}"
 GMAIL = "gmail:1111111111111111@2222222222222222"
@@ -92,14 +92,14 @@ def ledger():
             "processed_at": "2026-12-12T08:00:00Z", "summary": "captured"}
     return {
         SAVED_A: row(), SAVED_B: row(parser_version=1),
-        SAVED_STALE: row(), SAVED_V2: row(parser_version=2),
+        SAVED_STALE: row(), SAVED_CURRENT: row(parser_version=slack_mcp.THREAD_PARSER_VERSION),
         SAVED_FAILED: row("read failed"), SAVED_DONE: dict(done),
         ORD_NEW: row(), ORD_DM: row(), ORD_OTHER: row(), ORD_MENTION: row(),
         ORD_OLD: row(), ORD_FAILED: row("read failed"),
-        ORD_V2: row(parser_version=2), ORD_DONE: dict(done),
+        ORD_CURRENT: row(parser_version=slack_mcp.THREAD_PARSER_VERSION), ORD_DONE: dict(done),
         DM_FAILED: row("read failed"),
         DM_FAILED_EARLY: row("read failed", at="2026-12-01T08:00:00Z"),
-        DM_FAILED_V2: row("read failed", parser_version=2),
+        DM_FAILED_CURRENT: row("read failed", parser_version=slack_mcp.THREAD_PARSER_VERSION),
         DM_FAILED_OLD: row("read failed"),
         ROW_NO_SOURCE: row(rule="routine-b"),
         GMAIL: {"rule_id": "routine-c", "source_kind": "gmail",
@@ -209,7 +209,7 @@ class PlanTest(unittest.TestCase):
     def test_only_rows_of_an_older_reading_are_chosen(self):
         found = plan()
         chosen = {k for kind in retry_parked.KINDS for k in found[kind]}
-        for key in (SAVED_V2, ORD_V2, DM_FAILED_V2):
+        for key in (SAVED_CURRENT, ORD_CURRENT, DM_FAILED_CURRENT):
             self.assertNotIn(key, chosen)
         self.assertIn(SAVED_B, chosen)  # parser_version 1 < current
         entries = {ORD_NEW: row(parser_version=slack_mcp.THREAD_PARSER_VERSION)}
@@ -224,9 +224,23 @@ class PlanTest(unittest.TestCase):
         current = slack_mcp.THREAD_PARSER_VERSION
         entries = {
             ORD_NEW: row(slack_mcp.HELD_REASON, parser_version=current),
-            ORD_V2: row(parser_version=current),
+            ORD_CURRENT: row(parser_version=current),
         }
         self.assertEqual(plan(entries)["ordinary"], [ORD_NEW])
+
+    def test_rows_of_the_version_2_reading_are_chosen_again(self):
+        # Version 3 reads DM and group DM threads and author-less messages;
+        # a row version 2 judged unreadable for those is worth another read.
+        self.assertEqual(slack_mcp.THREAD_PARSER_VERSION, 3)
+        entries = {
+            ORD_NEW: row(parser_version=2),
+            ORD_DM: row(parser_version=2),
+            ORD_CURRENT: row(parser_version=3),
+        }
+        found = plan(entries)
+        self.assertEqual(found["ordinary"], sorted([ORD_NEW, ORD_DM]))
+        self.assertTrue(retry_parked.old_reading(row(parser_version=2)))
+        self.assertFalse(retry_parked.old_reading(row(parser_version=3)))
 
     def test_a_save_older_than_the_look_back_is_kept_and_reported(self):
         found = plan()
@@ -397,7 +411,7 @@ class DryRunTest(Case):
             self.assertIn(key, out)
         self.assertIn(f"kept (may not be listed again) {SAVED_STALE}", out)
         for kept in (SAVED_FAILED, SAVED_DONE, ORD_OLD, ORD_FAILED, ORD_DONE,
-                     ORD_V2, SAVED_V2, DM_FAILED_EARLY, DM_FAILED_V2, GMAIL):
+                     ORD_CURRENT, SAVED_CURRENT, DM_FAILED_EARLY, DM_FAILED_CURRENT, GMAIL):
             self.assertNotIn(kept, out)
         self.assertIn(f"cursor routine-a:{CH1}: {LATE} -> {TARGET}", out)
         self.assertIn("nothing changed", out)
@@ -504,7 +518,7 @@ class ApplyTest(Case):
     def test_a_row_the_new_reading_judged_is_never_dropped(self):
         self.run_cli("--apply")
         after = self.ledger()
-        for key in (SAVED_V2, ORD_V2, DM_FAILED_V2):
+        for key in (SAVED_CURRENT, ORD_CURRENT, DM_FAILED_CURRENT):
             self.assertIn(key, after)
 
     def test_saves_alone_leave_the_cursors_and_their_file_alone(self):
