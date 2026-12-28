@@ -212,8 +212,10 @@ THREADS_PER_SESSION = 8
 MAX_READ_ATTEMPTS = 3
 # Stamped on an `unreadable` ledger row: which reading of the connector's
 # thread format judged it. 1 = before the Channel line and the `(K of M
-# replies)` marker were read (a row of that time has no stamp at all); 2 = now.
-THREAD_PARSER_VERSION = 2
+# replies)` marker were read (a row of that time has no stamp at all); 2 = those
+# were read; 3 = now: also the `Participants:` line of a DM or group DM thread
+# and a `From:` line with no author (an app message).
+THREAD_PARSER_VERSION = 3
 # A thread read alone in its session that yields nothing, run after run.
 MAX_LONE_FAILURES = 6
 # A thread or DM session held, or caught in an unparseable-batch outage, run
@@ -806,27 +808,44 @@ _THREAD_AUTHOR = re.compile(
     r"\((?P<id>[UWB][A-Z0-9]+)(?:, external: [^\n]*?)?\)[ \t]*(?P<bot>\[BOT\])?[ \t]*$"
 )
 _THREAD_TS = re.compile(r"^Message TS: (\d+\.\d+)$")
+# A message the connector shows with no author at all (an app or workflow post).
+_THREAD_NO_AUTHOR = re.compile(r"^From:[ \t]*$")
+# DM and group DM pages carry, after the `Channel:` line, the conversation's
+# members: `Participants: <name> (ID: U0..), <name> (ID: U0..)`.
+_THREAD_PARTICIPANTS = re.compile(
+    r"Participants: [^\n]*\(ID: [UWB][A-Z0-9]+\)[ \t]*\n"
+)
+# What the connector puts after the parent of a thread with no replies.
+_THREAD_NO_REPLIES = re.compile(r"\n\nNo thread mes{2,3}ages\n*\Z")
 
 
 def _thread_message(block):
     lines = block.split("\n")
     if len(lines) < 3 or not lines[1].startswith("Time: "):
         return None
-    author = _THREAD_AUTHOR.match(lines[0])
     stamp = _THREAD_TS.match(lines[2])
+    if stamp and _THREAD_NO_AUTHOR.match(lines[0]):
+        return {
+            "ts": stamp.group(1), "user": "", "name": "", "is_bot": True,
+            "text": "\n".join(_thread_body(lines[3:])).strip(),
+        }
+    author = _THREAD_AUTHOR.match(lines[0])
     if not (author and stamp):
         return None
-    body = lines[3:]
-    if body and body[-1].startswith("Reactions: "):
-        body = body[:-1]
     uid = author.group("id")
     return {
         "ts": stamp.group(1),
         "user": uid,
         "name": _clean_name(author.group("name")),
         "is_bot": bool(author.group("bot")) or uid.startswith("B"),
-        "text": "\n".join(body).strip(),
+        "text": "\n".join(_thread_body(lines[3:])).strip(),
     }
+
+
+def _thread_body(body):
+    if body and body[-1].startswith("Reactions: "):
+        body = body[:-1]
+    return body
 
 
 def _reply_blocks(text, total):
@@ -865,19 +884,28 @@ def parse_thread(text, now=None, channel=None):
         raise SlackMcpParseError("thread result has no messages text")
     pagination = data.get("pagination_info")
     more = isinstance(pagination, str) and bool(_CURSOR.search(pagination))
+    raw_body = body
     head = "=== THREAD PARENT MESSAGE ===\n"
     label = _CHANNEL_HEAD.match(body.lstrip("\n"))
     if label:
         if channel is None or label.group("id") != channel:
             raise SlackMcpParseError("thread result is for another channel")
-        body = body.lstrip("\n")[label.end():].lstrip("\n")
+        body = body.lstrip("\n")[label.end():]
+        members = _THREAD_PARTICIPANTS.match(body)
+        if members:
+            body = body[members.end():]
+        body = body.lstrip("\n")
     if not body.startswith(head):
-        raise SlackMcpParseError("thread result has an unknown shape")
+        raise SlackMcpParseError(
+            "thread result has an unknown shape "
+            f"[{thread_fingerprint(raw_body)}]"
+        )
     body = body[len(head):]
     limit = (now if now is not None else _now()) + FUTURE_SLACK_SECONDS
     parses = []
     markers = list(_THREAD_MARKER.finditer(body))
     if not markers:
+        body = _THREAD_NO_REPLIES.sub("", body)
         if _THREAD_REPLY_LOOKALIKE.search(body):
             raise SlackMcpParseError("thread reply marker is not understood")
         parent = _thread_message(body.rstrip("\n"))
@@ -912,9 +940,63 @@ def parse_thread(text, now=None, channel=None):
     if len(valid) != 1:
         raise SlackMcpParseError(
             "thread result is ambiguous" if valid
-            else "thread result is malformed"
+            else "thread result is malformed "
+            f"[{thread_fingerprint(raw_body)}]"
         )
     return valid[0][0], valid[0][1], more or valid[0][2]
+
+
+# Field names the connector's thread pages are known to use. Only these (and
+# structural counts) ever appear in a fingerprint, never a word of a message.
+_FP_FIELDS = (
+    "Channel", "Participants", "From", "Time", "Message TS", "Reactions",
+    "Files", "Thread",
+)
+_FP_MARKER = re.compile(r"^(=== (?:THREAD PARENT MESSAGE|THREAD REPLIES) ===|"
+                        r"--- Reply \d+ of \d+ ---|"
+                        r"=== THREAD REPLIES \(\d+ (?:total|of \d+ replies)\) ===)$")
+FINGERPRINT_TOKENS = 60
+
+
+def _fingerprint_line(line):
+    if not line.strip():
+        return "_"
+    marker = _FP_MARKER.match(line)
+    if marker:
+        return re.sub(r"\d+", "N", marker.group(1))
+    field = re.match(r"^([A-Za-z][A-Za-z ]{0,20}): ?", line)
+    if field and field.group(1) in _FP_FIELDS:
+        name = field.group(1)
+        if name == "From":
+            rest = line[field.end():]
+            kind = (
+                "none" if not rest.strip()
+                else "id" if re.search(r"\([UWB][A-Z0-9]+[^()\n]*\)[ \t]*"
+                                       r"(?:\[BOT\])?[ \t]*$", rest)
+                else "noid"
+            )
+            return f"From:{kind}"
+        return name + ":"
+    return ">" if line.startswith(">") else "t"
+
+
+def thread_fingerprint(body):
+    """The structure of a thread page's `messages` text, with no content: one
+    token per line (known field names, markers with numbers as N, `_` blank,
+    `>` quoted text, `t` other text), repeats folded (`>*3`), at most
+    FINGERPRINT_TOKENS tokens. For the log line of a page that did not parse."""
+    if not isinstance(body, str):
+        return "no-text"
+    tokens = []
+    for line in body.split("\n"):
+        token = _fingerprint_line(line)
+        if tokens and tokens[-1][0] == token:
+            tokens[-1][1] += 1
+        else:
+            tokens.append([token, 1])
+    shown = tokens[:FINGERPRINT_TOKENS]
+    out = " ".join(t if n == 1 else f"{t}*{n}" for t, n in shown)
+    return out + (f" +{len(tokens) - len(shown)} more" if len(tokens) > len(shown) else "")
 
 
 _CHANNEL_HEAD = re.compile(r"\AChannel: (?P<label>[^\n]*?) \((?P<id>[A-Z0-9]+)\)\n")

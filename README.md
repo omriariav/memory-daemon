@@ -4059,6 +4059,11 @@ that did not parse is held for the next run, with no charge, while no thread
 read of the batch parsed. The ledger stores ids and outcomes, never message
 bodies.
 
+A thread page the parser rejects is logged as `unknown shape [...]` or
+`malformed [...]`; the brackets hold a content-free fingerprint (known field
+names, markers with numbers as `N`, `_` blank line, `>` quoted text, `t` other
+text; never a word of a message) to diagnose the new format from the log.
+
 If the connector changes its thread format and threads were recorded as
 `unparseable` before the parser caught up, fix the parser, then run
 `python3 daemon.py retry-unparseable [--since 3d]`. It is a dry run: it prints

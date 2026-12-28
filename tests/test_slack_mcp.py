@@ -448,6 +448,224 @@ class ThreadChannelHeadTest(unittest.TestCase):
                              "invalid")
 
 
+DM_CHAN = "D0EXAMPLE01"
+MPIM_CHAN = "C0EXAMPLE03"
+CANARY = "canary-words-that-must-never-be-logged"
+
+
+def dm_thread_text(channel=DM_CHAN, label="DM", replies=(), people=None,
+                   parent_text=None, parent_from=None, trailer=None):
+    """A read_thread result of a DM or group DM, in the connector's shape of
+    Dec 2026: a `Channel:` line, a `Participants:` line, and every line of a
+    message quoted with `> ` (a note line `Thread:` and a `Reactions:` line
+    inside the quote). `replies` are (ts, text) pairs by BOB; a thread with
+    none ends in the connector's `No thread messsages` note."""
+    people = people or [("Bob Example", BOB), ("Ann Example", ME)]
+    parent_text = CANARY if parent_text is None else parent_text
+    out = f"Channel: {label} ({channel})\n"
+    out += "Participants: " + ", ".join(
+        f"{n} (ID: {i})" for n, i in people) + "\n\n"
+    out += (
+        "=== THREAD PARENT MESSAGE ===\n"
+        f"From: {parent_from or f'Bob Example <[EMAIL:***]> ({BOB})'}\n"
+        f"Time: 2023-11-14 22:13:20 IST\nMessage TS: {ROOT}\n"
+        f"> {parent_text}\n"
+    )
+    if replies:
+        out += (
+            f"> Thread: {len(replies)} replies "
+            "(latest: 2023-11-14 22:20:00 IST)\n> Reactions: pray (2)\n"
+            f"\n=== THREAD REPLIES ({len(replies)} of {len(replies)} "
+            "replies) ===\n"
+        )
+        for i, (ts, text) in enumerate(replies, 1):
+            out += (
+                f"\n--- Reply {i} of {len(replies)} ---\n"
+                f"From: Dan Example <[EMAIL:***]> ({BOB})\n"
+                f"Time: 2023-11-14 23:00:00 IST\nMessage TS: {ts}\n> {text}\n"
+            )
+    else:
+        out += "> Reactions: pray (1)\n\nNo thread messsages\n"
+    return json.dumps({
+        "messages": out,
+        "pagination_info": "There are no more messages in this thread.\n",
+    })
+
+
+class DmThreadShapeTest(unittest.TestCase):
+    """DM and group DM threads: a `Participants:` line after `Channel:`.
+    Until parser version 3 these were all `unknown shape`."""
+
+    def parse(self, text, channel=DM_CHAN):
+        return slack_mcp.parse_thread(text, now=NOW, channel=channel)
+
+    def test_a_dm_thread_without_replies(self):
+        parent, replies, more = self.parse(dm_thread_text())
+        self.assertEqual((parent["ts"], parent["user"], replies, more),
+                         (ROOT, BOB, [], False))
+        self.assertIn(CANARY, parent["text"])
+        self.assertNotIn("No thread mess", parent["text"])
+
+    def test_a_group_dm_thread_with_replies(self):
+        text = dm_thread_text(
+            channel=MPIM_CHAN, label="Group DM",
+            people=[("Bob Example", BOB), ("Ann Example", ME),
+                    ("Cy Example", "U0EXAMPLEC")],
+            replies=[(ts_at(200), "first"), (ts_at(300), "second")])
+        parent, replies, more = self.parse(text, channel=MPIM_CHAN)
+        self.assertEqual(parent["ts"], ROOT)
+        self.assertEqual([r["ts"] for r in replies], [ts_at(200), ts_at(300)])
+        self.assertEqual([r["user"] for r in replies], [BOB, BOB])
+        self.assertIn("first", replies[0]["text"])
+        self.assertFalse(more)
+
+    def test_the_participants_line_needs_a_channel_line_and_member_ids(self):
+        good = json.loads(dm_thread_text())["messages"]
+        no_channel = good.split("\n", 1)[1]
+        no_ids = good.replace(f" (ID: {BOB})", "").replace(f" (ID: {ME})", "")
+        for body in (no_channel, no_ids):
+            with self.subTest(body=body[:40]), self.assertRaises(
+                slack_mcp.SlackMcpParseError
+            ) as caught:
+                self.parse(json.dumps({"messages": body}))
+            self.assertIn("unknown shape", str(caught.exception))
+
+    def test_a_dm_thread_of_another_channel_is_refused(self):
+        with self.assertRaises(slack_mcp.SlackMcpParseError) as caught:
+            self.parse(dm_thread_text(), channel=MPIM_CHAN)
+        self.assertIn("another channel", str(caught.exception))
+
+    def test_a_participants_line_quoted_in_the_parent_is_only_text(self):
+        quoted = f"Participants: Eve Example (ID: {BOB})"
+        parent, _, _ = self.parse(dm_thread_text(parent_text=quoted))
+        self.assertEqual(parent["text"].count("Participants:"), 1)
+
+    def test_the_old_formats_are_unchanged(self):
+        replies = [(ts_at(200), BOB, "a reply")]
+        bare = self.parse(thread_text(replies=replies), channel=CHAN)
+        headed = self.parse(thread_text(replies=replies, channel_head=True),
+                            channel=CHAN)
+        self.assertEqual(bare, headed)
+        self.assertEqual(headed[0]["text"], "parent text")
+
+    def test_the_no_replies_note_is_only_read_after_a_lone_parent(self):
+        text = thread_text(parent_text="done\n\nNo thread messsages")
+        parent, _, _ = self.parse(text, channel=CHAN)
+        self.assertEqual(parent["text"], "done")
+        # Replies present: the note is just reply text.
+        text = thread_text(replies=[(ts_at(200), BOB, "x\n\nNo thread messsages")])
+        _, replies, _ = self.parse(text, channel=CHAN)
+        self.assertIn("No thread messsages", replies[0]["text"])
+
+    def test_a_dm_thread_reads_through_the_thread_session(self):
+        text = dm_thread_text()
+        with mock.patch.object(slack_mcp, "_session", return_value=[text]):
+            batch = {
+                "cfg": {"read_thread_tool": THREAD, "max_thread_replies": 50},
+                "order": [(DM_CHAN, ROOT)], "threads": {},
+            }
+            slack_mcp._read_threads(batch, (DM_CHAN, ROOT))
+        self.assertEqual(batch["threads"][(DM_CHAN, ROOT)]["status"], "ok")
+
+
+class AuthorlessMessageTest(unittest.TestCase):
+    """A message the connector shows as a bare `From:` (an app post) made the
+    whole thread `malformed` until parser version 3."""
+
+    PARENT_FROM = f"From: Bob Example <[EMAIL:***]> ({BOB})\n"
+    REPLY_FROM = f"From: Dan Example <[EMAIL:***]> ({BOB})\n"
+
+    def page(self, old, new):
+        body = json.loads(
+            thread_text(replies=[(ts_at(200), BOB, "a reply")]))["messages"]
+        self.assertIn(old, body)
+        return json.dumps({"messages": body.replace(old, new)})
+
+    def parse(self, text):
+        return slack_mcp.parse_thread(text, now=NOW, channel=CHAN)
+
+    def test_an_authorless_parent_reads_as_a_bot_message(self):
+        parent, replies, _ = self.parse(self.page(self.PARENT_FROM, "From: \n"))
+        self.assertEqual((parent["user"], parent["name"], parent["is_bot"]),
+                         ("", "", True))
+        self.assertEqual(parent["text"], "parent text")
+        self.assertEqual([r["user"] for r in replies], [BOB])
+
+    def test_an_authorless_reply(self):
+        _, replies, _ = self.parse(self.page(self.REPLY_FROM, "From:\n"))
+        self.assertEqual((replies[0]["user"], replies[0]["is_bot"]), ("", True))
+        self.assertEqual(replies[0]["text"], "a reply")
+
+    def test_other_bad_author_lines_are_still_malformed(self):
+        for line in ("From: nobody", "From: Bob (lowercase)", "Frm: "):
+            with self.subTest(line=line), self.assertRaises(
+                slack_mcp.SlackMcpParseError
+            ):
+                self.parse(self.page(self.PARENT_FROM, line + "\n"))
+
+
+class ThreadFingerprintTest(unittest.TestCase):
+    """The log line of a page that did not parse says what shape it had,
+    never what it said."""
+
+    def failure(self, body, channel=CHAN):
+        with self.assertRaises(slack_mcp.SlackMcpParseError) as caught:
+            slack_mcp.parse_thread(
+                json.dumps({"messages": body}), now=NOW, channel=channel)
+        return str(caught.exception)
+
+    def test_an_unknown_shape_carries_its_fingerprint(self):
+        body = (
+            f"Channel: #example ({CHAN})\nSurprise: {CANARY}\n\n"
+            f"=== THREAD PARENT MESSAGE ===\nFrom: {CANARY}\n"
+            f"> {CANARY}\n"
+        )
+        message = self.failure(body)
+        self.assertIn("unknown shape", message)
+        self.assertIn("Channel:", message)
+        self.assertIn("t _", message)  # the unnamed field line, then a blank
+        self.assertNotIn(CANARY, message)
+        self.assertNotIn("Surprise", message)
+        self.assertNotIn("example", message)
+
+    def test_a_malformed_page_carries_its_fingerprint(self):
+        text = thread_text(replies=[(ts_at(200), BOB, CANARY)])
+        text = json.loads(text)["messages"].replace(
+            "Message TS: " + ts_at(200), "Message TS: nope")
+        message = self.failure(text, channel=CHAN)
+        self.assertIn("malformed", message)
+        self.assertIn("=== THREAD REPLIES (N total) ===", message)
+        self.assertIn("From:id", message)
+        self.assertNotIn(CANARY, message)
+
+    def test_the_fingerprint_names_fields_and_hides_everything_else(self):
+        body = (
+            "Channel: DM (D0EXAMPLE01)\nParticipants: x (ID: U0EXAMPLEB)\n\n"
+            "=== THREAD PARENT MESSAGE ===\nFrom: \nTime: 2023\n"
+            f"Message TS: 1.1\n> {CANARY}\n> {CANARY}\nFrom: {CANARY}\n"
+            f"Reactions: {CANARY}\nOddity: {CANARY}\n"
+        )
+        fp = slack_mcp.thread_fingerprint(body)
+        self.assertEqual(
+            fp,
+            "Channel: Participants: _ === THREAD PARENT MESSAGE === From:none "
+            "Time: Message TS: >*2 From:noid Reactions: t _")
+        self.assertNotIn(CANARY, fp)
+
+    def test_the_fingerprint_is_bounded(self):
+        body = "\n".join(f"{'>' if i % 2 else 'Time:'} {CANARY}"
+                         for i in range(500))
+        fp = slack_mcp.thread_fingerprint(body)
+        self.assertLessEqual(len(fp.split()), slack_mcp.FINGERPRINT_TOKENS + 3)
+        self.assertIn("more", fp)
+        self.assertEqual(slack_mcp.thread_fingerprint(None), "no-text")
+
+
+class ThreadParserVersionTest(unittest.TestCase):
+    def test_the_dm_reading_is_version_3(self):
+        self.assertEqual(slack_mcp.THREAD_PARSER_VERSION, 3)
+
+
 class ThreadMarkerTest(unittest.TestCase):
     """`(N total)` and `(K of M replies)` reply markers."""
 
