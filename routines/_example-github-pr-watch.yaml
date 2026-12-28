@@ -46,8 +46,10 @@ maintenance:
   # Optional. Logins whose activity never notifies. `gh --json` reports bots
   # without the [bot] suffix, so list them. Default: the three below.
   # ignore: [github-actions, dependabot, codecov]
-  # Each entry: repo (owner/name) and exactly one of pr or issue (a number).
+  # Each entry: repo (owner/name) and exactly one of pr or issue (a number),
+  # or releases: stable | all (new published releases).
   watch:
+    # - {repo: example-org/example-cli, releases: stable}   # new plain-version releases
     - {repo: example-org/example-repo, pr: 66}
     - {repo: example-org/example-repo, issue: 65}
   # Optional, default all three. comment: PR and issue comments; review: PR

@@ -7,6 +7,10 @@ versions follow [Semantic Versioning](https://semver.org). The policy is in
 
 ## [Unreleased]
 
+### Added
+
+- A `github` release-watch event (`details.type` `releases`) shows as an `other` row whose `where` is `owner/repo releases`; `open` goes to the newest new release.
+
 ## [0.18.0] - 2026-12-27
 
 ### Added

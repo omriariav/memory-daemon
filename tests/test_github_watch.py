@@ -59,6 +59,7 @@ class FakeGh:
     def __init__(self):
         self.pr = pr()
         self.issue = issue()
+        self.releases = []
         self.error = None      # a WatchFailure message for every call
         self.calls = []
         # account -> token (what `gh auth token` gives); token -> its login
@@ -78,6 +79,8 @@ class FakeGh:
             return self.tokens[user] + "\n"
         if argv[0] == "api":
             return self.owners.get(token, "someone-else") + "\n"
+        if argv[0] == "release":
+            return json.dumps(self.releases)
         return json.dumps(self.pr if argv[0] == "pr" else self.issue)
 
     def views(self):
@@ -126,7 +129,7 @@ class ConfigTest(unittest.TestCase):
     def test_exactly_one_of_pr_or_issue(self):
         for entry in ({"repo": "a/b"}, {"repo": "a/b", "pr": 1, "issue": 2}):
             with self.subTest(entry=entry):
-                self.assertTrue(any("exactly one of pr or issue" in p
+                self.assertTrue(any("exactly one of pr, issue or releases" in p
                                     for p in problems(watch=[entry])))
 
     def test_number_must_be_positive_int(self):
@@ -819,6 +822,230 @@ class InboxRowTest(Fixture):
         self.run_once()
         res = inbox_sources.load_events(self.base)
         self.assertEqual(len(res.items), 1)
+
+
+def rel(tag, prerelease=False, at="2026-12-27T12:00:00Z", name=None,
+        draft=False, created=None):
+    return {"tagName": tag, "name": tag if name is None else name,
+            "isPrerelease": prerelease, "isDraft": draft, "publishedAt": at,
+            "createdAt": created or at}
+
+
+RELEASES = [{"repo": "acme/cli", "releases": "stable"}]
+
+
+class ReleaseConfigTest(unittest.TestCase):
+    def test_valid_modes(self):
+        for mode in ("stable", "all"):
+            self.assertEqual(
+                problems(watch=[{"repo": "acme/cli", "releases": mode}]), [])
+
+    def test_bad_mode_and_mixed_kinds(self):
+        for entry in ({"repo": "a/b", "releases": "latest"},
+                      {"repo": "a/b", "releases": True},
+                      {"repo": "a/b", "releases": "stable", "pr": 1}):
+            with self.subTest(entry=entry):
+                self.assertTrue(problems(watch=[entry]))
+
+    def test_key(self):
+        self.assertEqual(github_watch.item_key(RELEASES[0]), "acme/cli#releases")
+
+
+class ReleaseTest(Fixture):
+    def test_baseline_then_new_stable_only(self):
+        self.gh.releases = [rel("v1.58.0"), rel("v1.58.0-gitfcaef0.0")]
+        report = self.run_once(watch=RELEASES)
+        self.assertEqual((report["baselined"], self.lines()), (1, []))
+        self.gh.releases = [
+            rel("v1.59.0-git46bd25.0", at="2026-12-27T12:37:00Z"),
+            rel("v1.59.0", at="2026-12-27T13:00:00Z", name="Widgets CLI 1.59"),
+            rel("v1.60.0-rc.1", prerelease=True),
+            rel("v1.58.0"), rel("v1.58.0-gitfcaef0.0")]
+        self.run_once(watch=RELEASES)
+        (event,) = self.lines()
+        self.assertEqual(event["source"], "github")
+        acts = event["details"]["activity"]
+        self.assertEqual([a["what"] for a in acts], ["released v1.59.0"])
+        self.assertEqual(acts[0]["excerpt"], "Widgets CLI 1.59")
+        self.assertEqual(event["details"]["url"],
+                         "https://github.com/acme/cli/releases/tag/v1.59.0")
+        self.assertIn("acme/cli releases: released v1.59.0", event["title"])
+        self.run_once(watch=RELEASES)         # nothing new: no second event
+        self.assertEqual(len(self.lines()), 1)
+        self.assertEqual(self.gh.views(), [])  # no pr or issue was read
+
+    def test_branch_builds_never_notify_in_stable(self):
+        self.gh.releases = [rel("v1.0.0")]
+        self.run_once(watch=RELEASES)
+        self.gh.releases = [rel(f"v1.1.0-git{i:06x}.0") for i in range(5)] \
+            + [rel("v1.0.0")]
+        self.run_once(watch=RELEASES)
+        self.assertEqual(self.lines(), [])
+        self.assertEqual(self.saved()["acme/cli#releases"]["known"], ["v1.0.0"])
+
+    def test_all_mode_reports_every_new_release(self):
+        watch = [{"repo": "acme/cli", "releases": "all"}]
+        self.gh.releases = [rel("v1.0.0")]
+        self.run_once(watch=watch)
+        self.gh.releases = [rel("v1.1.0-rc.1", prerelease=True,
+                                at="2026-12-27T13:00:00Z"),
+                            rel("v1.0.1", at="2026-12-27T12:30:00Z"),
+                            rel("v1.0.0")]
+        self.run_once(watch=watch)
+        (event,) = self.lines()
+        self.assertEqual([a["what"] for a in event["details"]["activity"]],
+                         ["released v1.1.0-rc.1", "released v1.0.1"])
+
+    def test_drafts_are_skipped(self):
+        self.gh.releases = [rel("v1.0.0")]
+        self.run_once(watch=RELEASES)
+        self.gh.releases = [rel("v2.0.0", draft=True), rel("v1.0.0")]
+        self.run_once(watch=RELEASES)
+        self.assertEqual(self.lines(), [])
+
+    def test_tag_back_in_the_list_is_not_news_again(self):
+        self.gh.releases = [rel("v1.0.0"), rel("v0.9.0")]
+        self.run_once(watch=RELEASES)
+        self.gh.releases = [rel("v1.0.0")]   # v0.9.0 fell out of the list
+        self.run_once(watch=RELEASES)
+        self.gh.releases = [rel("v1.0.0"), rel("v0.9.0")]   # and came back
+        self.run_once(watch=RELEASES)
+        self.assertEqual(self.lines(), [])
+
+    def test_prerelease_announced_when_it_turns_stable(self):
+        self.gh.releases = [rel("v1.0.0")]
+        self.run_once(watch=RELEASES)
+        self.gh.releases = [rel("v2.0.0", prerelease=True), rel("v1.0.0")]
+        self.run_once(watch=RELEASES)
+        self.assertEqual(self.lines(), [])
+        self.gh.releases = [rel("v2.0.0"), rel("v1.0.0")]
+        self.run_once(watch=RELEASES)
+        (event,) = self.lines()
+        self.assertEqual(event["details"]["activity"][0]["what"],
+                         "released v2.0.0")
+
+    def test_known_is_capped(self):
+        prev = {"known": [f"v0.{i}" for i in range(github_watch.KNOWN_MAX)]}
+        new, act, _ = github_watch.evaluate_releases(
+            prev, github_watch.observe_releases([rel("v9.0")]), "stable")
+        self.assertEqual(len(new["known"]), github_watch.KNOWN_MAX)
+        self.assertEqual(new["known"][-1], "v9.0")
+        self.assertEqual(len(act), 1)
+
+    def test_gap_warns(self):
+        limit = github_watch.RELEASE_LIMIT
+        self.gh.releases = [rel("v1.0.0", created="2026-12-01T00:00:00Z")]
+        self.run_once(watch=RELEASES)
+        self.gh.releases = [rel(f"v1.1.0-git{i:06x}.0",
+                                created="2026-12-20T00:00:00Z")
+                            for i in range(limit)]
+        with mock.patch.object(github_watch, "log") as log:
+            self.run_once(watch=RELEASES)
+        self.assertTrue(any("may have been missed" in str(c)
+                            for c in log.call_args_list))
+        # a full read that still reaches back to the last one: no warning
+        self.gh.releases = [rel(f"v1.2.0-git{i:06x}.0",
+                                created="2026-12-21T00:00:00Z")
+                            for i in range(limit - 1)] + [
+            rel("v1.1.0-git000000.0", created="2026-12-20T00:00:00Z")]
+        with mock.patch.object(github_watch, "log") as log:
+            self.run_once(watch=RELEASES)
+        self.assertFalse(any("may have been missed" in str(c)
+                             for c in log.call_args_list))
+
+    def test_gap_after_an_empty_baseline(self):
+        self.gh.releases = []
+        self.run_once(watch=RELEASES)
+        self.gh.releases = [rel(f"v1.1.0-git{i:06x}.0")
+                            for i in range(github_watch.RELEASE_LIMIT)]
+        with mock.patch.object(github_watch, "log") as log:
+            self.run_once(watch=RELEASES)
+        self.assertTrue(any("may have been missed" in str(c)
+                            for c in log.call_args_list))
+
+    def test_odd_tag_is_skipped_not_fatal(self):
+        self.gh.releases = [rel("v1.0.0")]
+        self.run_once(watch=RELEASES)
+        self.gh.releases = [rel("x" * 200), rel("v1.0.1\u202e"),
+                            rel("v1.1.0"), rel("v1.0.0"), {"name": "no tag"}]
+        self.run_once(watch=RELEASES)
+        (event,) = self.lines()
+        self.assertEqual([a["what"] for a in event["details"]["activity"]],
+                         ["released v1.1.0"])
+
+    def test_unicode_digits_are_not_stable(self):
+        self.assertFalse(github_watch.release_wanted(
+            {"tag": "v\u0661.\u0662", "prerelease": False}, "stable"))
+
+    def test_url_encodes_the_tag(self):
+        for tag, want in (("a#b", "a%23b"),
+                          ("%2e%2e/%2e%2e/evil/repo",
+                           "%252e%252e/%252e%252e/evil/repo")):
+            with self.subTest(tag=tag):
+                event = github_watch.build_release_event(
+                    "r", {"repo": "acme/cli", "releases": "all"},
+                    [{"who": "", "what": f"released {tag}", "at": "",
+                      "excerpt": "", "id": f"release:{tag}", "tag": tag}],
+                    1, "0" * 12)
+                self.assertEqual(
+                    event["details"]["url"],
+                    f"https://github.com/acme/cli/releases/tag/{want}")
+
+    def test_dry_run_and_emit_retry_keep_the_id(self):
+        self.gh.releases = [rel("v1.0.0")]
+        self.run_once(watch=RELEASES)
+        before = self.saved()
+        self.gh.releases = [rel("v1.1.0"), rel("v1.0.0")]
+        self.run_once(watch=RELEASES, dry_run=True)
+        self.assertEqual((self.lines(), self.saved()), ([], before))
+        with mock.patch.object(github_watch.event_stream, "emit",
+                               return_value=False):
+            with self.assertRaises(RuntimeError):
+                self.run_once(watch=RELEASES)
+        self.assertEqual(self.saved(), before)
+        self.run_once(watch=RELEASES)
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_gh_command_reads_releases_only(self):
+        self.gh.releases = []
+        self.run_once(watch=RELEASES)
+        argv = [a for a, _ in self.gh.calls if a[0] == "release"][0]
+        self.assertEqual(argv[:5], ["release", "list", "-R", "acme/cli",
+                                    "--exclude-drafts"])
+        self.assertIn("--json", argv)
+
+    def test_odd_output_is_a_failure_and_keeps_state(self):
+        self.gh.releases = [rel("v1.0.0")]
+        self.run_once(watch=RELEASES)
+        before = self.saved()
+        for bad in ({"tagName": "x"}, ["str"], [None]):
+            with self.subTest(bad=bad):
+                self.gh.releases = bad
+                with self.assertRaises(RuntimeError):
+                    self.run_once(watch=RELEASES)
+                self.assertEqual(self.saved(), before)
+
+    def test_mixed_with_a_pr(self):
+        watch = RELEASES + [{"repo": "acme/widgets", "pr": 66}]
+        self.gh.releases = [rel("v1.0.0")]
+        self.run_once(watch=watch)
+        self.gh.releases = [rel("v1.1.0"), rel("v1.0.0")]
+        self.gh.pr = pr(comments=[comment("c1", "alice")])
+        self.run_once(watch=watch)
+        self.assertEqual(len(self.lines()), 2)
+
+    def test_inbox_row(self):
+        self.gh.releases = [rel("v1.0.0")]
+        self.run_once(watch=RELEASES)
+        self.gh.releases = [rel("v1.1.0"), rel("v1.0.0")]
+        self.run_once(watch=RELEASES)
+        event = self.lines()[0]
+        item = inbox_sources.event_to_item(
+            event, inbox_sources.parse_iso(event["ts"]))
+        self.assertEqual(item["where"], "acme/cli releases")
+        self.assertEqual(item["link"],
+                         "https://github.com/acme/cli/releases/tag/v1.1.0")
+        self.assertIn("released v1.1.0", [t["text"] for t in item["thread"]])
 
 
 class ReservedSourceTest(unittest.TestCase):
