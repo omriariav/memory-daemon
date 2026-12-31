@@ -411,8 +411,14 @@ def _drop_excluded(cfg, hits):
 
 
 def _record(cfg, rows, now):
-    """comms_inbox.record without rows of an excluded channel."""
+    """comms_inbox.record without rows of an excluded channel, and without
+    owner reactions listed in `ignore_reactions`."""
     inbox = cfg["comms_inbox"]
+    ignore = set(inbox["ignore_reactions"])
+    rows = [
+        r for r in rows
+        if not (r.get("type") == "owner_reaction" and r.get("emoji") in ignore)
+    ]
     return comms_inbox.record(
         _base_dir, rows, inbox["keep_days"], now,
         exclude_channels=excluded_channels(cfg),

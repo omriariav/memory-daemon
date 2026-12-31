@@ -471,6 +471,13 @@ class ReactionReadTest(InboxTestCase):
             [r["emoji"] for r in self.reactions()], ["pray"]
         )
 
+    def test_ignored_emoji_is_not_recorded_and_polling_goes_on(self):
+        self.answer = reactions_text(("robot_face", [ME]))
+        self.run_once({"channels": [CHAN], "ignore_reactions": ["robot_face"]})
+        self.assertEqual(self.reactions(), [])
+        due = comms_inbox.due_checks(self.tmp.name, 10, 72, NOW + 7 * 3600)
+        self.assertEqual([d["ts"] for d in due], [ts_at(10)])
+
     def test_message_without_owner_reaction_stays_open(self):
         self.answer = reactions_text(("pray", [BOB]))
         self.run_once()
