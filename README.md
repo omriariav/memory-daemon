@@ -3927,6 +3927,10 @@ One JSON object per line, oldest message first:
   parsed fail-closed: ids are taken only at the end of each `Name (ID)` entry,
   and a list whose entry count, id-like tokens and `x N` disagree (a name such
   as `Dana (U...)`, or a truncated list) records nothing.
+- Ignored reactions (`ignore_reactions: [bookmarked-by-bot-example]`, at most
+  5): owner emoji that a tool adds under the owner's account, so they are no
+  decision of the owner's. They are never recorded as `owner_reaction` lines
+  and do not stop a message's reaction polling.
 - Followed threads (`follow_threads: true`): one more record-only search,
   `from:<@owner>`, lists every channel message of the owner (root or reply,
   any channel; DMs are left to `all_dms`) from its own scan mark (first run:

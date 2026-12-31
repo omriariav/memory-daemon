@@ -180,7 +180,7 @@ KEYS = {
     "reaction_check_hours", "track_reactions", "follow_threads",
     "thread_polls", "ignore_reactors", "joined_channels",
     "joined_check_minutes", "track_lookback_days", "suggest_watch",
-    "watch_channels", "bot_text_users", "seen_reactions",
+    "watch_channels", "bot_text_users", "seen_reactions", "ignore_reactions",
 }
 DEFAULTS = {"channels": [], "all_dms": False, "reactions": [],
             "retention_days": 14, "reaction_checks": 10,
@@ -189,7 +189,8 @@ DEFAULTS = {"channels": [], "all_dms": False, "reactions": [],
             "ignore_reactors": [], "joined_channels": False,
             "joined_check_minutes": 60, "track_lookback_days": None,
             "suggest_watch": None, "watch_channels": [],
-            "bot_text_users": [], "seen_reactions": []}
+            "bot_text_users": [], "seen_reactions": [],
+            "ignore_reactions": []}
 FOLLOW_FILE = "comms-inbox-follow.json"
 MAX_FOLLOWED = 500
 COVERED_TTL = 86400
@@ -243,6 +244,7 @@ def problem(value):
     for key, most in (
         ("reactions", MAX_REACTIONS), ("track_reactions", MAX_TRACK_REACTIONS),
         ("seen_reactions", MAX_REACTIONS),
+        ("ignore_reactions", MAX_REACTIONS),
     ):
         names = value.get(key, [])
         if (
@@ -334,6 +336,7 @@ def settings(value):
     cfg["watch_channels"] = list(cfg["watch_channels"])
     cfg["bot_text_users"] = list(cfg["bot_text_users"])
     cfg["seen_reactions"] = list(cfg["seen_reactions"])
+    cfg["ignore_reactions"] = list(cfg["ignore_reactions"])
     return cfg
 
 
